@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-The MIT License in [`LICENSE`](LICENSE) applies to source code and documentation authored for EitHost, except where a file states otherwise.
+The [MIT license for EitHost](https://github.com/CBZ199671/EitHost/blob/main/LICENSE.txt) applies to source code and documentation authored for EitHost, except where a file states otherwise. The Windows package includes a copy named `LICENSE`.
 
 ## USB2070 vendor runtime
 

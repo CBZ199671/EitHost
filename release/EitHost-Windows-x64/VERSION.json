@@ -1,26 +1,26 @@
 ﻿{
     "Product":  "EitHost",
     "Version":  "2.0.25",
-    "BuiltAt":  "2026-12-06T23:16:04.1457058+08:00",
+    "BuiltAt":  "2026-12-07T00:24:59.9825899+08:00",
     "Runtime":  "win-x64",
     "SelfContained":  true,
     "Trimmed":  false,
     "BundleCompression":  false,
-    "SourceCommit":  "1513f53274ca1b04f86b74acdf154e5f3bee2f45",
-    "SourceDirty":  true,
+    "SourceCommit":  "53e086c0f2db9c9312ef5033447684877e18de48",
+    "SourceDirty":  false,
     "SourceFilesSha256":  [
                               "c944d8a29853abd42f2d48193f3b9dc31639c0fe2b8cff13ef0375de0d2cbe41  AGENTS.md",
                               "a971a429162823f050368f09f4a7a62c6b17803096c2f78568605e9688aad1d9  Directory.Build.props",
                               "18303059fe920620f05e25d0157b7ed4a74934841e6a34b0b86d713fbf631444  global.json",
-                              "905b65c349ac80fc64f098f468a11c54aa9882484145a5d485cbf62a439a84ed  LICENSE",
+                              "905b65c349ac80fc64f098f468a11c54aa9882484145a5d485cbf62a439a84ed  LICENSE.txt",
                               "7f39ed5858f6ea2c7e12293f528bcab4d5a738e8ea0ee823e8d343eca17cb564  package.cmd",
                               "de98571e94087430b358851f4ea64536a3290c412fd2df6e6543f30d8f0123e0  packaging/README.zh-CN.md",
                               "fddb0c573c8aef442086d763aec2a94563ab3db8c4b931fbeb3b2dbda511d913  packaging/RELEASE-RULES.md",
                               "4ff36ea42332a1d1eb31597f63def35e29402f4885d4f0616af2bb4ff4e3cd75  scripts/install-usb2070-driver.ps1",
                               "8d30df7781ed717ef24b4b40da7fa176aba4cd06ead98e039f4643e188cf983c  scripts/invoke-bounded-process.ps1",
                               "53a7a97831d1a47da44a2d0d709ae59c0cef053d1e2405802545a870d12dd1dc  scripts/new-eithost-archive.ps1",
-                              "173700f2e7a1ce0498984936e7b31e2ca2bd15fb6dc205dd6669a1a3578214eb  scripts/package-eithost.ps1",
-                              "0a892ee759f18e2161543716a3084ea94cb8a905f61f8d471e7d13ee8058cf44  scripts/publish-eithost.ps1",
+                              "963a771d99d4ec2b76f6ddc2405b74b2c085e06fcd2ec8c55b6aaa0d3565986b  scripts/package-eithost.ps1",
+                              "9049fb4390c3f3ea0a4dfc88b03889acd48112a0d863a4dede5e98a7d8e7f929  scripts/publish-eithost.ps1",
                               "22b6a878ae98ea259dc86182df538e0d9773bf8368a5396c0ee762519dcd8609  scripts/start-usb2070-driver-install-admin.ps1",
                               "495999ba46a7338c57dfbf4eab4acd0215de3385fad7b2d3a303620026969679  scripts/update-eithost-install.ps1",
                               "e70f40b5eb5af92cc3c2dfb6158327bf2055cbc35edb008b041b2ab1a69bef40  src/EitHost.App/App.xaml",
@@ -432,6 +432,6 @@
                               "f1660e113e68fbd55b37d2562106d591a4060d0f0446ba9d725670138a72ba40  src/EitHost.Core/Sync/SyncStartCoordinator.cs",
                               "910948f4b85aa3c47a1b1bb1d1d3a641ec2ef9953ebfcdab25a7c8f7d8d35b4b  src/EitHost.Core/Sync/SyncStartException.cs",
                               "dfa541316211e2997d443462b2d0e3cf27cf10c98f3879549268af5bd6c29242  src/EitHost.Core/Sync/SyncStartResult.cs",
-                              "245dc3bfb4ca54b2a2263ae587b940b4e84d0170ae06f497d59420765281224c  THIRD_PARTY_NOTICES.md"
+                              "4c518d7c0681181a0e8cf5b3868ee64fcc952ed3a86874d47d0e2486e2e6bae3  THIRD_PARTY_NOTICES.md"
                           ]
 }
