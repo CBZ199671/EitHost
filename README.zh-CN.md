@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/CBZ199671/EitHost"><img alt="平台" src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows"></a>
   <a href="https://dotnet.microsoft.com/"><img alt=".NET 10" src="https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet"></a>
-  <a href="https://github.com/CBZ199671/EitHost/blob/main/LICENSE"><img alt="许可证" src="https://img.shields.io/badge/license-MIT-green"></a>
+  <a href="https://github.com/CBZ199671/EitHost/blob/main/LICENSE.txt"><img alt="许可证" src="https://img.shields.io/badge/license-MIT-green"></a>
   <a href="https://github.com/CBZ199671/PyEIDORS"><img alt="后端" src="https://img.shields.io/badge/backend-PyEIDORS-0B6FB8"></a>
 </p>
 
@@ -90,13 +90,15 @@ PyEIDORS v2 是下一代重大版本，包含大量新增能力、架构改进�
 
 ### 运行已发布的 Windows x64 版本
 
-1. 从硬件厂商提供的安装包安装 USB2070 Windows 驱动。
+1. 如需连接硬件采集，请安装硬件厂商提供的 USB2070 Windows 驱动。回放已有实验可从第 2 步开始。
 2. 从 [最新 release](https://github.com/CBZ199671/EitHost/releases/latest) 下载 `EitHost-<版本>-Windows-x64.zip`，或体积更小的 `.7z`。仅运行程序无需克隆本仓库。
 3. 将整个 `EitHost-Windows-x64` 文件夹解压到一个可写的固定位置，然后运行：
 
 ```powershell
 .\EitHost-Windows-x64\EitHost.App.exe
 ```
+
+保留已完成实验的 SQLite 目录数据库和 HDF5 文件后，即使没有采集硬件或 PyEIDORS v2，也可以浏览实验、将已保存的 HDF5 数据导出为 CSV，并回放已保存的二维图像与配对双平面伪三维帧。从电压测量值重新计算图像需要兼容的 PyEIDORS v2 后端。
 
 不要在压缩包内直接运行，也不要只复制单个 `.exe`。程序需要同目录中的 `HDF.PInvoke.dll`、`HDF.PInvoke.dll.config`、`hdf5.dll`、`hdf5_hl.dll` 和 `USB2070.dll`。启动时会在打开硬件前真实执行一次 HDF5 创建、写入、关闭和删除探针。发布包不含 USB2070 内核驱动安装包。
 
@@ -161,6 +163,6 @@ notepad $configPath
 
 ## 许可证
 
-EitHost 原创源码采用 [MIT License](LICENSE)。仓库中的厂商运行库、自包含 .NET 组件和 NuGet 依赖保留各自的许可条款，不因本仓库采用 MIT 而被重新授权；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+EitHost 原创源码采用 [MIT License](LICENSE.txt)。仓库中的厂商运行库、自包含 .NET 组件和 NuGet 依赖保留各自的许可条款，不因本仓库采用 MIT 而被重新授权；详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 尚未公开的 PyEIDORS v2 后端是独立项目：它不包含在本仓库中，也不受 EitHost 的 MIT 许可证授权。PyEIDORS v2 正式发布时将另行说明其开源许可证。

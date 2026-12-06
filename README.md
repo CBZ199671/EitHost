@@ -11,7 +11,7 @@
 <p align="center">
   <a href="https://github.com/CBZ199671/EitHost"><img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows"></a>
   <a href="https://dotnet.microsoft.com/"><img alt=".NET 10" src="https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet"></a>
-  <a href="https://github.com/CBZ199671/EitHost/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></a>
+  <a href="https://github.com/CBZ199671/EitHost/blob/main/LICENSE.txt"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></a>
   <a href="https://github.com/CBZ199671/PyEIDORS"><img alt="Backend" src="https://img.shields.io/badge/backend-PyEIDORS-0B6FB8"></a>
 </p>
 
@@ -98,13 +98,15 @@ While the associated research manuscript is being prepared, the PyEIDORS v2 sour
 
 ### Run the published Windows x64 build
 
-1. Install the USB2070 Windows driver supplied by the hardware vendor.
+1. For live acquisition, install the USB2070 Windows driver supplied by the hardware vendor. For archive replay, start at step 2.
 2. Download `EitHost-<version>-Windows-x64.zip`, or the smaller `.7z`, from the [latest release](https://github.com/CBZ199671/EitHost/releases/latest). Running the application does not require cloning this repository.
 3. Extract the whole `EitHost-Windows-x64` folder to a writable, permanent location, then run:
 
 ```powershell
 .\EitHost-Windows-x64\EitHost.App.exe
 ```
+
+With a completed experiment’s SQLite catalog and HDF5 files, you can browse the experiment, export stored HDF5 data to CSV, and replay saved 2D images and paired pseudo-3D frames without acquisition hardware or PyEIDORS v2. Computing new images from voltage measurements requires the compatible PyEIDORS v2 worker.
 
 Do not run the application from inside the archive, and do not copy only the `.exe`. It requires `HDF.PInvoke.dll`, `HDF.PInvoke.dll.config`, `hdf5.dll`, `hdf5_hl.dll`, and `USB2070.dll` beside it. Startup performs a real HDF5 create/write/close/delete probe before hardware can open. The USB2070 kernel-driver package is not included.
 
@@ -169,6 +171,6 @@ This work was supported by the National Natural Science Foundation of China (Gra
 
 ## License
 
-Original EitHost source code is released under the [MIT License](LICENSE). Vendor runtimes, self-contained .NET components, and NuGet dependencies retain their respective license terms and are not relicensed by the repository's MIT license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Original EitHost source code is released under the [MIT License](LICENSE.txt). Vendor runtimes, self-contained .NET components, and NuGet dependencies retain their respective license terms and are not relicensed by the repository's MIT license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 The unreleased PyEIDORS v2 backend is a separate project: it is not included in this repository and is not licensed by EitHost's MIT License. Its open-source license will be stated when PyEIDORS v2 is released.

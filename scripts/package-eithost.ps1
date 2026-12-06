@@ -58,7 +58,7 @@ function Get-BuildInputHashes {
     }
     foreach ($relative in @(
         'Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props',
-        'global.json', 'NuGet.Config', 'LICENSE', 'THIRD_PARTY_NOTICES.md',
+        'global.json', 'NuGet.Config', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md',
         'AGENTS.md', 'package.cmd', 'packaging\RELEASE-RULES.md', 'scripts\publish-eithost.ps1',
         'packaging\README.zh-CN.md', 'scripts\package-eithost.ps1',
         'scripts\new-eithost-archive.ps1', 'scripts\install-usb2070-driver.ps1',
@@ -152,9 +152,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $publishRoot $relative) -Destination (Join-Path $packageRoot $relative)
     }
     Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\README.zh-CN.md') -Destination (Join-Path $packageRoot 'README.md')
-    foreach ($relative in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
-        Copy-Item -LiteralPath (Join-Path $repoRoot $relative) -Destination (Join-Path $packageRoot $relative)
-    }
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE.txt') -Destination (Join-Path $packageRoot 'LICENSE')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $packageRoot 'THIRD_PARTY_NOTICES.md')
     $versionInfo = [ordered]@{
         Product = 'EitHost'
         Version = $Version

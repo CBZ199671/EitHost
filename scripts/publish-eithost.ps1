@@ -232,11 +232,8 @@ if ($MinimalGui) {
     Copy-Item `
         -LiteralPath (Join-Path $repoRoot "packaging\README.zh-CN.md") `
         -Destination (Join-Path $packageDirectory "README.md")
-    foreach ($fileName in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
-        Copy-Item `
-            -LiteralPath (Join-Path $repoRoot $fileName) `
-            -Destination (Join-Path $packageDirectory $fileName)
-    }
+    Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE.txt") -Destination (Join-Path $packageDirectory "LICENSE")
+    Copy-Item -LiteralPath (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") -Destination (Join-Path $packageDirectory "THIRD_PARTY_NOTICES.md")
     [ordered]@{
         Product = "EitHost"
         Version = $Version
