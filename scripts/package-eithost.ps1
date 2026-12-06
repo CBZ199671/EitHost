@@ -79,7 +79,7 @@ function Invoke-PackagedSmoke {
     New-Item -ItemType Directory -Path $ProbeRoot -Force | Out-Null
     $process = & (Join-Path $PSScriptRoot 'invoke-bounded-process.ps1') `
         -ExecutablePath (Join-Path $PackageRoot 'EitHost.App.exe') `
-        -ProcessArguments ('--hdf5-smoke-test "' + $ProbeRoot + '"') `
+        -ProcessArguments ('--hdf5-smoke-test "' + $ProbeRoot + '" --verify-bundled-font') `
         -WorkingDirectory $ProbeRoot `
         -TimeoutMilliseconds 60000 `
         -EnvironmentVariables @{
@@ -89,12 +89,12 @@ function Invoke-PackagedSmoke {
             DOTNET_MULTILEVEL_LOOKUP = '0'
         }
     if ($process.TimedOut) {
-        throw 'Packaged HDF5 smoke test timed out.'
+        throw 'Packaged HDF5 and bundled font smoke test timed out.'
     }
     $failurePath = Join-Path $ProbeRoot 'hdf5-smoke-test.failure.txt'
     if ($process.ExitCode -ne 0 -or (Test-Path -LiteralPath $failurePath)) {
         $detail = if (Test-Path -LiteralPath $failurePath) { Get-Content -LiteralPath $failurePath -Raw } else { '' }
-        throw "Packaged HDF5 smoke test failed ($($process.ExitCode)): $detail"
+        throw "Packaged HDF5 and bundled font smoke test failed ($($process.ExitCode)): $detail"
     }
 }
 
@@ -168,7 +168,7 @@ try {
     }
     $versionInfo | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $packageRoot 'VERSION.json') -Encoding UTF8
 
-    Write-Host 'Verifying packaged HDF5 without a shared .NET runtime or existing bundle cache...'
+    Write-Host 'Verifying packaged HDF5 and bundled font rendering without a shared .NET runtime or existing bundle cache...'
     Invoke-PackagedSmoke -PackageRoot $packageRoot -ProbeRoot (Join-Path $stagingRoot 'smoke-staged')
     if ($updateCanonicalRelease) {
         if (@(Compare-Object $sourceInputs @(Get-BuildInputHashes)).Count -gt 0) {
@@ -181,7 +181,7 @@ try {
             "$hash  $relative"
         }) | Set-Content -LiteralPath $checksumPath -Encoding ASCII
 
-        Write-Host "Updating the canonical release and verifying retained Data: $canonicalInstall"
+        Write-Host "Updating the canonical release and retaining Data by directory move: $canonicalInstall"
         $installUpdate = & (Join-Path $PSScriptRoot 'update-eithost-install.ps1') `
             -PackageDirectory $packageRoot -InstallRoot $canonicalInstall
         if (-not $installUpdate.UpdateApplied -or -not $installUpdate.DataPreserved) {
@@ -211,7 +211,7 @@ try {
         @(
             '# EitHost canonical release', '', "- Version: $Version", "- InstallRoot: $canonicalInstall",
             '- Staged and installed HDF5 smoke tests: passed',
-            "- DataPreserved: $($installUpdate.DataPreserved); files: $($installUpdate.DataFileCount)",
+            "- DataPreserved: $($installUpdate.DataPreserved); file count not enumerated",
             "- SourceInputsUnchanged: true; SourceCommit: $sourceCommit; SourceDirty: $sourceDirty",
             "- CleanupPending: $($installUpdate.CleanupPending)"
         ) | Set-Content -LiteralPath (Join-Path (Split-Path -Parent $canonicalInstall) 'publish-manifest.md') -Encoding UTF8

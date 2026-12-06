@@ -94,12 +94,12 @@ public sealed class Usb2070Session : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxRowsPerRead);
 
         var matrix = new ushort[rowCount, channelCount];
+        var buffer = new ushort[checked(Math.Min(rowCount, maxRowsPerRead) * channelCount)];
         var rowOffset = 0;
         while (rowOffset < rowCount)
         {
             var chunkRows = Math.Min(maxRowsPerRead, rowCount - rowOffset);
             var valueCount = checked(chunkRows * channelCount);
-            var buffer = new ushort[valueCount];
             var readCount = Read(buffer, checked((uint)valueCount));
             if (readCount != valueCount)
             {
@@ -107,13 +107,7 @@ public sealed class Usb2070Session : IDisposable
                     $"USB2070 chunk returned {readCount} values; expected {valueCount}.");
             }
 
-            for (var row = 0; row < chunkRows; row++)
-            {
-                for (var channel = 0; channel < channelCount; channel++)
-                {
-                    matrix[rowOffset + row, channel] = buffer[(row * channelCount) + channel];
-                }
-            }
+            Buffer.BlockCopy(buffer, 0, matrix, checked(rowOffset * channelCount * sizeof(ushort)), checked(valueCount * sizeof(ushort)));
 
             rowOffset += chunkRows;
         }
@@ -130,14 +124,14 @@ public sealed class Usb2070Session : IDisposable
             return;
         }
 
-        acquisitionStarted = false;
-        softwareTriggerExecuted = false;
-        LastReadBufferOverflow = false;
-        acquisitionStartedAt = null;
         if (!nativeApi.StopAd(handle, checked((byte)Device.DeviceNumber)))
         {
             throw CreateException("StopAD", $"停止 USB2070 #{Device.DeviceNumber} AD 失败。");
         }
+        acquisitionStarted = false;
+        softwareTriggerExecuted = false;
+        LastReadBufferOverflow = false;
+        acquisitionStartedAt = null;
     }
 
     public void Dispose()

@@ -17,6 +17,15 @@ internal static class RealtimeVisualizationProjection
     private const double CanvasHeight = 220.0;
     private const double CanvasPadding = 14.0;
 
+    internal static string FormatImageRange(RealtimeReconstructionResult result)
+    {
+        var imaginary = result.ImaginaryAdmittivity ?? result.NeuralImaginaryContrast;
+        if (imaginary is not { Length: > 0 })
+            return $"{result.MinConductivity:F4} ~ {result.MaxConductivity:F4}";
+        var real = result.NeuralRealContrast ?? result.Conductivity;
+        return $"Re {real.Min():G5} ~ {real.Max():G5} · Im {imaginary.Min():G5} ~ {imaginary.Max():G5}";
+    }
+
     internal static RealtimeDemodPreviewSnapshot CreateRealtimeSignalPreviewSnapshot(
         RealtimeSignalPreviewSource source,
         string viewMode,

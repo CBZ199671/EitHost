@@ -51,6 +51,8 @@ internal sealed class AcquisitionSessionController : IDisposable
 
     internal int CaptureCount => captures.Count;
 
+    internal Task DrainTask { get; private set; } = Task.CompletedTask;
+
     internal IReadOnlyCollection<string> ActiveSetLabels => sessions.Keys
         .Concat(stoppingSessions.Keys)
         .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -427,6 +429,16 @@ internal sealed class AcquisitionSessionController : IDisposable
             .Concat(stoppingSessions.Values)
             .DistinctBy(session => session, ReferenceEqualityComparer.Instance)
             .ToArray();
+        // Dispose has a short synchronous wait, but process shutdown must observe
+        // the real stop tasks, including in-flight writes and their UI receipts.
+        DrainTask = Task.WhenAll(sessionsToDispose.Select(async session =>
+        {
+            await session.StopAsync().ConfigureAwait(false);
+            if (session.AutoFlushFailures.Count > 0)
+            {
+                throw new AggregateException($"{session.Pairing.Title} 自动保存失败。", session.AutoFlushFailures);
+            }
+        }));
         sessions.Clear();
         stoppingSessions.Clear();
         foreach (var session in sessionsToDispose)

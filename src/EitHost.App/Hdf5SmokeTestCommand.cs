@@ -20,7 +20,8 @@ internal static class Hdf5SmokeTestCommand
             return false;
         }
 
-        if (arguments.Count != 2 || string.IsNullOrWhiteSpace(arguments[1]))
+        var verifyFont = arguments.Count == 3 && arguments[2] == "--verify-bundled-font";
+        if ((arguments.Count != 2 && !verifyFont) || string.IsNullOrWhiteSpace(arguments[1]))
         {
             exitCode = 64;
             return true;
@@ -34,6 +35,7 @@ internal static class Hdf5SmokeTestCommand
             File.Delete(failurePath);
             Hdf5RuntimeProbe.Verify(probeDirectory);
             VerifyDeepOfflineShard(probeDirectory);
+            if (verifyFont) UiFontRecovery.VerifyBundledFont();
             exitCode = 0;
         }
         catch (Exception exception)

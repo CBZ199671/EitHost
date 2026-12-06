@@ -1,4 +1,5 @@
 using System.Windows.Media;
+using System.Windows;
 using System.Windows.Threading;
 using System.Text.Json;
 using EitHost.App.ViewModels;
@@ -14,6 +15,8 @@ namespace EitHost.App.ViewModels.Workspaces;
 internal sealed class ReplayVisualizationController : IDisposable
 {
     private const int RealtimeImageElectrodeCount = 16;
+    private const int ReplayFrameCacheCapacity = 8;
+    private const int ReplayReadAheadCount = 3;
     private static readonly TimeSpan ReplayPlaybackInterval = TimeSpan.FromMilliseconds(150);
     private readonly VisualizationWorkspaceViewModel workspace;
     private readonly DataRootLayout dataLayout;
@@ -23,6 +26,10 @@ internal sealed class ReplayVisualizationController : IDisposable
     private readonly Action<Action> postToUi;
     private readonly LatestOnlyAsyncWorker<ReplayRoiRebuildRequest> roiRebuildWorker;
     private readonly object replayFrameRequestGate = new();
+    private readonly object replayFrameCacheGate = new();
+    private readonly Dictionary<(IImagingReplaySource Source, int Block),
+        (ImagingFrameDetail Frame, LinkedListNode<(IImagingReplaySource Source, int Block)> Node)> replayFrameCache = [];
+    private readonly LinkedList<(IImagingReplaySource Source, int Block)> replayFrameCacheOrder = new();
     private readonly object replayRoiCalculationGate = new();
     private readonly VisualizationRenderer.RealtimeImageRasterCache replayImageRasterCache = new();
     private bool frameStoreReady;
@@ -33,9 +40,17 @@ internal sealed class ReplayVisualizationController : IDisposable
     private IReadOnlyDictionary<int, string> replayReferenceLockKinds = new Dictionary<int, string>();
     private IReadOnlyDictionary<int, ImagingReferenceEpochRecord> replayReferenceEpochs = new Dictionary<int, ImagingReferenceEpochRecord>();
     private int replayLoadVersion;
+    private int replaySelectionVersion;
     private int replayFrameVersion;
     private ReplayFrameRequest? pendingReplayFrame;
     private TaskCompletionSource<object?>? replayFrameDrain;
+    private TaskCompletionSource<object?>? replaySecondaryStartDrain;
+    private Exception? replayFrameWorkerFailure;
+    private Task replayReadAheadTask = Task.CompletedTask;
+    private ReplayReadAheadRequest? replayReadAheadRequest;
+    private bool replayReadAheadWorkerActive;
+    private bool replayReadAheadPaused;
+    private int replayCacheGeneration;
     private CancellationTokenSource? replayRoiCalculationCancellation;
     private Task<ReplayRoiCalculationResult>? replayRoiCalculationTask;
     private int replayFrameWorkerActive;
@@ -77,6 +92,10 @@ internal sealed class ReplayVisualizationController : IDisposable
             () => _ = ToggleCanonicalLanePlaybackAsync(ReconstructionLane.OfflineComplete),
             () => HasPublishedLane(ReconstructionLane.OfflineComplete));
         CalculateRoiCommand = new AsyncRelayCommand(CalculateReplayRoiAsync, CanCalculateReplayRoi);
+        workspace.ReplayTimeJumpRequested += JumpToReplayTime;
+        workspace.ReplayRoiPointHovered += HoverReplayRoiPoint;
+        workspace.ReplayRoiPointSelected += SelectReplayRoiPoint;
+        workspace.ReplayRoiPointLeft += LeaveReplayRoiCurve;
     }
 
     internal event Action<string>? StatusChanged;
@@ -112,6 +131,8 @@ internal sealed class ReplayVisualizationController : IDisposable
 
     internal void ClearExperimentSelection()
     {
+        Interlocked.Increment(ref replaySelectionVersion);
+        Interlocked.Increment(ref replayLoadVersion);
         selectedCanonicalExperiment = null;
         workspace.SetReplayLaneAvailability(false, false);
         workspace.SetActiveReplayLane(null, null);
@@ -130,6 +151,7 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
 
         selectedCanonicalExperiment = null;
+        Interlocked.Increment(ref replaySelectionVersion);
         workspace.SetReplayLaneAvailability(false, false);
         RaiseLaneCommandAvailability();
         StopPlayback();
@@ -154,6 +176,7 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.ReplayRoiAxisMiddle = string.Empty;
         workspace.ReplayRoiAxisEnd = string.Empty;
         workspace.ReplayRoiSummary = "ROI：选区已更新，请重新离线计算。";
+        ResetReplayRoiNavigation();
         ReplayDataChanged?.Invoke();
     }
 
@@ -255,6 +278,7 @@ internal sealed class ReplayVisualizationController : IDisposable
             workspace.ReplayRoiAxisMiddle = chart.AxisMiddle;
             workspace.ReplayRoiAxisEnd = chart.AxisEnd;
             workspace.ReplayRoiSummary = RoiVisualizationEngine.FormatRoiSeriesSummary("离线 ROI", series);
+            UpdateReplayRoiCursor();
         }
 
         if (applyTemporal)
@@ -332,6 +356,8 @@ internal sealed class ReplayVisualizationController : IDisposable
 
     internal async Task LoadLegacyRunAsync(ImagingRunListItem? item)
     {
+        Interlocked.Increment(ref replaySelectionVersion);
+        Interlocked.Increment(ref replayLoadVersion);
         selectedCanonicalExperiment = null;
         workspace.SetReplayLaneAvailability(false, false);
         workspace.SetActiveReplayLane(null, null);
@@ -364,14 +390,24 @@ internal sealed class ReplayVisualizationController : IDisposable
 
     internal async Task LoadCanonicalExperimentAsync(ExperimentRunListItem item)
     {
+        var selectionVersion = Interlocked.Increment(ref replaySelectionVersion);
+        Interlocked.Increment(ref replayLoadVersion);
+        Interlocked.Increment(ref replayFrameVersion);
+        StopPlayback();
+        workspace.ReplayLoadStatus = "回放状态：正在打开所选实验…";
         selectedCanonicalExperiment = item;
         if (!item.IsCanonicalTerminal)
         {
             workspace.SetReplayLaneAvailability(false, false);
             RaiseLaneCommandAvailability();
             StopPlayback();
-            Interlocked.Increment(ref replayLoadVersion);
+            var version = Interlocked.Increment(ref replayLoadVersion);
             await DrainReplayWorkAsync(CancelAndCaptureReplayWork()).ConfigureAwait(true);
+            if (version != Volatile.Read(ref replayLoadVersion))
+            {
+                return;
+            }
+
             Clear();
             StatusMessage = string.Equals(
                 item.Run?.Status,
@@ -382,20 +418,42 @@ internal sealed class ReplayVisualizationController : IDisposable
             return;
         }
 
-        var live = CanonicalSource.GetPublishedReconstructionRevision(
-            item.ExperimentRunId,
-            ReconstructionLane.Live);
-        var offline = CanonicalSource.GetPublishedReconstructionRevision(
-            item.ExperimentRunId,
-            ReconstructionLane.OfflineComplete);
+        ReconstructionRevisionCatalogRecord? live;
+        ReconstructionRevisionCatalogRecord? offline;
+        try
+        {
+            (live, offline) = await Task.Run(() => (
+                CanonicalSource.GetPublishedReconstructionRevision(item.ExperimentRunId, ReconstructionLane.Live),
+                CanonicalSource.GetPublishedReconstructionRevision(item.ExperimentRunId, ReconstructionLane.OfflineComplete)))
+                .ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            if (selectionVersion == Volatile.Read(ref replaySelectionVersion))
+            {
+                StatusMessage = $"读取回放线路失败：{ex.Message}";
+            }
+
+            return;
+        }
+
+        if (selectionVersion != Volatile.Read(ref replaySelectionVersion))
+        {
+            return;
+        }
         workspace.SetReplayLaneAvailability(live?.IsComplete == true, offline?.IsComplete == true);
         RaiseLaneCommandAvailability();
         var selected = live?.IsComplete == true ? live : offline?.IsComplete == true ? offline : null;
         if (selected is null)
         {
             StopPlayback();
-            Interlocked.Increment(ref replayLoadVersion);
+            var version = Interlocked.Increment(ref replayLoadVersion);
             await DrainReplayWorkAsync(CancelAndCaptureReplayWork()).ConfigureAwait(true);
+            if (version != Volatile.Read(ref replayLoadVersion))
+            {
+                return;
+            }
+
             Clear();
             workspace.SetActiveReplayLane(null, null);
             workspace.ReplayRunSummary = $"{item.Title} · 尚无已发布回放线路";
@@ -404,19 +462,35 @@ internal sealed class ReplayVisualizationController : IDisposable
             return;
         }
 
-        await LoadPublishedLaneAsync(item, selected).ConfigureAwait(true);
+        await LoadPublishedLaneAsync(item, selected, selectionVersion).ConfigureAwait(true);
     }
 
-    private Task LoadPublishedLaneAsync(
+    private async Task LoadPublishedLaneAsync(
         ExperimentRunListItem item,
-        ReconstructionRevisionCatalogRecord revision) =>
-        LoadReplaySourceAsync(
-            item.Title,
-            item.ExperimentRunId,
-            CanonicalSource.OpenPublishedReconstructionLane(
+        ReconstructionRevisionCatalogRecord revision,
+        int selectionVersion)
+    {
+        try
+        {
+            var source = await Task.Run(() => CanonicalSource.OpenPublishedReconstructionLane(
                 item.ExperimentRunId,
                 revision.Lane,
-                revision.RevisionId));
+                revision.RevisionId)).ConfigureAwait(true);
+            if (selectionVersion != Volatile.Read(ref replaySelectionVersion))
+            {
+                return;
+            }
+
+            await LoadReplaySourceAsync(item.Title, item.ExperimentRunId, source).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            if (selectionVersion == Volatile.Read(ref replaySelectionVersion))
+            {
+                StatusMessage = $"加载回放线路失败：{ex.Message}";
+            }
+        }
+    }
 
     private async Task ToggleCanonicalLanePlaybackAsync(string lane)
     {
@@ -426,7 +500,30 @@ internal sealed class ReplayVisualizationController : IDisposable
             return;
         }
 
-        var revision = CanonicalSource.GetPublishedReconstructionRevision(item.ExperimentRunId, lane);
+        var selectionVersion = Interlocked.Increment(ref replaySelectionVersion);
+        Interlocked.Increment(ref replayLoadVersion);
+        Interlocked.Increment(ref replayFrameVersion);
+        ReconstructionRevisionCatalogRecord? revision;
+        try
+        {
+            revision = await Task.Run(() =>
+                CanonicalSource.GetPublishedReconstructionRevision(item.ExperimentRunId, lane))
+                .ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            if (selectionVersion == Volatile.Read(ref replaySelectionVersion))
+            {
+                StatusMessage = $"读取回放线路失败：{ex.Message}";
+            }
+
+            return;
+        }
+
+        if (selectionVersion != Volatile.Read(ref replaySelectionVersion))
+        {
+            return;
+        }
         if (revision?.IsComplete != true)
         {
             StatusMessage = lane == ReconstructionLane.Live
@@ -444,7 +541,7 @@ internal sealed class ReplayVisualizationController : IDisposable
             return;
         }
 
-        await LoadPublishedLaneAsync(item, revision).ConfigureAwait(true);
+        await LoadPublishedLaneAsync(item, revision, selectionVersion).ConfigureAwait(true);
         if (replayFrames.Count > 0)
         {
             ToggleReplayPlayback();
@@ -452,8 +549,10 @@ internal sealed class ReplayVisualizationController : IDisposable
     }
 
     private bool HasPublishedLane(string lane) =>
-        selectedCanonicalExperiment is { } item &&
-        CanonicalSource.GetPublishedReconstructionRevision(item.ExperimentRunId, lane)?.IsComplete == true;
+        selectedCanonicalExperiment is not null &&
+        (lane == ReconstructionLane.Live
+            ? workspace.HasLiveReplay
+            : workspace.HasOfflineCompleteReplay);
 
     private void RaiseLaneCommandAvailability()
     {
@@ -469,6 +568,11 @@ internal sealed class ReplayVisualizationController : IDisposable
         StopPlayback();
         var version = Interlocked.Increment(ref replayLoadVersion);
         await DrainReplayWorkAsync(CancelAndCaptureReplayWork()).ConfigureAwait(true);
+        if (version != Volatile.Read(ref replayLoadVersion))
+        {
+            return;
+        }
+
         Clear();
         if (runSource is ReconstructionLaneReplaySource laneSource)
         {
@@ -508,6 +612,9 @@ internal sealed class ReplayVisualizationController : IDisposable
             replaySource = runSource;
             replayRunDetail = detail;
             replayFrames = frames;
+            workspace.ReplayJumpTimeText = frames.Count == 0
+                ? string.Empty
+                : frames[0].CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff");
             replayTrustedNeutralEvidence = runSource is ReconstructionLaneReplaySource loadedLaneSource
                 ? loadedLaneSource.ListRealtimeRoiEvidence()
                 : [];
@@ -526,6 +633,7 @@ internal sealed class ReplayVisualizationController : IDisposable
             workspace.ReplayRoiAxisStart = string.Empty;
             workspace.ReplayRoiAxisMiddle = string.Empty;
             workspace.ReplayRoiAxisEnd = string.Empty;
+            ResetReplayRoiNavigation();
             workspace.ReplayRoiSummary = replayTrustedNeutralEvidence.Count == 0
                 ? "ROI：已加载记录，点击“计算 ROI”生成曲线。"
                 : $"ROI：已加载记录 · 可信基准证据 {replayTrustedNeutralEvidence.Count} 点，点击“计算 ROI”生成完整曲线。";
@@ -588,61 +696,131 @@ internal sealed class ReplayVisualizationController : IDisposable
     private Task QueueReplayFrameAsync(int index)
     {
         TaskCompletionSource<object?> drain;
+        var startWorker = false;
+        var scheduleSecondary = false;
         lock (replayFrameRequestGate)
         {
             pendingReplayFrame = new ReplayFrameRequest(
                 index,
                 Interlocked.Increment(ref replayFrameVersion));
-            if (replayFrameWorkerActive != 0)
+            if (replayFrameWorkerActive == 0)
             {
-                return replayFrameDrain!.Task;
+                replayFrameWorkerActive = 1;
+                drain = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                replayFrameDrain = drain;
+                replayFrameWorkerFailure = null;
+                startWorker = true;
             }
-
-            replayFrameWorkerActive = 1;
-            drain = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            replayFrameDrain = drain;
+            else
+            {
+                drain = replayFrameDrain!;
+                if (replayFrameWorkerActive == 1 &&
+                    !ReferenceEquals(replaySecondaryStartDrain, drain))
+                {
+                    replaySecondaryStartDrain = drain;
+                    scheduleSecondary = true;
+                }
+            }
         }
 
-        _ = ProcessReplayFrameRequestsAsync(drain);
+        if (startWorker)
+        {
+            _ = ProcessReplayFrameRequestsAsync(drain);
+        }
+        if (scheduleSecondary)
+        {
+            _ = StartSecondaryReplayFrameWorkerAsync(drain);
+        }
+
         return drain.Task;
+    }
+
+    private async Task StartSecondaryReplayFrameWorkerAsync(TaskCompletionSource<object?> drain)
+    {
+        // A short debounce collapses a slider drag while the first HDF5 read is
+        // in flight; a second reader can then seek to the latest requested frame.
+        await Task.Delay(30).ConfigureAwait(true);
+        var startWorker = false;
+        lock (replayFrameRequestGate)
+        {
+            if (ReferenceEquals(replaySecondaryStartDrain, drain))
+            {
+                replaySecondaryStartDrain = null;
+            }
+
+            if (ReferenceEquals(replayFrameDrain, drain) &&
+                replayFrameWorkerActive == 1 && pendingReplayFrame is not null)
+            {
+                replayFrameWorkerActive = 2;
+                startWorker = true;
+            }
+        }
+
+        if (startWorker)
+        {
+            _ = ProcessReplayFrameRequestsAsync(drain);
+        }
     }
 
     private async Task ProcessReplayFrameRequestsAsync(TaskCompletionSource<object?> drain)
     {
-        try
+        while (true)
         {
-            while (true)
-            {
-                ReplayFrameRequest request;
-                lock (replayFrameRequestGate)
-                {
-                    if (pendingReplayFrame is null)
-                    {
-                        replayFrameWorkerActive = 0;
-                        replayFrameDrain = null;
-                        break;
-                    }
-
-                    request = pendingReplayFrame;
-                    pendingReplayFrame = null;
-                }
-
-                await LoadReplayFrameAsync(request).ConfigureAwait(true);
-            }
-
-            drain.TrySetResult(null);
-        }
-        catch (Exception ex)
-        {
+            ReplayFrameRequest? request;
+            Exception? failure = null;
+            var lastWorker = false;
             lock (replayFrameRequestGate)
             {
+                request = pendingReplayFrame;
                 pendingReplayFrame = null;
-                replayFrameWorkerActive = 0;
-                replayFrameDrain = null;
+                if (request is null)
+                {
+                    replayFrameWorkerActive--;
+                    if (replayFrameWorkerActive == 0)
+                    {
+                        replayFrameDrain = null;
+                        if (ReferenceEquals(replaySecondaryStartDrain, drain))
+                        {
+                            replaySecondaryStartDrain = null;
+                        }
+
+                        failure = replayFrameWorkerFailure;
+                        replayFrameWorkerFailure = null;
+                        lastWorker = true;
+                    }
+                }
             }
 
-            PublishDiagnostic($"Replay frame worker failed: {ex.Message}");
-            drain.TrySetException(ex);
+            if (request is null)
+            {
+                if (lastWorker)
+                {
+                    ScheduleReplayReadAhead();
+                    if (failure is null)
+                    {
+                        drain.TrySetResult(null);
+                    }
+                    else
+                    {
+                        drain.TrySetException(failure);
+                    }
+                }
+
+                return;
+            }
+
+            try
+            {
+                await LoadReplayFrameAsync(request).ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                PublishDiagnostic($"Replay frame worker failed: {ex.Message}");
+                lock (replayFrameRequestGate)
+                {
+                    replayFrameWorkerFailure ??= ex;
+                }
+            }
         }
     }
 
@@ -668,7 +846,8 @@ internal sealed class ReplayVisualizationController : IDisposable
         try
         {
             var runSource = replaySource ?? throw new InvalidOperationException("回放数据源未加载。");
-            var frame = await Task.Run(() => runSource.GetFrame(detail.ImagingRunId, entry.BlockNumber)).ConfigureAwait(true);
+            var frame = TryGetCachedReplayFrame(runSource, entry.BlockNumber)
+                ?? await Task.Run(() => runSource.GetFrame(detail.ImagingRunId, entry.BlockNumber)).ConfigureAwait(true);
             if (version != Volatile.Read(ref replayFrameVersion))
             {
                 return;
@@ -696,6 +875,7 @@ internal sealed class ReplayVisualizationController : IDisposable
                 frame.ReconstructionFrameOutcome != ReconstructionFrameOutcome.Reconstructed ||
                 string.Equals(presentation?.OverlayDisposition, "neutral", StringComparison.Ordinal);
             ImageSource? nextImageSource;
+            ReconstructionComponentImages? components = null;
             string reconText;
             string roiText;
             if (neutral)
@@ -739,12 +919,21 @@ internal sealed class ReplayVisualizationController : IDisposable
                         detail.LogicalMeshFingerprint,
                         detail.OrderedIndexFingerprint,
                         detail.MeshCoordinateDecimals,
-                        detail.MeshCoordinateQuantizationStep));
+                        detail.MeshCoordinateQuantizationStep))
+                {
+                    ImaginaryAdmittivity = frame.ImaginaryAdmittivity,
+                    NeuralRealContrast = frame.NeuralRealContrast, NeuralImaginaryContrast = frame.NeuralImaginaryContrast
+                };
                 var polarity = presentation?.Polarity ?? ImagePolarity;
                 var gain = presentation?.Gain ?? ImageGain;
                 var imagePixelSize = VisualizationGeometry.ClampImagePixelSize(workspace.RoiImageCanvasSize);
                 nextImageSource = await Task.Run(() =>
-                    presentation is { ScaleCenter: { } center, ScaleRange: { } range } && range > 0.0
+                {
+                    components = replayImageRasterCache.CreateComponentImages(result, polarity, gain, replayContactStates,
+                        imagePixelSize, replay: true, presentation: presentation);
+                    if (components is not null)
+                        return components.Get(workspace.ReplayImageComponents.WantsImaginary(components.DefaultImaginary)).Bitmap.Value;
+                    return presentation is { ScaleCenter: { } center, ScaleRange: { } range } && range > 0.0
                         ? replayImageRasterCache.RenderWithPersistedPresentation(
                             result,
                             polarity,
@@ -759,14 +948,15 @@ internal sealed class ReplayVisualizationController : IDisposable
                             gain,
                             replayContactStates,
                             replayImageRasterCache,
-                            imagePixelSize)).ConfigureAwait(true);
+                            imagePixelSize);
+                }).ConfigureAwait(true);
                 if (version != Volatile.Read(ref replayFrameVersion))
                 {
                     return;
                 }
                 reconText =
                     $"{ReconstructionScale.ToDisplayLabel(detail.ReconstructionScaleStatus)} " +
-                    $"{conductivity.Min():F4} ~ {conductivity.Max():F4}";
+                    RealtimeVisualizationProjection.FormatImageRange(result);
                 var roiPoint = RoiVisualizationEngine.CreateRoiCurvePoint(
                     detail.SetLabel,
                     Math.Clamp(index, 0, frames.Count - 1) + 1,
@@ -828,15 +1018,23 @@ internal sealed class ReplayVisualizationController : IDisposable
                     };
             var nextContactSummary = FormatReplayContactSummary(contactFrame, replayContactStates);
 
+            if (version != Volatile.Read(ref replayFrameVersion))
+            {
+                return;
+            }
+
             displayedReplayFrameIndex = Math.Clamp(index, 0, frames.Count - 1);
             workspace.CommitReplayFramePresentation(
                 displayedReplayFrameIndex,
                 nextImageSource,
                 nextCurveGeometry,
+                frame.CapturedAt,
                 nextFrameSummary,
                 nextContactSummary,
-                $"回放状态：已就绪 · 帧 {displayIndex}/{frames.Count} · block {frame.BlockNumber}");
+                $"回放状态：已就绪 · 帧 {displayIndex}/{frames.Count} · block {frame.BlockNumber}", components);
+            RememberReplayFrame(runSource, frame);
             committed = true;
+            UpdateReplayRoiCursor();
             QueueTemporalViewRebuild();
         }
         catch (Exception ex)
@@ -1305,6 +1503,121 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.ReplayRoiAxisStart = chart.AxisStart;
         workspace.ReplayRoiAxisMiddle = chart.AxisMiddle;
         workspace.ReplayRoiAxisEnd = chart.AxisEnd;
+        UpdateReplayRoiCursor();
+    }
+
+    private void JumpToReplayTime(string input)
+    {
+        if (replayFrames.Count == 0)
+        {
+            workspace.ReplayTimeNavigationMessage = "当前线路没有可回放帧。";
+            return;
+        }
+
+        var referenceIndex = displayedReplayFrameIndex >= 0 ? displayedReplayFrameIndex : 0;
+        if (!ReplayTimeNavigator.TryParseLocalTime(
+                input,
+                replayFrames[referenceIndex].CapturedAt,
+                out var target))
+        {
+            workspace.ReplayTimeNavigationMessage =
+                "时间格式：yyyy-MM-dd HH:mm:ss.fff；同一天也可输入 HH:mm:ss.fff。";
+            return;
+        }
+
+        var index = ReplayTimeNavigator.FindNearestFrameIndex(replayFrames, target);
+        var frame = replayFrames[index];
+        var difference = Math.Abs((frame.CapturedAt - target).TotalMilliseconds);
+        workspace.ReplayTimeNavigationMessage =
+            $"最近帧：block {frame.BlockNumber} · {frame.CapturedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff} · 相差 {difference:F0} ms";
+        StopPlayback();
+        SelectReplayFrame(index);
+    }
+
+    private void HoverReplayRoiPoint(double canvasX)
+    {
+        var pointIndex = RoiVisualizationEngine.FindNearestRoiCurvePointIndex(
+            canvasX,
+            replayRoiSeries.Count);
+        if (pointIndex < 0)
+        {
+            return;
+        }
+
+        var point = replayRoiSeries[pointIndex];
+        workspace.ReplayRoiHoverText =
+            $"采集时间：{point.CapturedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff} · block {point.BlockNumber} · ROI {point.MeanConductivity:F6} · 点击查看图像";
+    }
+
+    private void SelectReplayRoiPoint(double canvasX)
+    {
+        var pointIndex = RoiVisualizationEngine.FindNearestRoiCurvePointIndex(
+            canvasX,
+            replayRoiSeries.Count);
+        if (pointIndex < 0)
+        {
+            return;
+        }
+
+        var point = replayRoiSeries[pointIndex];
+        var frameIndex = ReplayTimeNavigator.FindFrameIndexByBlock(replayFrames, point.BlockNumber);
+        if (frameIndex < 0)
+        {
+            workspace.ReplayRoiHoverText = "该 ROI 点没有对应的可回放图像帧。";
+            return;
+        }
+
+        workspace.ReplayJumpTimeText = point.CapturedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fff");
+        workspace.ReplayTimeNavigationMessage =
+            $"ROI 点已定位：block {point.BlockNumber} · {point.CapturedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff}";
+        StopPlayback();
+        SelectReplayFrame(frameIndex);
+    }
+
+    private void SelectReplayFrame(int index)
+    {
+        if (workspace.ReplayFrameIndex == index)
+        {
+            if (displayedReplayFrameIndex != index)
+            {
+                _ = ShowReplayFrameAsync(index);
+            }
+
+            return;
+        }
+
+        workspace.ReplayFrameIndex = index;
+    }
+
+    private void LeaveReplayRoiCurve() =>
+        workspace.ReplayRoiHoverText = "点击 ROI 曲线查看对应图像。";
+
+    private void ResetReplayRoiNavigation()
+    {
+        LeaveReplayRoiCurve();
+        workspace.ReplayRoiCursorVisibility = Visibility.Collapsed;
+    }
+
+    private void UpdateReplayRoiCursor()
+    {
+        if (displayedReplayFrameIndex < 0 || displayedReplayFrameIndex >= replayFrames.Count)
+        {
+            workspace.ReplayRoiCursorVisibility = Visibility.Collapsed;
+            return;
+        }
+
+        var block = replayFrames[displayedReplayFrameIndex].BlockNumber;
+        var pointIndex = replayRoiSeries.FindIndex(point => point.BlockNumber == block);
+        if (pointIndex < 0)
+        {
+            workspace.ReplayRoiCursorVisibility = Visibility.Collapsed;
+            return;
+        }
+
+        workspace.ReplayRoiCursorX = RoiVisualizationEngine.RoiCurvePointX(
+            pointIndex,
+            replayRoiSeries.Count);
+        workspace.ReplayRoiCursorVisibility = Visibility.Visible;
     }
 
     private static void ReportReplayRoiProgress(
@@ -1367,9 +1680,149 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.IsReplayPlaying = false;
     }
 
+    private ImagingFrameDetail? TryGetCachedReplayFrame(IImagingReplaySource source, int blockNumber)
+    {
+        lock (replayFrameCacheGate)
+        {
+            if (!replayFrameCache.TryGetValue((source, blockNumber), out var cached))
+            {
+                return null;
+            }
+
+            replayFrameCacheOrder.Remove(cached.Node);
+            replayFrameCacheOrder.AddLast(cached.Node);
+            return cached.Frame;
+        }
+    }
+
+    private void RememberReplayFrame(IImagingReplaySource source, ImagingFrameDetail frame)
+    {
+        lock (replayFrameCacheGate)
+        {
+            RememberReplayFrameUnsafe(source, frame);
+        }
+    }
+
+    private void RememberReplayFrameUnsafe(IImagingReplaySource source, ImagingFrameDetail frame)
+    {
+        var key = (source, frame.BlockNumber);
+        if (replayFrameCache.TryGetValue(key, out var existing))
+        {
+            replayFrameCacheOrder.Remove(existing.Node);
+        }
+
+        var node = replayFrameCacheOrder.AddLast(key);
+        replayFrameCache[key] = (frame, node);
+        while (replayFrameCache.Count > ReplayFrameCacheCapacity)
+        {
+            var oldest = replayFrameCacheOrder.First!;
+            replayFrameCache.Remove(oldest.Value);
+            replayFrameCacheOrder.RemoveFirst();
+        }
+    }
+
+    private void ScheduleReplayReadAhead()
+    {
+        var source = replaySource;
+        var detail = replayRunDetail;
+        var frames = replayFrames;
+        var index = displayedReplayFrameIndex;
+        if (source is null || detail is null || index < 0 || index >= frames.Count)
+        {
+            return;
+        }
+
+        lock (replayFrameCacheGate)
+        {
+            if (replayReadAheadPaused)
+            {
+                return;
+            }
+
+            replayReadAheadRequest = new ReplayReadAheadRequest(
+                source, detail.ImagingRunId, frames, index, replayCacheGeneration);
+            if (!replayReadAheadWorkerActive)
+            {
+                replayReadAheadWorkerActive = true;
+                replayReadAheadTask = Task.Run(ProcessReplayReadAhead);
+            }
+        }
+    }
+
+    private void ProcessReplayReadAhead()
+    {
+        while (true)
+        {
+            ReplayReadAheadRequest? request;
+            lock (replayFrameCacheGate)
+            {
+                request = replayReadAheadRequest;
+                replayReadAheadRequest = null;
+                if (request is null || replayReadAheadPaused)
+                {
+                    replayReadAheadWorkerActive = false;
+                    return;
+                }
+            }
+
+            for (var offset = 1; offset <= ReplayReadAheadCount; offset++)
+            {
+                var index = request.Index + offset;
+                if (index >= request.Frames.Count || Volatile.Read(ref replayFrameWorkerActive) != 0)
+                {
+                    break;
+                }
+
+                var block = request.Frames[index].BlockNumber;
+                lock (replayFrameCacheGate)
+                {
+                    if (request.Generation != replayCacheGeneration || replayReadAheadPaused ||
+                        replayReadAheadRequest is not null)
+                    {
+                        break;
+                    }
+
+                    if (replayFrameCache.ContainsKey((request.Source, block)))
+                    {
+                        continue;
+                    }
+                }
+
+                try
+                {
+                    var frame = request.Source.GetFrame(request.RunId, block);
+                    if (frame is not null)
+                    {
+                        lock (replayFrameCacheGate)
+                        {
+                            if (request.Generation == replayCacheGeneration && !replayReadAheadPaused)
+                            {
+                                RememberReplayFrameUnsafe(request.Source, frame);
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // The foreground request still reports a read failure if the
+                    // operator actually selects this frame.
+                    PublishDiagnostic($"Replay read-ahead skipped block={block}: {ex.Message}");
+                }
+            }
+        }
+    }
+
     internal void Clear()
     {
         Interlocked.Increment(ref replayFrameVersion);
+        lock (replayFrameCacheGate)
+        {
+            replayCacheGeneration++;
+            replayReadAheadRequest = null;
+            replayReadAheadPaused = false;
+            replayFrameCache.Clear();
+            replayFrameCacheOrder.Clear();
+        }
         lock (replayFrameRequestGate)
         {
             pendingReplayFrame = null;
@@ -1394,6 +1847,10 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.ReplayRoiAxisStart = string.Empty;
         workspace.ReplayRoiAxisMiddle = string.Empty;
         workspace.ReplayRoiAxisEnd = string.Empty;
+        workspace.ReplayFrameAcquiredAtText = "采集时间：—";
+        workspace.ReplayJumpTimeText = string.Empty;
+        workspace.ReplayTimeNavigationMessage = "输入本地时间，定位最近的采集帧。";
+        ResetReplayRoiNavigation();
         workspace.ReplayRoiSummary = "ROI：选择成像记录后可离线计算。";
         replayRoiSeries = [];
         replayFixedRoiSamples = [];
@@ -1408,9 +1865,10 @@ internal sealed class ReplayVisualizationController : IDisposable
         displayedReplayFrameIndex = -1;
     }
 
-    private (Task FrameDrain, Task RoiDrain) CancelAndCaptureReplayWork()
+    private (Task FrameDrain, Task RoiDrain, Task ReadAheadDrain) CancelAndCaptureReplayWork()
     {
         Interlocked.Increment(ref replayRoiCalculationVersion);
+        Interlocked.Increment(ref replayFrameVersion);
         Task frameDrain;
         lock (replayFrameRequestGate)
         {
@@ -1425,7 +1883,15 @@ internal sealed class ReplayVisualizationController : IDisposable
             roiDrain = replayRoiCalculationTask ?? Task.CompletedTask;
         }
 
-        return (frameDrain, roiDrain);
+        Task readAheadDrain;
+        lock (replayFrameCacheGate)
+        {
+            replayReadAheadPaused = true;
+            replayReadAheadRequest = null;
+            readAheadDrain = replayReadAheadTask;
+        }
+
+        return (frameDrain, roiDrain, readAheadDrain);
     }
 
     private void CancelReplayRoiCalculation()
@@ -1437,11 +1903,11 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
     }
 
-    private async Task DrainReplayWorkAsync((Task FrameDrain, Task RoiDrain) drain)
+    private async Task DrainReplayWorkAsync((Task FrameDrain, Task RoiDrain, Task ReadAheadDrain) drain)
     {
         try
         {
-            await Task.WhenAll(drain.FrameDrain, drain.RoiDrain).ConfigureAwait(true);
+            await Task.WhenAll(drain.FrameDrain, drain.RoiDrain, drain.ReadAheadDrain).ConfigureAwait(true);
         }
         catch (OperationCanceledException)
         {
@@ -1518,6 +1984,16 @@ internal sealed class ReplayVisualizationController : IDisposable
 
     public void Dispose()
     {
+        lock (replayFrameCacheGate)
+        {
+            replayReadAheadPaused = true;
+            replayReadAheadRequest = null;
+        }
+
+        workspace.ReplayTimeJumpRequested -= JumpToReplayTime;
+        workspace.ReplayRoiPointHovered -= HoverReplayRoiPoint;
+        workspace.ReplayRoiPointSelected -= SelectReplayRoiPoint;
+        workspace.ReplayRoiPointLeft -= LeaveReplayRoiCurve;
         replayTimer?.Stop();
         CancelReplayRoiCalculation();
         roiRebuildWorker.Cancel();
@@ -1525,6 +2001,13 @@ internal sealed class ReplayVisualizationController : IDisposable
     }
 
     private sealed record ReplayFrameRequest(int Index, int Version);
+
+    private sealed record ReplayReadAheadRequest(
+        IImagingReplaySource Source,
+        Guid RunId,
+        IReadOnlyList<ImagingFrameIndexEntry> Frames,
+        int Index,
+        int Generation);
 
     private sealed record ReplayRoiTimelineEntry(
         ImagingFrameIndexEntry? Frame,

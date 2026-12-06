@@ -1,3 +1,4 @@
+using EitHost.Core.Application.Experiments;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -88,7 +89,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     private const string RealtimeSignalViewModeTarget = "target";
     private const string RealtimeDemodDisplayModeRectangular = "rectangular";
     private const string RealtimeDemodDisplayModePolar = "polar";
-    private static readonly TimeSpan RealtimeShutdownWait = TimeSpan.FromMilliseconds(1000);
+    internal static readonly TimeSpan ShutdownDrainTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RealtimeUiFlushInterval = TimeSpan.FromMilliseconds(50);
     private static readonly TimeSpan BufferedAcquisitionPreviewInterval = TimeSpan.FromMilliseconds(500);
     private static readonly TimeSpan ReplayPlaybackInterval = TimeSpan.FromMilliseconds(150);
@@ -151,35 +152,35 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private readonly SerializedUiActionDispatcher uiActions;
     private readonly RawSegmentHdf5Writer rawSegmentHdf5Writer = new();
-    private AcquisitionSessionController acquisitionController => HardwareWorkspace.AcquisitionController;
+    private readonly AcquisitionSessionController acquisitionController;
     private BufferedAcquisitionPreviewPump bufferedAcquisitionPreviewPump => VisualizationWorkspace.BufferedAcquisitionPreviewPump;
-    private DdsRunController ddsRuns => HardwareWorkspace.DdsRunController;
-    private RealtimeSessionController realtimeSessions => RealtimeWorkspace.SessionController;
-    private RealtimeBackendController realtimeBackend => RealtimeWorkspace.BackendController;
-    private RealtimeDerivedPersistenceController derivedPersistence => RealtimeWorkspace.DerivedPersistenceController;
-    private RealtimeAcquisitionLoopController realtimeAcquisitionLoop => RealtimeWorkspace.AcquisitionLoopController;
-    private RealtimeReconstructionController realtimeReconstruction => RealtimeWorkspace.ReconstructionController;
-    private RealtimeTimingGateController realtimeTimingGate => RealtimeWorkspace.TimingGateController;
-    private RealtimeBlockConsumerController realtimeBlockConsumer => RealtimeWorkspace.BlockConsumerController;
-    private RealtimeContactDiagnosticController realtimeContactDiagnostics => RealtimeWorkspace.ContactDiagnosticController;
-    private RealtimeContactCalibrationController realtimeContactCalibration => RealtimeWorkspace.ContactCalibrationController;
-    private RealtimeReferenceLifecycleController realtimeReferenceLifecycle => RealtimeWorkspace.ReferenceLifecycleController;
+    private readonly DdsRunController ddsRuns;
+    private readonly RealtimeSessionController realtimeSessions;
+    private readonly RealtimeBackendController realtimeBackend;
+    private readonly RealtimeDerivedPersistenceController derivedPersistence;
+    private readonly RealtimeAcquisitionLoopController realtimeAcquisitionLoop;
+    private readonly RealtimeReconstructionController realtimeReconstruction;
+    private readonly RealtimeTimingGateController realtimeTimingGate;
+    private readonly RealtimeBlockConsumerController realtimeBlockConsumer;
+    private readonly RealtimeContactDiagnosticController realtimeContactDiagnostics;
+    private readonly RealtimeContactCalibrationController realtimeContactCalibration;
+    private readonly RealtimeReferenceLifecycleController realtimeReferenceLifecycle;
     private RealtimeReferenceActionController realtimeReferenceActions => RealtimeWorkspace.ReferenceActionController;
-    private RealtimeTemporalAnalysisController realtimeTemporalAnalysis => RealtimeWorkspace.TemporalAnalysisController;
-    private RealtimeRunCommandController realtimeRunCommands => RealtimeWorkspace.RunCommandController;
-    private RealtimeCalibrationArtifactController realtimeCalibrationArtifacts => RealtimeWorkspace.CalibrationArtifactController;
+    private readonly RealtimeTemporalAnalysisController realtimeTemporalAnalysis;
+    private readonly RealtimeRunCommandController realtimeRunCommands;
+    private readonly RealtimeCalibrationArtifactController realtimeCalibrationArtifacts;
     private ExperimentRunLifecycleController experimentRunLifecycle => ExperimentWorkspace.RunLifecycleController;
-    private RawAcquisitionPersistenceController rawPersistence => ExperimentWorkspace.RawAcquisitionPersistenceController;
-    private HardwareEvidenceController hardwareEvidence => HardwareWorkspace.EvidenceController;
-    private HardwareDiscoveryController hardwareDiscovery => HardwareWorkspace.DiscoveryController;
-    private HardwareRunCommandController hardwareRunCommands => HardwareWorkspace.RunCommandController;
-    private RealtimePairingRecoveryController pairingRecovery => HardwareWorkspace.PairingRecoveryController;
+    private readonly RawAcquisitionPersistenceController rawPersistence;
+    private readonly HardwareEvidenceController hardwareEvidence;
+    private readonly HardwareDiscoveryController hardwareDiscovery;
+    private readonly HardwareRunCommandController hardwareRunCommands;
+    private readonly RealtimePairingRecoveryController pairingRecovery;
     private DeviceRunParameterEditor runParameters => HardwareWorkspace.RunParameterEditor;
     private WslPyEidorsReconstructionOptions realtimeReconstructionOptions => realtimeBackend.Options;
     private RealtimePreviewStateStore realtimePreviewState => VisualizationWorkspace.RealtimePreviewState;
     private RealtimePreviewPump realtimePreviewPump => VisualizationWorkspace.RealtimePreviewPump;
-    private RealtimePreviewController realtimePreview => VisualizationWorkspace.RealtimePreviewController;
-    private RoiInteractionController roiInteractions => VisualizationWorkspace.RoiInteractionController;
+    private readonly RealtimePreviewController realtimePreview;
+    private readonly RoiInteractionController roiInteractions;
     private readonly IUsb2070NativeApi usb2070NativeApi;
     private readonly Func<bool> memoryPressureProbe;
     private readonly object panelLogGate = new();
@@ -196,7 +197,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     private readonly DataStoreStartupController dataStoreStartup;
     private readonly CanonicalExperimentReplaySource canonicalReplaySource;
     private ReplayVisualizationController replayController => VisualizationWorkspace.ReplayController;
-    private RealtimeRoiController realtimeRoi => VisualizationWorkspace.RealtimeRoiController;
+    private readonly RealtimeRoiController realtimeRoi;
     private readonly long autoFlushByteThreshold;
     private static DateTimeOffset lastMemoryPressureProbeAt = DateTimeOffset.MinValue;
     private static bool cachedMemoryPressureHigh;
@@ -224,7 +225,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     private string realtimeDemodDisplayMode = RealtimeDemodDisplayModeRectangular;
     private string realtimeImagePolarity = "normal";
     private double realtimeImageGain = 1.0;
-    private bool disposed;
+    private readonly object shutdownGate = new();
+    private Task? shutdownCompletion;
 
     public ApplicationCoordinatorViewModel()
         : this(new PnpInsertionMonitor(new WindowsPnpDeviceScanner()), new Usb2070NativeApi())
@@ -317,6 +319,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             currentSessionStartedAt,
             localApplicationDataPath: legacyApplicationDataPath);
         DataRootPath = dataLayout.RootPath;
+        PhaseCalibrations = new(DataRootPath);
         this.dataRootStorageService = dataRootStorageService ?? new DataRootStorageService(DataRootPath);
         var openDirectory = directoryOpener ?? OpenDirectoryInShell;
         sessionDirectory = Path.Combine(DataRootPath, "sessions", currentSessionId.ToString("N"));
@@ -333,6 +336,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         var backendController = new RealtimeBackendController(
             realtimeExchangeDirectory,
             realtimeReconstructionBackend);
+        NeuralBackend = new EitHost.Core.Reconstruction.Neural.NeuralBackendService(DataRootPath);
+        backendController.NeuralBackend = NeuralBackend;
         experimentCatalog = new ExperimentCatalog(dataLayout);
         realtimeDiagnostics = new RealtimeDiagnosticSink(
             dataLayout,
@@ -369,7 +374,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             dataLayout,
             experimentCatalog,
             backendController,
-            derivedArtifactHdf5Writer);
+            derivedArtifactHdf5Writer,
+            backendController.CaptureOfflineBackendFactory);
         var experimentRunLifecycleController = new ExperimentRunLifecycleController(
             dataLayout,
             experimentCatalog,
@@ -401,10 +407,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             new RealtimeWorkspaceViewModel(),
             new VisualizationWorkspaceViewModel());
         pseudo3dVisualization = new Pseudo3dVisualizationController(
-            presentation => PostToUi(() => ApplyPseudo3dPresentation(presentation)),
+            presentation => realtimePreview!.PublishPseudo3d(presentation),
             AddRealtimeDiagnostic,
             backendController,
-            presentation => derivedPersistence.PersistPseudo3dAsync(presentation));
+            presentation => derivedPersistence!.PersistPseudo3dAsync(presentation));
         ExperimentWorkspace.AttachRunLifecycleController(experimentRunLifecycleController);
         HardwareWorkspace.AttachRunParameterEditor(new DeviceRunParameterEditor(
             () => SelectedBoundPairing,
@@ -414,7 +420,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             () => RealtimeImagePolarity, () => RealtimeImageGain, PostToUi);
         VisualizationWorkspace.AttachReplayController(replay);
         ExperimentWorkspace.AttachExperimentDeletionPreparation(ReleaseExperimentReplayAsync);
-        VisualizationWorkspace.AttachRealtimePreviewController(new RealtimePreviewController(
+        realtimePreview = new RealtimePreviewController(
             VisualizationWorkspace,
             realtimePreviewState,
             new RealtimePreviewCallbacks(
@@ -425,20 +431,20 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 () => RealtimeImageGain,
                 () => PostToUi(() => OnPropertyChanged(nameof(RealtimeContactCalibrationExportStateText))),
                 AddRealtimeDiagnostic,
-                () => ShowRealtimeAuxiliary)));
-        VisualizationWorkspace.AttachRealtimeRoiController(new RealtimeRoiController(
+                () => ShowRealtimeAuxiliary));
+        realtimeRoi = new RealtimeRoiController(
             VisualizationWorkspace,
             realtimePreviewState,
             new RealtimeRoiCallbacks(
                 IsRealtimeDisplaySet,
                 RealtimePreviewController.ShouldUpdateRoiPreview,
                 RealtimePreviewController.ShouldUpdateFixedRoiTemporal,
-                (setLabel, readiness) => realtimePreview.PublishQualityAxes(setLabel, roiReadiness: readiness),
+                (setLabel, readiness) => realtimePreview!.PublishQualityAxes(setLabel, roiReadiness: readiness),
                 realtimePreview.RequestFlush,
                 () => PostToUi(() => SaveRoiCurveCommand?.RaiseCanExecuteChanged()),
-                (block, state) => derivedPersistence.QueueTrustedNeutralEvidence(block, state),
-                AddRealtimeDiagnostic)));
-        VisualizationWorkspace.AttachRoiInteractionController(new RoiInteractionController(
+                (block, state) => derivedPersistence!.QueueTrustedNeutralEvidenceAsync(block, state),
+                AddRealtimeDiagnostic));
+        roiInteractions = new RoiInteractionController(
             VisualizationWorkspace,
             realtimePreviewState,
             realtimePreview,
@@ -451,9 +457,9 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 PromptSaveFile,
                 message => StatusMessage = message,
                 message => AddPanelLog(ExportLogs, message),
-                PostToUi)));
-        RealtimeWorkspace.AttachSessionController(new RealtimeSessionController());
-        RealtimeWorkspace.AttachCalibrationArtifactController(new RealtimeCalibrationArtifactController(
+                PostToUi));
+        realtimeSessions = new RealtimeSessionController();
+        realtimeCalibrationArtifacts = new RealtimeCalibrationArtifactController(
             realtimeSessions,
             DataRootPath,
             new RealtimeCalibrationArtifactCallbacks(
@@ -477,18 +483,19 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                     SaveRealtimeDeviceCalibrationCommand?.RaiseCanExecuteChanged();
                     OnPropertyChanged(nameof(RealtimeContactCalibrationExportStateText));
                 },
-                NotifyRealtimeRunStateChanged)));
-        RealtimeWorkspace.AttachBackendController(backendController);
+                NotifyRealtimeRunStateChanged));
+        realtimeBackend = backendController;
+        UpdateExpectedImageComponents();
         backendController.StateChanged += () => PostToUi(RaiseRealtimeBackendPropertiesChanged);
-        RealtimeWorkspace.AttachDerivedPersistenceController(new RealtimeDerivedPersistenceController(
+        derivedPersistence = new RealtimeDerivedPersistenceController(
             dataLayout,
             experimentCatalog,
             derivedArtifactHdf5Writer,
             backendExchangeArchiver,
             AddRealtimeDiagnostic,
             ReportRealtimeOperatorDiagnostic,
-            RequestStorageStop));
-        RealtimeWorkspace.AttachReconstructionController(new RealtimeReconstructionController(
+            RequestStorageStop);
+        realtimeReconstruction = new RealtimeReconstructionController(
             backendController,
             derivedPersistence,
             new RealtimeReconstructionCallbacks(
@@ -546,8 +553,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 }),
                 state => ShowRealtimeAuxiliary && RealtimePreviewController.ShouldUpdateBoundaryFitPreview(state),
                 RealtimePreviewController.ShouldUpdateImagePreview,
-                RealtimePreviewController.ShouldUpdateStatus)));
-        RealtimeWorkspace.AttachContactDiagnosticController(new RealtimeContactDiagnosticController(
+                RealtimePreviewController.ShouldUpdateStatus));
+        realtimeContactDiagnostics = new RealtimeContactDiagnosticController(
             new RealtimeContactDiagnosticCallbacks(
                 AddRealtimeDiagnostic,
                 TryCaptureRealtimeRawRing,
@@ -559,16 +566,16 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 realtimePreview.PublishReconstructionActivity,
                 realtimePreview.PublishPreReferenceContactDiagnostic,
                 realtimePreview.QueueLog,
-                realtimeCalibrationArtifacts.Invalidate)));
-        RealtimeWorkspace.AttachContactCalibrationController(new RealtimeContactCalibrationController(
+                realtimeCalibrationArtifacts.Invalidate));
+        realtimeContactCalibration = new RealtimeContactCalibrationController(
             DataRootPath,
             new RealtimeContactCalibrationCallbacks(
                 AddRealtimeDiagnostic,
                 realtimePreview.PublishReferenceSummary,
                 realtimePreview.PublishContactSummary,
                 realtimePreview.PublishReferenceInvalidated,
-                realtimeCalibrationArtifacts.RaiseStateChanged)));
-        RealtimeWorkspace.AttachReferenceLifecycleController(new RealtimeReferenceLifecycleController(
+                realtimeCalibrationArtifacts.RaiseStateChanged));
+        realtimeReferenceLifecycle = new RealtimeReferenceLifecycleController(
             synchronizedReferenceActionGate,
             derivedPersistence,
             realtimeContactCalibration,
@@ -587,7 +594,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 CreateRealtimeReferenceModeStatus,
                 realtimeCalibrationArtifacts.ClearCompleted,
                 NotifyRealtimeReferenceUi,
-                PublishRealtimeReferenceSwitchUi)));
+                PublishRealtimeReferenceSwitchUi));
         RealtimeWorkspace.AttachReferenceActionController(new RealtimeReferenceActionController(
             RealtimeWorkspace,
             realtimeSessions,
@@ -611,17 +618,17 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                     OnPropertyChanged(nameof(RealtimeManualReferenceActionText));
                 },
                 RaiseRealtimeCanExecuteChanged)));
-        RealtimeWorkspace.AttachTemporalAnalysisController(new RealtimeTemporalAnalysisController(
+        realtimeTemporalAnalysis = new RealtimeTemporalAnalysisController(
             new RealtimeTemporalAnalysisCallbacks(
                 AddRealtimeDiagnostic,
                 realtimeReferenceLifecycle.InvalidateProvisionalReference,
                 NotifyRealtimeReferenceUi,
-                realtimeRoi.PublishNeutral,
+                realtimeRoi.PublishNeutralAsync,
                 realtimePreview.QueueNeutralImage,
                 realtimePreview.PublishReconstructionActivity,
                 realtimePreview.QueueLog,
-                RealtimePreviewController.ShouldUpdateStatus)));
-        RealtimeWorkspace.AttachTimingGateController(new RealtimeTimingGateController(
+                RealtimePreviewController.ShouldUpdateStatus));
+        realtimeTimingGate = new RealtimeTimingGateController(
             new RealtimeTimingGateCallbacks(
                 AddRealtimeDiagnostic,
                 realtimePreview.QueueLog,
@@ -632,32 +639,17 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 realtimeReferenceLifecycle.InvalidateProvisionalReference,
                 NotifyRealtimeReferenceUi,
                 RealtimeTemporalAnalysisController.ResetWindow,
-                CreateRealtimeReferenceModeStatus)));
-        RealtimeWorkspace.AttachBlockConsumerController(new RealtimeBlockConsumerController(
+                CreateRealtimeReferenceModeStatus));
+        realtimeBlockConsumer = new RealtimeBlockConsumerController(
             derivedPersistence,
             realtimeTimingGate,
             realtimeReconstruction,
-            new RealtimeBlockAnalysisCallbacks(
-                realtimeTemporalAnalysis.ApplyPendingDiscontinuities,
-                realtimePreview.TryPublishDemodAlignedRaw,
-                realtimeContactDiagnostics.UpdateDiagnostics,
-                realtimeReferenceLifecycle.ResetIncompatibleStartupReference,
-                RealtimeReferenceLifecycleController.ResetStartupProgress,
-                realtimeReferenceLifecycle.AccumulateCandidatesAsync,
-                realtimeContactCalibration.UpdateAccumulator,
-                realtimeContactCalibration.BuildTemplateDisplayPackage,
-                RealtimeContactDiagnosticSerializer.SerializeTemplateDisplayPackage,
-                (config, state, block) => pairingRecovery.UpdateSelfCheck(config, state, block),
-                realtimeReferenceLifecycle.CommitPreparedSwitch,
-                RealtimeReferenceLifecycleController.AnalyzeBaseline,
-                RealtimeContactDiagnosticSerializer.SerializeCandidateDiagnosticWithAdaptiveTrace,
-                RealtimeReferenceLifecycleController.CreateReferenceStatus,
-                RealtimeReferenceLifecycleController.TryEstimateCommonScale,
-                realtimeReferenceLifecycle.TryLockStartupDegradedReference,
-                RealtimeTemporalAnalysisController.ResetWindow,
-                realtimeReferenceLifecycle.TryLockReference,
-                realtimeTemporalAnalysis.CreateSelection,
-                realtimeTemporalAnalysis.HandleNoChange),
+            realtimeTemporalAnalysis,
+            realtimeReferenceLifecycle,
+            realtimeContactDiagnostics,
+            realtimeContactCalibration,
+            realtimePreview,
+            (config, state, block) => pairingRecovery!.UpdateSelfCheck(config, state, block),
             new RealtimeBlockPresentationCallbacks(
                 AddRealtimeDiagnostic,
                 realtimePreview.QueueLog,
@@ -669,8 +661,23 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 realtimePreview.PublishSignal,
                 RaiseRealtimeReferenceCommandsChanged,
                 CreateRealtimeReferenceModeStatus,
-                RealtimePreviewController.ComposeImagingSummary)));
-        RealtimeWorkspace.AttachAcquisitionLoopController(new RealtimeAcquisitionLoopController(
+                RealtimePreviewController.ComposeImagingSummary));
+        realtimeBlockConsumer.CalibrationObserver = (config, state, block, eligible) =>
+        {
+            var acquired = RealtimeDerivedPersistenceController.CalculateBlockAcquiredAt(config, state, block);
+            // The electrical standard has its own coherence check and does not require a tank reference.
+            if (block.IsHighQuality && Volatile.Read(ref resistorCapture) is { } resistor && resistor.RunId == config.ImagingRunId)
+                resistor.Observe(config.ImagingRunId, block.BlockNumber, acquired, block.MeanReal208, block.MeanImaginary208);
+            NeuralBackend.Calibration.Observe(
+                NeuralIdentity(config.Pairing), config.ImagingRunId, state.ReferenceEpoch,
+                config.DacSettings.ActualFrequencyHz, block.BlockNumber,
+                acquired,
+                block.MeanReal208, block.MeanImaginary208, eligible && !state.ReferenceIsProvisional);
+            if (eligible && !state.ReferenceIsProvisional && !state.ReferenceInvalidated &&
+                Volatile.Read(ref bucketCapture) is { } capture && capture.IsArmed)
+                capture.Observe(BucketContext(config, state), block.BlockNumber, acquired, block.MeanReal208, block.MeanImaginary208);
+        };
+        realtimeAcquisitionLoop = new RealtimeAcquisitionLoopController(
             usb2070NativeApi,
             new RealtimeAcquisitionLoopCallbacks(
                 AddRealtimeDiagnostic,
@@ -682,13 +689,13 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 realtimeContactCalibration.InitializeAdaptiveThresholdState,
                 experimentRunLifecycle.RegisterConfig,
                 realtimeBlockConsumer.ConsumeAsync,
-                 (sampleRateHz, readRows) => rawPersistence.GetRealtimeFlushByteThreshold(sampleRateHz, readRows),
-                 (batch, config, state) => rawPersistence.PersistRealtimeAsync(batch, config, state),
-                 (config, state, publishReady) => rawPersistence.CompleteRealtimeAsync(config, state, publishReady),
+                 (sampleRateHz, readRows) => rawPersistence!.GetRealtimeFlushByteThreshold(sampleRateHz, readRows),
+                 (batch, config, state) => rawPersistence!.PersistRealtimeAsync(batch, config, state),
+                 (config, state, publishReady) => rawPersistence!.CompleteRealtimeAsync(config, state, publishReady),
                  derivedPersistence.DrainAsync,
                  SendRealtimeDdsCommandAsync,
                 experimentRunLifecycle.CompleteRun,
-                CompleteRealtimeAcquisitionLoopUi, realtimeBlockConsumer.ConsumeAsync)));
+                CompleteRealtimeAcquisitionLoopUiAsync, realtimeBlockConsumer.ConsumeAsync));
         VisualizationWorkspace.AttachRealtimePreviewPump(new RealtimePreviewPump(
             GetUiDispatcher,
             () => realtimeSessions.ActiveSetCount > 0,
@@ -698,26 +705,26 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         var acquisitionSessions = new AcquisitionSessionController(
             usb2070NativeApi,
             this.memoryPressureProbe,
-            (session, values, capturedAt, reason) => rawPersistence.AutoSave(session, values, capturedAt, reason),
+            (session, values, capturedAt, reason) => rawPersistence!.AutoSave(session, values, capturedAt, reason),
             (session, droppedValues, totalDroppedValues) =>
-                rawPersistence.NotifyDroppedValues(session, droppedValues, totalDroppedValues),
+                rawPersistence!.NotifyDroppedValues(session, droppedValues, totalDroppedValues),
             message => AddPanelLog(AcquisitionLogs, message));
-        HardwareWorkspace.AttachAcquisitionController(acquisitionSessions);
-        HardwareWorkspace.AttachDdsRunController(new DdsRunController(
+        acquisitionController = acquisitionSessions;
+        ddsRuns = new DdsRunController(
             PostToUi,
-            (pairing, status) => hardwareRunCommands.ApplyFiniteScanStatus(pairing, status),
-            (pairing, status) => hardwareRunCommands.CompleteFiniteScanAsync(pairing, status),
+            (pairing, status) => hardwareRunCommands!.ApplyFiniteScanStatus(pairing, status),
+            (pairing, status) => hardwareRunCommands!.CompleteFiniteScanAsync(pairing, status),
             (pairing, ex) =>
             {
                 AddPanelLog(DdsCommandLogs, $"{DateTime.Now:HH:mm:ss} {pairing.Title} 有限扫描状态监控失败 {ex.Message}");
                 StatusMessage = $"{pairing.Title} 有限扫描状态监控失败：{ex.Message}；请手动停止激励。";
-            }));
-        HardwareWorkspace.AttachEvidenceController(new HardwareEvidenceController(
+            });
+        hardwareEvidence = new HardwareEvidenceController(
             HardwareWorkspace,
             CreateHardwareEvidenceSnapshot,
             resolvedHardwareSmokeCapture,
-            message => StatusMessage = message, () => realtimeDiagnostics.GlobalLogPath));
-        HardwareWorkspace.AttachDiscoveryController(new HardwareDiscoveryController(
+            message => StatusMessage = message, () => realtimeDiagnostics.GlobalLogPath);
+        hardwareDiscovery = new HardwareDiscoveryController(
             HardwareWorkspace,
             insertionMonitor,
             usb2070NativeApi,
@@ -730,8 +737,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 runParameters.Initialize,
                 RaiseHardwarePairingCommandStates,
                 value => CurrentSessionName = value,
-                RaiseRealtimeDashboardStateChanged)));
-        ExperimentWorkspace.AttachRawAcquisitionPersistenceController(new RawAcquisitionPersistenceController(
+                RaiseRealtimeDashboardStateChanged));
+        rawPersistence = new RawAcquisitionPersistenceController(
             ExperimentWorkspace,
             acquisitionController,
             dataLayout,
@@ -751,8 +758,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                  message => AddPanelLog(AcquisitionLogs, message),
                  message => AddPanelLog(RealtimeImagingLogs, message),
                  message => StatusMessage = message,
-                 AddRealtimeDiagnostic)));
-        RealtimeWorkspace.AttachRunCommandController(new RealtimeRunCommandController(
+                 AddRealtimeDiagnostic));
+        realtimeRunCommands = new RealtimeRunCommandController(
             realtimeSessions,
             acquisitionController,
             ddsRuns,
@@ -770,14 +777,14 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 pairing => SelectedRealtimeDisplayPairing = pairing,
                 IsRealtimeDisplaySet,
                 ResetRealtimeStartPresentation,
-                pairing => hardwareRunCommands.CreateUsbDevice(pairing),
+                pairing => hardwareRunCommands!.CreateUsbDevice(pairing),
                 GetRealtimeReadRows,
                 GetInterferenceFrequencyHzForPairing,
                 backendController.GetValidatedStartProfile,
                 () => ContactSubjectProfile,
                 () => ContactFirmwareBuildId,
                 () => ContactKnownAllConnectedCalibrationArmed,
-                () => pairingRecovery.CreatePairingMapSummary(),
+                () => pairingRecovery!.CreatePairingMapSummary(),
                 PublishRealtimeRunSnapshot,
                 snapshot => PostToUi(() => RealtimeWorkspace.ApplyReferenceSnapshot(snapshot)),
                 state => _ = realtimeCalibrationArtifacts.ObserveRunAsync(state),
@@ -786,28 +793,24 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 message => StatusMessage = message,
                 NotifyRealtimeRunStateChanged,
                 RaiseRealtimeCanExecuteChanged,
-                () => new Pseudo3dRunSelection(Pseudo3dEnabled, SelectedPseudo3dLowerPairing, SelectedPseudo3dUpperPairing))));
-        HardwareWorkspace.AttachPairingRecoveryController(new RealtimePairingRecoveryController(
+                () => new Pseudo3dRunSelection(Pseudo3dEnabled, SelectedPseudo3dLowerPairing, SelectedPseudo3dUpperPairing),
+                (pairing, parameters) => NeuralBackend.ValidateStart(NeuralIdentity(pairing),
+                    parameters.RealtimeReconstructionRoute, parameters.DdsFrequencyHz),
+                () => backendController.Options.ComplexPrecision,
+                config => PhaseCalibrations.Resolve(PhysicsPhaseCalibrationStore.DeviceKey(config.Pairing.Pairing), config.PhaseSettings)));
+        pairingRecovery = new RealtimePairingRecoveryController(
             HardwareWorkspace,
-            hardwareDiscovery,
-            experimentCatalog,
-            currentSessionId,
-            realtimeSessions,
-            realtimeRunCommands,
-            realtimePreview,
             new RealtimePairingRecoveryCallbacks(
-                IsCatalogReady,
                 PostToUi,
                 AddRealtimeDiagnostic,
-                message => AddPanelLog(RealtimeImagingLogs, message),
                 message => StatusMessage = message,
-                () =>
+                (setLabel, message) =>
                 {
-                    RaiseRealtimeDashboardStateChanged();
-                    RaiseRunStateChanged();
-                    RaiseHardwarePairingCommandStates();
-                })));
-        HardwareWorkspace.AttachRunCommandController(new HardwareRunCommandController(
+                    realtimePreview.PublishReconstructionActivity(setLabel, "重构状态：拓扑自检提示 · 请核对信号与绑定");
+                    realtimePreview.PublishSummary(setLabel, message);
+                    realtimePreview.QueueLog($"{DateTime.Now:HH:mm:ss} {message}");
+                }));
+        hardwareRunCommands = new HardwareRunCommandController(
             acquisitionController,
             ddsRuns,
             realtimeSessions,
@@ -827,7 +830,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 message => AddPanelLog(DdsCommandLogs, message),
                 message => AddPanelLog(AcquisitionLogs, message),
                 message => AddPanelLog(RealtimeImagingLogs, message),
-                message => StatusMessage = message)));
+                message => StatusMessage = message));
         VisualizationWorkspace.AttachBufferedAcquisitionPreviewPump(new BufferedAcquisitionPreviewPump(
             acquisitionSessions,
             GetUiDispatcher,
@@ -909,11 +912,11 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             realtimeReferenceActions.UseSelectedReference,
             realtimeReferenceActions.CanUseSelectedReference);
         CaptureRealtimeRawRingCommand = new RelayCommand(CaptureRealtimeRawRing, CanCaptureRealtimeRawRing);
-        SaveRealtimeContactCalibrationCommand = new RelayCommand(
-            realtimeCalibrationArtifacts.SaveSelectedSessionCalibration,
+        SaveRealtimeContactCalibrationCommand = new AsyncRelayCommand(
+            realtimeCalibrationArtifacts.SaveSelectedSessionCalibrationAsync,
             realtimeCalibrationArtifacts.CanSaveSelectedSessionCalibration);
-        SaveRealtimeDeviceCalibrationCommand = new RelayCommand(
-            realtimeCalibrationArtifacts.SaveSelectedDeviceCalibration,
+        SaveRealtimeDeviceCalibrationCommand = new AsyncRelayCommand(
+            realtimeCalibrationArtifacts.SaveSelectedDeviceCalibrationAsync,
             realtimeCalibrationArtifacts.CanSaveSelectedDeviceCalibration);
         SyncStartCommand = new AsyncRelayCommand(hardwareRunCommands.SyncStartAsync, hardwareRunCommands.CanSyncStart);
         StopAllDevicesCommand = new AsyncRelayCommand(hardwareRunCommands.StopAllAsync, hardwareRunCommands.CanStopAll);
@@ -943,7 +946,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         RefreshImagingRunsCommand = replayController.RefreshCommand;
         ToggleReplayPlaybackCommand = replayController.TogglePlaybackCommand;
         CalculateReplayRoiCommand = replayController.CalculateRoiCommand;
-        SaveRoiCurveCommand = new RelayCommand(roiInteractions.Save, roiInteractions.CanSave);
+        SaveRoiCurveCommand = new AsyncRelayCommand(roiInteractions.SaveAsync, roiInteractions.CanSave);
         ClearRealtimeRoiCurveCommand = new RelayCommand(roiInteractions.Clear);
         HardwareWorkspace.ConfigureCommands(new HardwareWorkspaceCommands(
             InitializeBaselineCommand,
@@ -1017,6 +1020,12 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     public bool HasUnreviewedErrors => operatorStatus.HasUnreviewedErrors;
 
     public string UnreviewedErrorSummary => operatorStatus.UnreviewedErrorSummary;
+
+    internal void ReportDispatcherFailure(Exception exception) =>
+        operatorStatus.Report($"工作站界面异常，请检查当前操作：{exception.Message}", StatusSeverity.Error);
+
+    internal void ReportFontRecovery() =>
+        operatorStatus.Report("系统字体读取失败，已切换到内置字体。", StatusSeverity.Warning);
 
     public string DataRootStorageSummary => ExperimentWorkspace.DataRootStorageSummary;
 
@@ -1099,7 +1108,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private void OnRunParameterPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
+        UpdateExpectedImageComponents();
         RaiseRunParameterPropertyChanges();
+        OnPropertyChanged(nameof(RealtimeSolverFamily));
+        OnPropertyChanged(nameof(RealtimeReconstructionRouteOptions));
         OnPropertyChanged(nameof(RealtimeOperatingPointHint));
         OnPropertyChanged(nameof(DemodEffectiveDiscardSummary));
         OnPropertyChanged(nameof(RealtimeBlockModeCode));
@@ -1117,6 +1129,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         {
             Usb2070DeviceNumber = value.Pairing.Usb2070DeviceNumber;
             runParameters.Load(value);
+            OnPropertyChanged(nameof(RealtimeSolverFamily));
+            OnPropertyChanged(nameof(RealtimeReconstructionRouteOptions));
         }
 
         RaiseDdsCanExecuteChanged();
@@ -1343,26 +1357,27 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     public bool RealtimeSaveRawAcquisitionHdf5
     {
         get => RealtimeStoragePolicy.From(RealtimeStorageMode).PersistContinuousRaw;
-        set => RealtimeStorageMode = value
-            ? RealtimeStoragePolicy.FullRecordValue
-            : RealtimeStoragePolicy.PreviewValue;
+        set
+        {
+            if (value != RealtimeSaveRawAcquisitionHdf5)
+                RealtimeStorageMode = value ? RealtimeStoragePolicy.DefaultValue : RealtimeStoragePolicy.PreviewValue;
+        }
     }
 
     public bool RealtimeSaveReconstructionResults { get => runParameters.RealtimeSaveReconstructionResults; set => runParameters.RealtimeSaveReconstructionResults = value; }
 
-    // V411: full record is the safe default; preview is the explicit no-persistence mode.
     public bool RealtimePersistImagingFrames
     {
         get => RealtimeStoragePolicy.From(RealtimeStorageMode).PersistImagingFrames;
         set
         {
-            if (value && RealtimeStorageMode == RealtimeStoragePolicy.PreviewValue)
+            if (value)
             {
                 RealtimeStorageMode = RealtimeStoragePolicy.FullRecordValue;
             }
-            else if (!value)
+            else if (RealtimePersistImagingFrames)
             {
-                RealtimeStorageMode = RealtimeStoragePolicy.PreviewValue;
+                RealtimeStorageMode = RealtimeStoragePolicy.RawAndDemodValue;
             }
         }
     }
@@ -1372,6 +1387,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     public string RealtimeStorageModeSummary => RealtimeStorageMode switch
     {
         RealtimeStoragePolicy.PreviewValue => "仅预览：不写入数据库，不自动保存 raw/解调/重构文件",
+        RealtimeStoragePolicy.RawAndDemodValue => "连续保存原始 AD、解调和离线重构所需的参考与质量信息；图像实时预览，可在实验记录中离线重构并保存。",
         _ => "完整记录：连续保存全部原始采集、解调状态与成功的电导率结果"
     };
 
@@ -1408,7 +1424,11 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public string RealtimeAcquisitionStateText => acquisitionController.ActiveCount > 0 || IsRealtimeImagingActive ? "RUN" : "空闲";
 
-    public string RealtimeReconstructionRoute { get => runParameters.RealtimeReconstructionRoute; set => runParameters.RealtimeReconstructionRoute = value; }
+    public string RealtimeReconstructionRoute
+    {
+        get => runParameters.RealtimeReconstructionRoute;
+        set { if (!string.IsNullOrWhiteSpace(value)) runParameters.RealtimeReconstructionRoute = value; }
+    }
 
     public bool RealtimeUseCustomLambda { get => runParameters.RealtimeUseCustomLambda; set => runParameters.RealtimeUseCustomLambda = value; }
 
@@ -2001,12 +2021,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public IReadOnlyList<Usb2070TriggerSource> AcquisitionTriggerSources { get; } = Enum.GetValues<Usb2070TriggerSource>();
 
-    public IReadOnlyList<SelectionOption> RealtimeReconstructionRouteOptions { get; } =
-    [
-        new("NOSER RM", "noser_rm"),
-        new("Laplace RM", "laplace_rm"),
-        new("Curvature RM", "curvature_rm")
-    ];
+    public IReadOnlyList<SelectionOption> RealtimeReconstructionRouteOptions =>
+        RealtimeSolverFamily == "neural"
+            ? [new("轻量 WCCN · 快速成像", "neural_wccn"), new("深层残差 U-Net · 质量优先", "neural_resunet")]
+            : [new("NOSER RM", "noser_rm"), new("Laplace RM", "laplace_rm"), new("Curvature RM", "curvature_rm")];
 
     public IReadOnlyList<SelectionOption> RealtimeDynamicKalmanModeOptions { get; } =
     [
@@ -2017,6 +2035,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public IReadOnlyList<SelectionOption> RealtimeStorageModeOptions { get; } =
     [
+        new("采集记录：原始 AD + 解调", RealtimeStoragePolicy.RawAndDemodValue),
         new("完整记录：raw + 解调 + 重构", RealtimeStoragePolicy.FullRecordValue),
         new("仅预览：不入库、不自动保存", RealtimeStoragePolicy.PreviewValue)
     ];
@@ -2119,9 +2138,9 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public RelayCommand CaptureRealtimeRawRingCommand { get; }
 
-    public RelayCommand SaveRealtimeContactCalibrationCommand { get; }
+    public AsyncRelayCommand SaveRealtimeContactCalibrationCommand { get; }
 
-    public RelayCommand SaveRealtimeDeviceCalibrationCommand { get; }
+    public AsyncRelayCommand SaveRealtimeDeviceCalibrationCommand { get; }
 
     public AsyncRelayCommand SyncStartCommand { get; }
 
@@ -2173,7 +2192,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public AsyncRelayCommand CalculateReplayRoiCommand { get; }
 
-    public RelayCommand SaveRoiCurveCommand { get; }
+    public AsyncRelayCommand SaveRoiCurveCommand { get; }
 
     public RelayCommand ClearRealtimeRoiCurveCommand { get; }
 
@@ -2474,6 +2493,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private void ResetRealtimeStartPresentation(RealtimeStartPresentation presentation)
     {
+        SaveRoiCurveCommand.RaiseCanExecuteChanged();
         RealtimeImageSource = null;
         RealtimeImageStats = presentation.ImageStats;
         SetRealtimeReferenceInvalidated(false);
@@ -2547,25 +2567,22 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             state.Config?.StoragePolicy.KeepRawRingBuffer == true;
     }
 
-    private void CompleteRealtimeAcquisitionLoopUi(
+    private async Task CompleteRealtimeAcquisitionLoopUiAsync(
         RealtimeImagingRunConfig config,
         RealtimeRunState state)
     {
-        PostToUi(() =>
+        await InvokeOnUiAsync(() =>
         {
             realtimeSessions.MarkLoopStopped(config.SetLabel);
             ddsRuns.MarkStopped(config.SetLabel);
-            if (config.PersistImagingFrames)
-            {
-                _ = RefreshImagingRunsAsync();
-            }
-
             FlushRealtimePreviewSnapshots();
-            _ = FinalizeLiveReplayAsync(config.ImagingRunId, state.TotalRawSamples, config.SetLabel);
             realtimePreview.StopPump();
             AddPanelLog(RealtimeImagingLogs, $"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime imaging stopped");
             RaiseRunStateChanged();
-        });
+        }).ConfigureAwait(false);
+        if (config.PersistImagingFrames)
+            await FinalizeLiveReplayAsync(config.ImagingRunId, state.TotalRawSamples, config.SetLabel)
+                .ConfigureAwait(false);
     }
 
     private void RaiseRealtimeReferenceCommandsChanged()
@@ -2853,12 +2870,24 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             return;
         }
 
+        // Keep at most one displayed live frame awaiting its durable receipt.
+        // Pending snapshots remain in the existing latest-only preview store.
+        if (derivedPersistence.HasPendingLivePresentation)
+        {
+            return;
+        }
+
         var update = realtimePreview.CreateDisplayUpdate(setLabel);
         ApplyRealtimePreviewUiUpdate(update);
     }
 
     private void ApplyRealtimePreviewUiUpdate(RealtimePreviewUiUpdate update)
     {
+        if (update.Pseudo3d is { } pseudo3d)
+        {
+            ApplyPseudo3dPresentation(pseudo3d);
+        }
+
         if (!string.IsNullOrWhiteSpace(update.ReferenceSummary))
         {
             RealtimeReferenceSummary = update.ReferenceSummary;
@@ -2951,6 +2980,13 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             return;
         }
 
+        // Keep at most one displayed live frame awaiting its durable receipt.
+        // Pending snapshots remain in the existing latest-only preview store.
+        if (derivedPersistence.HasPendingLivePresentation)
+        {
+            return;
+        }
+
         var update = realtimePreview.CreatePendingUpdate();
         ApplyRealtimePreviewUiUpdate(update);
     }
@@ -2972,20 +3008,22 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             return false;
         }
 
-        var batch = new RealtimeRawBatch<RealtimeRawPersistenceContext>(
-            new RealtimeRawPersistenceContext(
-                config.Pairing,
-                config.ExcitationMetadata,
-                acquisition),
-            snapshot.Segments,
-            snapshot.ValueCount,
-            state.RunCoordinator.AllocateRawSegmentSequence(),
-            Math.Max(0, state.TotalRawSamples - (snapshot.ValueCount / Usb2070Constants.RequiredMeasurementChannelCount)),
-            state.TotalRawSamples,
-            snapshot.StartedAt,
-            $"raw-ring-{reason}",
-            []);
-        var persistenceTask = rawPersistence.PersistRealtimeAsync(batch, config, state);
+        var sequence = state.RunCoordinator.AllocateRawSegmentSequence();
+        var endSampleIndex = state.TotalRawSamples;
+        var persistenceTask = Task.Run(() =>
+        {
+            var batch = new RealtimeRawBatch<RealtimeRawPersistenceContext>(
+                new RealtimeRawPersistenceContext(config.Pairing, config.ExcitationMetadata, acquisition),
+                snapshot.Segments,
+                snapshot.ValueCount,
+                sequence,
+                Math.Max(0, endSampleIndex - snapshot.ValueCount / Usb2070Constants.RequiredMeasurementChannelCount),
+                endSampleIndex,
+                snapshot.StartedAt,
+                $"raw-ring-{reason}",
+                []);
+            return rawPersistence.PersistRealtimeAsync(batch, config, state);
+        });
         state.RunCoordinator.TrackRawPersistence(persistenceTask);
 
         AddRealtimeDiagnostic(
@@ -3154,8 +3192,14 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         }
     }
 
+    private void UpdateExpectedImageComponents() =>
+        VisualizationWorkspace.RealtimeImageComponents.ExpectComplex(
+            realtimeReconstructionOptions.ComplexPrecision is not null ||
+            EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(RealtimeReconstructionRoute));
+
     private void RaiseRealtimeBackendPropertiesChanged()
     {
+        UpdateExpectedImageComponents();
         OnPropertyChanged(nameof(RealtimeBackendDistroName));
         OnPropertyChanged(nameof(RealtimeBackendRepositoryPath));
         OnPropertyChanged(nameof(RealtimeBackendProfileOptions));
@@ -3232,105 +3276,128 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         return Math.Clamp(availableBytes / 32, MinAutoFlushBytes, MaxAutoFlushBytes);
     }
 
-    public async Task ShutdownAsync(TimeSpan? shutdownWait = null)
-    {
-        if (disposed)
-        {
-            return;
-        }
-
-        var wait = NormalizeShutdownWait(shutdownWait);
-        realtimeRunCommands.RequestStop(showIdleMessage: false);
-        await WaitForRealtimeImagingShutdownAsync(wait).ConfigureAwait(true);
-        await StopTrackedExcitationsWithTimeoutAsync(wait).ConfigureAwait(true);
-        Dispose();
-    }
+    public Task ShutdownAsync(TimeSpan? shutdownWait = null) =>
+        DisposeResourcesAsync().WaitAsync(NormalizeShutdownWait(shutdownWait));
 
     private static TimeSpan NormalizeShutdownWait(TimeSpan? shutdownWait)
     {
         if (shutdownWait is not { } wait || wait <= TimeSpan.Zero)
         {
-            return RealtimeShutdownWait;
+            return ShutdownDrainTimeout;
         }
 
         return wait;
     }
 
-    private async Task WaitForRealtimeImagingShutdownAsync(TimeSpan wait)
-    {
-        var tasks = realtimeSessions.GetTrackedTasks().ToArray();
-
-        if (tasks.Length == 0)
-        {
-            return;
-        }
-
-        try
-        {
-            await Task.WhenAll(tasks).WaitAsync(wait).ConfigureAwait(true);
-        }
-        catch (OperationCanceledException)
-        {
-            // normal shutdown
-        }
-        catch (TimeoutException)
-        {
-            AddPanelLog(
-                RealtimeImagingLogs,
-                $"{DateTime.Now:HH:mm:ss} realtime imaging shutdown timeout after {wait.TotalMilliseconds:F0}ms, continuing close");
-            StatusMessage = "实时成像关闭等待超时，软件将继续释放可释放资源。";
-        }
-        catch (Exception ex)
-        {
-            AddPanelLog(RealtimeImagingLogs, $"{DateTime.Now:HH:mm:ss} realtime imaging shutdown warning {ex.Message}");
-        }
-    }
-
-    private async Task StopTrackedExcitationsWithTimeoutAsync(TimeSpan wait)
-    {
-        var stopTask = hardwareRunCommands.StopTrackedExcitationsAsync();
-        var completed = await Task.WhenAny(stopTask, Task.Delay(wait)).ConfigureAwait(true);
-        if (completed == stopTask)
-        {
-            await stopTask.ConfigureAwait(true);
-            return;
-        }
-
-        AddPanelLog(DdsCommandLogs, $"{DateTime.Now:HH:mm:ss} shutdown DDS stop timeout after {wait.TotalMilliseconds:F0}ms");
-    }
-
     public void Dispose()
     {
-        if (disposed)
-        {
-            return;
-        }
-
-        disposed = true;
-        realtimeSessions.Dispose();
-        realtimeRawPersistenceService.Dispose();
+        var completion = DisposeResourcesAsync();
         try
         {
-            if (!DrainImagingPersistenceAsync().Wait(TimeSpan.FromSeconds(2)))
+            if (!completion.Wait(TimeSpan.FromSeconds(2)))
             {
-                AddRealtimeDiagnostic("derived persistence shutdown timeout");
+                Trace.TraceWarning("关闭等待超时：持久化或诊断日志尚未排空。");
             }
         }
         catch (Exception ex)
         {
-            AddRealtimeDiagnostic($"derived persistence shutdown warning: {ex.Message}");
+            Trace.TraceWarning($"关闭未完成：{ex.GetBaseException().Message}");
         }
+    }
 
-        ddsRuns.Dispose();
+    internal Task DisposeResourcesAsync()
+    {
+        lock (shutdownGate)
+        {
+            if (shutdownCompletion is null)
+            {
+                // Publish the one real task before another caller can observe it.
+                // Synchronous native cleanup also runs within the caller's wait budget.
+                shutdownCompletion = Task.Run(CompleteShutdownAsync);
+                _ = shutdownCompletion.ContinueWith(
+                    task => Trace.TraceWarning($"关闭未完成：{task.Exception!.GetBaseException().Message}"),
+                    CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
 
+            return shutdownCompletion;
+        }
+    }
+
+    private async Task CompleteShutdownAsync()
+    {
+        var persistenceProducers = realtimeSessions.GetTrackedTasks().ToArray();
+        realtimeRunCommands.RequestStop(showIdleMessage: false);
+        var stopExcitations = hardwareRunCommands.StopTrackedExcitationsAsync();
+        realtimeSessions.Dispose();
         bufferedAcquisitionPreviewPump.Dispose();
         acquisitionController.Dispose();
-        realtimePreviewPump.Dispose();
-        roiInteractions.Dispose();
-        HardwareWorkspace.BoundPairings.CollectionChanged -= OnPseudo3dBoundPairingsChanged;
-        DisposePseudo3dWorkspaces();
-        replayController.Dispose();
-        realtimeBackend.Dispose();
+        await CompleteRealtimePersistenceAsync(
+            [.. persistenceProducers, acquisitionController.DrainTask, stopExcitations,
+                SaveRoiCurveCommand.ExecutionTask ?? Task.CompletedTask,
+                SaveRealtimeContactCalibrationCommand.ExecutionTask ?? Task.CompletedTask,
+                SaveRealtimeDeviceCalibrationCommand.ExecutionTask ?? Task.CompletedTask,
+                DemodulateHdf5Command.ExecutionTask ?? Task.CompletedTask,
+                DemodulateRecentRunsCommand.ExecutionTask ?? Task.CompletedTask,
+                ExportCsvCommand.ExecutionTask ?? Task.CompletedTask,
+                ExportRecentRawCsvCommand.ExecutionTask ?? Task.CompletedTask]).ConfigureAwait(false);
+    }
+
+    private async Task CompleteRealtimePersistenceAsync(Task[] producers)
+    {
+        List<Exception> failures = [];
+        try
+        {
+            await Task.WhenAll(producers).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation is the normal stop signal; accepted writes still drain.
+        }
+        catch (Exception ex)
+        {
+            failures.Add(ex);
+            AddRealtimeDiagnostic($"realtime producer shutdown warning: {ex.Message}");
+        }
+
+        try
+        {
+            realtimeRawPersistenceService.Dispose();
+            ddsRuns.Dispose();
+            realtimePreviewPump.Dispose();
+            roiInteractions.Dispose();
+            HardwareWorkspace.BoundPairings.CollectionChanged -= OnPseudo3dBoundPairingsChanged;
+            DisposePseudo3dWorkspaces();
+            replayController.Dispose();
+            realtimeBackend.Dispose();
+            NeuralBackend.Dispose();
+        }
+        catch (Exception ex)
+        {
+            failures.Add(ex);
+            AddRealtimeDiagnostic($"resource shutdown warning: {ex.Message}");
+        }
+
+        // No producer can enqueue after this point. Complete both persistence
+        // queues before releasing their catalog WAL session, including on failure.
+        try
+        {
+            await derivedPersistence.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            failures.Add(ex);
+            AddRealtimeDiagnostic($"derived persistence shutdown warning: {ex.Message}");
+        }
+        finally
+        {
+            await realtimeDiagnostics.CompleteAsync().ConfigureAwait(false);
+        }
+
+        if (failures.Count > 0)
+        {
+            throw new AggregateException("采集关闭失败。", failures);
+        }
     }
 
     public sealed record DdsCurrentOption(string Label, double Gain)

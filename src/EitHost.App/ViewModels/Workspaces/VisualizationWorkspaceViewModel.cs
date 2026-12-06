@@ -8,7 +8,7 @@ using EitHost.Core.Storage.Catalog;
 namespace EitHost.App.ViewModels.Workspaces;
 
 public sealed class VisualizationWorkspaceViewModel
-    : WorkspaceViewModelBase, IVisualizationWorkspaceViewModel
+    : WorkspaceViewModelBase
 {
     // ROI overlay bounds are proportions of the image square, not absolute pixels, so a larger
     // surface offers a proportionally larger ROI rather than the same small one.
@@ -42,6 +42,12 @@ public sealed class VisualizationWorkspaceViewModel
     private string replayRoiAxisStart = string.Empty;
     private string replayRoiAxisMiddle = string.Empty;
     private string replayRoiAxisEnd = string.Empty;
+    private string replayFrameAcquiredAtText = "采集时间：—";
+    private string replayJumpTimeText = string.Empty;
+    private string replayTimeNavigationMessage = "输入本地时间，定位最近的采集帧。";
+    private string replayRoiHoverText = "点击 ROI 曲线查看对应图像。";
+    private double replayRoiCursorX;
+    private Visibility replayRoiCursorVisibility = Visibility.Collapsed;
     private string replayFrameSummary = "选择成像记录后可逐帧回放。";
     private string replayContactSummary = "接触诊断：选择成像帧后显示。";
     private string replayLoadStatus = "回放状态：等待选择实验";
@@ -59,9 +65,6 @@ public sealed class VisualizationWorkspaceViewModel
     private string fixedRoiTemporalMapMode = FixedRoiTemporalVisualization.ActivityMapMode;
     private int fixedRoiAngularRingNumber = 5;
     private FixedRoiTemporalVisualSnapshot realtimeFixedRoiTemporal = FixedRoiTemporalVisualSnapshot.Empty;
-    private RealtimeRoiController? realtimeRoiController;
-    private RealtimePreviewController? realtimePreviewController;
-    private RoiInteractionController? roiInteractionController;
     private string realtimeRoiSummary = "ROI：等待重构图像。";
     private Geometry? realtimeRoiCurveGeometry;
     private Geometry? realtimeRoiRawCurveGeometry;
@@ -71,6 +74,15 @@ public sealed class VisualizationWorkspaceViewModel
     private string realtimeRoiAxisMiddle = string.Empty;
     private string realtimeRoiAxisEnd = string.Empty;
     private string realtimeImageStats = "重构图像：无。";
+    private string realtimeImageNotice = string.Empty;
+
+    public ReconstructionImageSelection RealtimeImageComponents { get; }
+    public ReconstructionImageSelection ReplayImageComponents { get; }
+    public string RealtimeImageNotice
+    {
+        get => realtimeImageNotice;
+        internal set => SetProperty(ref realtimeImageNotice, value);
+    }
     private string realtimeReconstructionActivity = "重构状态：等待开始";
     private string realtimeRawWaveStats = "等待采集数据";
     private string realtimeDemodStats = "等待解调数据";
@@ -94,23 +106,19 @@ public sealed class VisualizationWorkspaceViewModel
     public VisualizationWorkspaceViewModel()
         : base("visualization")
     {
+        RealtimeImageComponents = new(image => RealtimeImageSource = image);
+        ReplayImageComponents = new(image => ReplayImageSource = image);
         selectedFixedRoiCell = fixedRoiGrid.CenterCell;
         fixedRoiGridGeometry = CreateFixedRoiGridGeometry(fixedRoiGrid);
         RealtimePreviewPresenter = new RealtimePreviewPresenter(this);
+        JumpReplayTimeCommand = new RelayCommand(
+            () => ReplayTimeJumpRequested?.Invoke(ReplayJumpTimeText),
+            () => HasReplayFrames);
     }
 
     internal RealtimePreviewStateStore RealtimePreviewState { get; } = new();
 
     internal RealtimePreviewPresenter RealtimePreviewPresenter { get; }
-
-    internal RealtimeRoiController RealtimeRoiController =>
-        realtimeRoiController ?? throw new InvalidOperationException("Realtime ROI controller has not been attached.");
-
-    internal RealtimePreviewController RealtimePreviewController =>
-        realtimePreviewController ?? throw new InvalidOperationException("Realtime preview controller has not been attached.");
-
-    internal RoiInteractionController RoiInteractionController =>
-        roiInteractionController ?? throw new InvalidOperationException("ROI interaction controller has not been attached.");
 
     internal RealtimePreviewPump RealtimePreviewPump { get; private set; } = null!;
 
@@ -126,42 +134,17 @@ public sealed class VisualizationWorkspaceViewModel
         BufferedAcquisitionPreviewPump = pump ?? throw new ArgumentNullException(nameof(pump));
     }
 
-    internal void AttachRealtimeRoiController(RealtimeRoiController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (realtimeRoiController is not null)
-        {
-            throw new InvalidOperationException("Realtime ROI controller is already attached.");
-        }
-
-        realtimeRoiController = controller;
-    }
-
-    internal void AttachRealtimePreviewController(RealtimePreviewController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (realtimePreviewController is not null)
-        {
-            throw new InvalidOperationException("Realtime preview controller is already attached.");
-        }
-
-        realtimePreviewController = controller;
-    }
-
-    internal void AttachRoiInteractionController(RoiInteractionController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (roiInteractionController is not null)
-        {
-            throw new InvalidOperationException("ROI interaction controller is already attached.");
-        }
-
-        roiInteractionController = controller;
-    }
-
     public event Action<ImagingRunListItem?>? SelectedImagingRunChanged;
 
     public event Action<int>? ReplayFrameIndexChanged;
+
+    internal event Action<string>? ReplayTimeJumpRequested;
+
+    internal event Action<double>? ReplayRoiPointHovered;
+
+    internal event Action<double>? ReplayRoiPointSelected;
+
+    internal event Action? ReplayRoiPointLeft;
 
     public event Action<bool>? RoiDefinitionChanged;
 
@@ -193,11 +176,56 @@ public sealed class VisualizationWorkspaceViewModel
 
     public bool HasReplayFrames => replayFrameCount > 0;
 
+    public RelayCommand JumpReplayTimeCommand { get; }
+
+    public string ReplayFrameAcquiredAtText
+    {
+        get => replayFrameAcquiredAtText;
+        internal set => SetProperty(ref replayFrameAcquiredAtText, value);
+    }
+
+    public string ReplayJumpTimeText
+    {
+        get => replayJumpTimeText;
+        set => SetProperty(ref replayJumpTimeText, value);
+    }
+
+    public string ReplayTimeNavigationMessage
+    {
+        get => replayTimeNavigationMessage;
+        internal set => SetProperty(ref replayTimeNavigationMessage, value);
+    }
+
+    public string ReplayRoiHoverText
+    {
+        get => replayRoiHoverText;
+        internal set => SetProperty(ref replayRoiHoverText, value);
+    }
+
+    public double ReplayRoiCursorX
+    {
+        get => replayRoiCursorX;
+        internal set => SetProperty(ref replayRoiCursorX, value);
+    }
+
+    public Visibility ReplayRoiCursorVisibility
+    {
+        get => replayRoiCursorVisibility;
+        internal set => SetProperty(ref replayRoiCursorVisibility, value);
+    }
+
+    public void PreviewReplayRoiPoint(double canvasX) => ReplayRoiPointHovered?.Invoke(canvasX);
+
+    public void SelectReplayRoiPoint(double canvasX) => ReplayRoiPointSelected?.Invoke(canvasX);
+
+    public void LeaveReplayRoiCurve() => ReplayRoiPointLeft?.Invoke();
+
     public ImageSource? ReplayImageSource
     {
         get => replayImageSource;
         internal set
         {
+            if (value is null) ReplayImageComponents.ClearReplay();
             if (SetProperty(ref replayImageSource, value))
             {
                 PublishStateSnapshot();
@@ -769,6 +797,11 @@ public sealed class VisualizationWorkspaceViewModel
         get => realtimeImageSource;
         internal set
         {
+            if (value is null)
+            {
+                RealtimeImageComponents.SetFrame(null);
+                RealtimeImageNotice = string.Empty;
+            }
             if (SetProperty(ref realtimeImageSource, value))
             {
                 PublishStateSnapshot();
@@ -814,7 +847,7 @@ public sealed class VisualizationWorkspaceViewModel
 
     public AsyncRelayCommand CalculateReplayRoiCommand { get; private set; } = null!;
 
-    public RelayCommand SaveRoiCurveCommand { get; private set; } = null!;
+    public AsyncRelayCommand SaveRoiCurveCommand { get; private set; } = null!;
 
     public RelayCommand ClearRealtimeRoiCurveCommand { get; private set; } = null!;
 
@@ -881,6 +914,7 @@ public sealed class VisualizationWorkspaceViewModel
 
         OnPropertyChanged(nameof(ReplayMaxFrameIndex));
         OnPropertyChanged(nameof(HasReplayFrames));
+        JumpReplayTimeCommand.RaiseCanExecuteChanged();
         PublishStateSnapshot();
     }
 
@@ -898,15 +932,20 @@ public sealed class VisualizationWorkspaceViewModel
         int index,
         ImageSource? imageSource,
         Geometry? curveGeometry,
+        DateTimeOffset acquiredAt,
         string frameSummary,
         string contactSummary,
-        string loadStatus)
+        string loadStatus,
+        ReconstructionComponentImages? components = null)
     {
+        imageSource = ReplayImageComponents.SetFrame(components) ?? imageSource;
         var clamped = Math.Clamp(index, 0, ReplayMaxFrameIndex);
         var indexChanged = replayFrameIndex != clamped;
         var imageChanged = !ReferenceEquals(replayImageSource, imageSource);
         var curveChanged = !ReferenceEquals(replayCurveGeometry, curveGeometry);
         var frameSummaryChanged = !string.Equals(replayFrameSummary, frameSummary, StringComparison.Ordinal);
+        var frameTimeText = $"采集时间：{acquiredAt.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff zzz}";
+        var frameTimeChanged = !string.Equals(replayFrameAcquiredAtText, frameTimeText, StringComparison.Ordinal);
         var contactSummaryChanged = !string.Equals(replayContactSummary, contactSummary, StringComparison.Ordinal);
         var loadStatusChanged = !string.Equals(replayLoadStatus, loadStatus, StringComparison.Ordinal);
 
@@ -914,6 +953,7 @@ public sealed class VisualizationWorkspaceViewModel
         replayImageSource = imageSource;
         replayCurveGeometry = curveGeometry;
         replayFrameSummary = frameSummary;
+        replayFrameAcquiredAtText = frameTimeText;
         replayContactSummary = contactSummary;
         replayLoadStatus = loadStatus;
 
@@ -921,6 +961,7 @@ public sealed class VisualizationWorkspaceViewModel
         if (imageChanged) OnPropertyChanged(nameof(ReplayImageSource));
         if (curveChanged) OnPropertyChanged(nameof(ReplayCurveGeometry));
         if (frameSummaryChanged) OnPropertyChanged(nameof(ReplayFrameSummary));
+        if (frameTimeChanged) OnPropertyChanged(nameof(ReplayFrameAcquiredAtText));
         if (contactSummaryChanged) OnPropertyChanged(nameof(ReplayContactSummary));
         if (loadStatusChanged) OnPropertyChanged(nameof(ReplayLoadStatus));
         PublishStateSnapshot();
@@ -1230,5 +1271,5 @@ public sealed record VisualizationWorkspaceCommands(
     RelayCommand ToggleLiveReplay,
     RelayCommand ToggleOfflineReplay,
     AsyncRelayCommand CalculateReplayRoi,
-    RelayCommand SaveRoiCurve,
+    AsyncRelayCommand SaveRoiCurve,
     RelayCommand ClearRealtimeRoiCurve);

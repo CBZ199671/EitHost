@@ -281,15 +281,25 @@ public sealed class RealtimeRunCoordinator : IDisposable
         var anchorAt = startedAt;
         lock (gate)
         {
-            foreach (var discontinuity in discontinuities)
+            var low = 0;
+            var high = discontinuities.Count - 1;
+            while (low <= high)
             {
-                if (discontinuity.EndSampleIndex > sampleIndex)
+                var middle = low + (high - low) / 2;
+                if (discontinuities[middle].EndSampleIndex <= sampleIndex)
                 {
-                    break;
+                    low = middle + 1;
                 }
+                else
+                {
+                    high = middle - 1;
+                }
+            }
 
-                anchorSampleIndex = discontinuity.EndSampleIndex;
-                anchorAt = discontinuity.DetectedAt;
+            if (high >= 0)
+            {
+                anchorSampleIndex = discontinuities[high].EndSampleIndex;
+                anchorAt = discontinuities[high].DetectedAt;
             }
         }
 

@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using EitHost.Core.Diagnostics;
+using EitHost.Core.Hardware.Usb2070;
 
 namespace EitHost.Core.Storage.Catalog;
 
@@ -84,7 +86,13 @@ public sealed record ReconstructionInversePolicy(
     string ReconstructionScale,
     string ReconstructionScaleProvenance,
     string ModelFamily,
-    string MeshPolicyVersion);
+    string MeshPolicyVersion)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ComplexPrecision { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public PhysicsPhaseCalibration? PhaseCalibration { get; init; }
+}
 
 public sealed record ReconstructionDynamicKalmanPolicy(
     bool Enabled,
@@ -126,7 +134,11 @@ public sealed record ReconstructionPipelineInputInventory(
     ReconstructionRawInputIdentity[] RawSegments,
     ReconstructionDemodInputIdentity[] DemodBlocks,
     ReconstructionReferenceInputIdentity[] ReferenceEpochs,
-    string? MeshArtifactPath);
+    string? MeshArtifactPath)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool BindMeshOffline { get; init; }
+}
 
 public sealed record ReconstructionRawInputIdentity(
     int SegmentSequence,
@@ -274,7 +286,7 @@ public static class ReconstructionPipelineManifestCodec
                 "存在缺失的参考噪声 precision 权重；无法复现最终权重策略。");
         }
 
-        if (!inputs.MeshArtifactAvailable)
+        if (!inputs.MeshArtifactAvailable && !(inputs.BindMeshOffline && inputs.MeshArtifactPath is null))
         {
             return OfflinePipelineReadiness.Unavailable("缺少本次运行对应的网格/模型工件。");
         }
@@ -352,6 +364,17 @@ public static class ReconstructionPipelineManifestCodec
 
         RejectIf(string.IsNullOrWhiteSpace(payload.Inverse?.Route), "inverse.route");
         RejectIf(string.IsNullOrWhiteSpace(payload.Inverse?.BackendProfile), "inverse.backend_profile");
+        RejectIf(payload.Inverse?.ComplexPrecision is not (null or "complex64" or "complex128"),
+            "inverse.complex_precision");
+        if (payload.Inverse?.PhaseCalibration is { } phase)
+        {
+            phase.Validate();
+            var d = payload.Demodulation;
+            RejectIf(payload.Inverse.ComplexPrecision is null || d is null || d.FrequencyDivisionLockIn ||
+                !phase.Settings.Matches(phase.Settings with { FrequencyHz = d.ExcitationFrequencyHz,
+                    Range = ((Usb2070AdRange)d.AdRangeCode).ToString() }) || phase.Settings.SampleRateHz != d.SampleRateHz,
+                "inverse.phase_calibration");
+        }
         RejectIf(string.IsNullOrWhiteSpace(payload.Presentation?.RendererVersion), "presentation.renderer_version");
         if (payload.DynamicKalman is { } dynamicKalman)
         {

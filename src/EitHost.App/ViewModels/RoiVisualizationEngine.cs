@@ -399,9 +399,6 @@ internal static class RoiVisualizationEngine
             }
         }
         var markers = new List<RoiCurveMarker>(markerIndexes.Count);
-        var xScale = points.Count == 1
-            ? 0.0
-            : (RealtimePreviewCanvasWidth - (2.0 * RealtimePreviewCanvasPadding)) / (points.Count - 1);
         var yScale = (RealtimePreviewCanvasHeight - (2.0 * RealtimePreviewCanvasPadding)) / (range.Max - range.Min);
         for (var index = 0; index < points.Count; index++)
         {
@@ -411,7 +408,7 @@ internal static class RoiVisualizationEngine
                 continue;
             }
 
-            var x = RealtimePreviewCanvasPadding + (index * xScale);
+            var x = RoiCurvePointX(index, points.Count);
             var y = RealtimePreviewCanvasHeight
                 - RealtimePreviewCanvasPadding
                 - ((point.MeanConductivity - range.Min) * yScale);
@@ -573,6 +570,29 @@ internal static class RoiVisualizationEngine
         }
 
         return indexes;
+    }
+
+    internal static double RoiCurvePointX(int pointIndex, int pointCount) =>
+        pointCount <= 1
+            ? RealtimePreviewCanvasPadding
+            : RealtimePreviewCanvasPadding +
+              (pointIndex * (RealtimePreviewCanvasWidth - (2.0 * RealtimePreviewCanvasPadding)) / (pointCount - 1));
+
+    internal static int FindNearestRoiCurvePointIndex(double canvasX, int pointCount)
+    {
+        if (!double.IsFinite(canvasX) || pointCount <= 0)
+        {
+            return -1;
+        }
+
+        if (pointCount == 1)
+        {
+            return 0;
+        }
+
+        var fraction = (canvasX - RealtimePreviewCanvasPadding) /
+            (RealtimePreviewCanvasWidth - (2.0 * RealtimePreviewCanvasPadding));
+        return Math.Clamp((int)Math.Round(fraction * (pointCount - 1)), 0, pointCount - 1);
     }
 
     internal static string FormatRoiTooltip(RoiCurvePoint point, bool epochBoundary = false)

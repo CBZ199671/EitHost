@@ -94,7 +94,7 @@ internal sealed class RealtimeCalibrationArtifactController
         callbacks.NotifyRunStateChanged();
     }
 
-    internal void SaveSelectedSessionCalibration()
+    internal async Task SaveSelectedSessionCalibrationAsync()
     {
         if (!TryGetSelectedSessionCalibration(out var label, out var calibration))
         {
@@ -103,7 +103,6 @@ internal sealed class RealtimeCalibrationArtifactController
         }
 
         var defaultPath = CreateDefaultSessionCalibrationPath(label, calibration);
-        Directory.CreateDirectory(Path.GetDirectoryName(defaultPath) ?? dataRootPath);
         var selectedPath = callbacks.PromptSaveFile(
             defaultPath,
             "ECD-CWR 会话标定 (*.ecd-cwr-session-calibration.json)|*.ecd-cwr-session-calibration.json|JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
@@ -115,7 +114,8 @@ internal sealed class RealtimeCalibrationArtifactController
 
         try
         {
-            new EcdCwrSessionCalibrationStore().Save(selectedPath, calibration);
+            await Task.Run(() => new EcdCwrSessionCalibrationStore().Save(selectedPath, calibration))
+                .ConfigureAwait(true);
             var referenceSummary = $"{label} 对象/会话标定已导出：{selectedPath}";
             callbacks.PublishReferenceSummary(label, referenceSummary);
             callbacks.SetReferenceSummary(referenceSummary);
@@ -129,7 +129,7 @@ internal sealed class RealtimeCalibrationArtifactController
         }
     }
 
-    internal void SaveSelectedDeviceCalibration()
+    internal async Task SaveSelectedDeviceCalibrationAsync()
     {
         if (!TryGetSelectedDeviceCalibration(out var label, out var calibration))
         {
@@ -138,7 +138,6 @@ internal sealed class RealtimeCalibrationArtifactController
         }
 
         var defaultPath = CreateDefaultDeviceCalibrationPath(label, calibration);
-        Directory.CreateDirectory(Path.GetDirectoryName(defaultPath) ?? dataRootPath);
         var selectedPath = callbacks.PromptSaveFile(
             defaultPath,
             "ECD-CWR 设备标定 (*.ecd-cwr-device-calibration.json)|*.ecd-cwr-device-calibration.json|JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
@@ -150,7 +149,8 @@ internal sealed class RealtimeCalibrationArtifactController
 
         try
         {
-            new EcdCwrDeviceCalibrationStore().Save(selectedPath, calibration);
+            await Task.Run(() => new EcdCwrDeviceCalibrationStore().Save(selectedPath, calibration))
+                .ConfigureAwait(true);
             callbacks.SetStatus($"{label} ECD-CWR 设备标定已保存。");
             callbacks.AddLog($"{DateTime.Now:HH:mm:ss} {label} device calibration saved {selectedPath}");
         }

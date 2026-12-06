@@ -1,3 +1,4 @@
+using EitHost.Core.Application.Experiments;
 using System.IO;
 using EitHost.App.Localization;
 using EitHost.Core.Export;
@@ -203,9 +204,9 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         ExportSourceHdf5Path = rawPath;
         if (!experiment.IsLegacy)
         {
-            DemodOutputHdf5Path = GetCanonicalDerivedDirectoryPath(run.ExperimentRunId);
+            DemodOutputHdf5Path = GetCanonicalDerivedDirectoryPath(run.RunDirectory);
             ExportCsvPath = CreateCanonicalCsvPath(
-                run.ExperimentRunId,
+                run.RunDirectory,
                 rawPath,
                 ExportDatasetPath,
                 ExportFilter);
@@ -217,7 +218,11 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         }
     }
 
-    internal void ApplySavedRawArtifact(Guid experimentRunId, string hdf5Path, bool catalogRegistered)
+    internal void ApplySavedRawArtifact(
+        Guid experimentRunId,
+        string hdf5Path,
+        bool catalogRegistered,
+        ExperimentRunRecord? knownRun)
     {
         if (selectedCanonicalRunId is { } selectedRunId && selectedRunId != experimentRunId)
         {
@@ -226,7 +231,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
         if (catalogRegistered)
         {
-            var registeredRun = experimentCatalog.GetRun(experimentRunId);
+            var registeredRun = knownRun;
             if (registeredRun is null || !ExperimentRunListItem.IsTerminalStatus(registeredRun.Status))
             {
                 UpdateOfflineReadOwner(registeredRun);
@@ -243,13 +248,13 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
         DemodInputHdf5Path = hdf5Path;
         DemodOutputHdf5Path = catalogRegistered
-            ? GetCanonicalDerivedDirectoryPath(experimentRunId)
+            ? GetCanonicalDerivedDirectoryPath(knownRun!.RunDirectory)
             : string.Empty;
         Hdf5InspectPath = hdf5Path;
         ExportSourceHdf5Path = hdf5Path;
         ExportDatasetPath = "/raw/adc_counts";
         ExportCsvPath = catalogRegistered
-            ? CreateCanonicalCsvPath(experimentRunId, hdf5Path, ExportDatasetPath, ExportFilter)
+            ? CreateCanonicalCsvPath(knownRun!.RunDirectory, hdf5Path, ExportDatasetPath, ExportFilter)
             : string.Empty;
     }
 
@@ -270,26 +275,25 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             var sourcePath = Path.GetFullPath(DemodInputHdf5Path);
             var sourceRelativePath = dataLayout.ToRelativeArtifactPath(sourcePath);
-            var segment = experimentCatalog.FindRawSegmentByArtifactPath(sourceRelativePath);
-            if (segment is null)
+            var result = await Task.Run(() =>
             {
-                PublishStatus("离线解调已拒绝：该 HDF5 不是统一实验的 raw 段；旧版数据须先导入，当前保持只读。");
-                return;
-            }
-
-            var report = await Task.Run(() => demodCatchUpService.Run(segment.ExperimentRunId)).ConfigureAwait(true);
-            var latestDemod = experimentCatalog.ListDerivedArtifacts(segment.ExperimentRunId)
-                .Where(artifact => string.Equals(artifact.Kind, "demod", StringComparison.Ordinal))
-                .OrderByDescending(artifact => artifact.BlockNumber)
-                .FirstOrDefault();
-            DemodOutputHdf5Path = latestDemod is null
-                ? GetCanonicalDerivedDirectoryPath(segment.ExperimentRunId)
-                : dataLayout.ResolveArtifactPath(latestDemod.ArtifactPath);
+                var segment = experimentCatalog.FindRawSegmentByArtifactPath(sourceRelativePath)
+                    ?? throw new InvalidOperationException(
+                        "该 HDF5 不是统一实验的 raw 段；旧版数据须先导入，当前保持只读。");
+                var report = demodCatchUpService.Run(segment.ExperimentRunId);
+                var latestDemod = experimentCatalog.FindLatestDerivedArtifact(segment.ExperimentRunId, "demod");
+                var outputPath = latestDemod is null
+                    ? GetCanonicalDerivedDirectoryPath(experimentCatalog.GetRun(segment.ExperimentRunId)?.RunDirectory)
+                    : dataLayout.ResolveArtifactPath(latestDemod.ArtifactPath);
+                return (Report: report, OutputPath: outputPath);
+            }).ConfigureAwait(true);
+            var report = result.Report;
+            DemodOutputHdf5Path = result.OutputPath;
             DemodulationSummary =
                 $"统一补算：新增 {report.RecoveredBlockCount} 块，跳过 {report.SkippedBlockCount} 块，" +
                 $"待处理 {report.PendingRawRows} 行，失败 {report.FailedBlockCount} 块。";
             refreshRuns();
-            var log = $"canonical demod run={segment.ExperimentRunId:D} source={sourcePath} recovered={report.RecoveredBlockCount} pending={report.PendingRawRows}";
+            var log = $"canonical demod run={report.ExperimentRunId:D} source={sourcePath} recovered={report.RecoveredBlockCount} pending={report.PendingRawRows}";
             DemodulationLogged?.Invoke(log);
             PublishDiagnostic(log);
             PublishStatus(report.FailedBlockCount == 0 && report.MissingSegmentCount == 0
@@ -312,19 +316,24 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
         try
         {
-            var runs = experimentCatalog.ListRunSummaries(30)
-                .Where(run => ExperimentRunListItem.IsTerminalStatus(run.Run.Status) &&
-                              run.Coverage.RawSegmentCount > 0 &&
-                              run.Run.DemodStatus is not ("complete" or "not_requested"))
-                .ToArray();
+            var batch = await Task.Run(() =>
+            {
+                var runs = experimentCatalog.ListRunSummaries(30)
+                    .Where(run => ExperimentRunListItem.IsTerminalStatus(run.Run.Status) &&
+                                  run.Coverage.RawSegmentCount > 0 &&
+                                  run.Run.DemodStatus is not ("complete" or "not_requested"))
+                    .ToArray();
+                var reports = runs.Select(run => demodCatchUpService.Run(run.Run.ExperimentRunId)).ToArray();
+                return (Runs: runs, Reports: reports);
+            }).ConfigureAwait(true);
+            var runs = batch.Runs;
+            var reports = batch.Reports;
             if (runs.Length == 0)
             {
                 PublishStatus("最近统一实验中没有待补算的 raw 数据。");
                 return;
             }
 
-            var reports = await Task.Run(() =>
-                runs.Select(run => demodCatchUpService.Run(run.Run.ExperimentRunId)).ToArray()).ConfigureAwait(true);
             foreach (var report in reports)
             {
                 var log = $"batch canonical demod run={report.ExperimentRunId:D} recovered={report.RecoveredBlockCount} pending={report.PendingRawRows}";
@@ -338,7 +347,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
                 DemodInputHdf5Path = dataLayout.ResolveArtifactPath(relativeRawPath);
             }
 
-            DemodOutputHdf5Path = GetCanonicalDerivedDirectoryPath(lastRun.Run.ExperimentRunId);
+            DemodOutputHdf5Path = GetCanonicalDerivedDirectoryPath(lastRun.Run.RunDirectory);
             DemodulationSummary = $"批量解调 {reports.Length} 个统一实验；新增 {reports.Sum(report => report.RecoveredBlockCount)} 块。";
             refreshRuns();
             PublishStatus($"批量离线解调完成：{reports.Length} 个实验，缺失 raw 段 {reports.Sum(report => report.MissingSegmentCount)} 个。");
@@ -411,26 +420,27 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             var sourcePath = Path.GetFullPath(ExportSourceHdf5Path);
             var sourceRelativePath = dataLayout.ToRelativeArtifactPath(sourcePath);
-            var runId = experimentCatalog.FindRunIdByArtifactPath(sourceRelativePath);
-            if (runId is null)
+            var datasetPath = ExportDatasetPath;
+            var filter = ExportFilter;
+            var result = await Task.Run(() =>
             {
-                PublishStatus("CSV 导出已拒绝：源 HDF5 不属于统一实验；旧版数据须先导入，当前保持只读。");
-                return;
-            }
-
-            var csvPath = CreateCanonicalCsvPath(runId.Value, sourcePath, ExportDatasetPath, ExportFilter);
-            var result = await Task.Run(() => new Hdf5CsvExporter().Export(new CsvExportRequest(
-                sourcePath,
-                ExportDatasetPath,
-                csvPath,
-                ExportFilter))).ConfigureAwait(true);
-            experimentCatalog.RegisterExport(new ExperimentExportCatalogRecord(
-                runId.Value,
-                sourceRelativePath,
-                result.DatasetPath,
-                dataLayout.ToRelativeArtifactPath(result.CsvPath),
-                result.Filter,
-                DateTimeOffset.UtcNow));
+                var runId = experimentCatalog.FindRunIdByArtifactPath(sourceRelativePath)
+                    ?? throw new InvalidOperationException(
+                        "源 HDF5 不属于统一实验；旧版数据须先导入，当前保持只读。");
+                var run = experimentCatalog.GetRun(runId)
+                    ?? throw new InvalidOperationException("Experiment run is not registered.");
+                var csvPath = CreateCanonicalCsvPath(run.RunDirectory, sourcePath, datasetPath, filter);
+                var exported = new Hdf5CsvExporter().Export(new CsvExportRequest(
+                    sourcePath, datasetPath, csvPath, filter));
+                experimentCatalog.RegisterExport(new ExperimentExportCatalogRecord(
+                    runId,
+                    sourceRelativePath,
+                    exported.DatasetPath,
+                    dataLayout.ToRelativeArtifactPath(exported.CsvPath),
+                    exported.Filter,
+                    DateTimeOffset.UtcNow));
+                return exported;
+            }).ConfigureAwait(true);
             ExportCsvPath = result.CsvPath;
             refreshRuns();
             var log = $"{result.DatasetPath} -> {result.CsvPath} ({result.RowCount}x{result.ColumnCount})";
@@ -454,17 +464,20 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
         try
         {
-            var runs = experimentCatalog.ListRunSummaries(30)
-                .Where(run => ExperimentRunListItem.IsTerminalStatus(run.Run.Status) &&
-                              run.Coverage.RawSegmentCount > run.Coverage.RawCsvExportCount)
-                .ToArray();
-            if (runs.Length == 0)
+            var (runCount, batch) = await Task.Run(() =>
+            {
+                var runs = experimentCatalog.ListRunSummaries(30)
+                    .Where(run => ExperimentRunListItem.IsTerminalStatus(run.Run.Status) &&
+                                  run.Coverage.RawSegmentCount > run.Coverage.RawCsvExportCount)
+                    .ToArray();
+                return (runs.Length, ExportRawCsvBatch(runs));
+            }).ConfigureAwait(true);
+            if (runCount == 0)
             {
                 PublishStatus("最近统一实验中没有待导出的 raw 段。");
                 return;
             }
 
-            var batch = await Task.Run(() => ExportRawCsvBatch(runs)).ConfigureAwait(true);
             foreach (var result in batch.Results)
             {
                 var log = $"batch {result.DatasetPath} -> {result.CsvPath} ({result.RowCount}x{result.ColumnCount})";
@@ -517,7 +530,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
                     continue;
                 }
 
-                var csvPath = CreateCanonicalCsvPath(run.Run.ExperimentRunId, sourcePath, "/raw/adc_counts", "all");
+                var csvPath = CreateCanonicalCsvPath(run.Run.RunDirectory, sourcePath, "/raw/adc_counts", "all");
                 var result = exporter.Export(new CsvExportRequest(sourcePath, "/raw/adc_counts", csvPath, "all"));
                 experimentCatalog.RegisterExport(new ExperimentExportCatalogRecord(
                     run.Run.ExperimentRunId,
@@ -589,13 +602,10 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         }
     }
 
-    private string GetCanonicalDerivedDirectoryPath(Guid experimentRunId)
-    {
-        var run = experimentCatalog.GetRun(experimentRunId);
-        return run is null
+    private string GetCanonicalDerivedDirectoryPath(string? runDirectory) =>
+        runDirectory is null
             ? string.Empty
-            : Path.Combine(dataLayout.ResolveArtifactPath(run.RunDirectory), "derived");
-    }
+            : Path.Combine(dataLayout.ResolveArtifactPath(runDirectory), "derived");
 
     private void ClearOfflineSourcePaths()
     {
@@ -741,11 +751,9 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
             && !relative.StartsWith($"..{Path.AltDirectorySeparatorChar}", StringComparison.Ordinal);
     }
 
-    private string CreateCanonicalCsvPath(Guid experimentRunId, string sourceHdf5Path, string datasetPath, string filter)
+    private string CreateCanonicalCsvPath(string runDirectory, string sourceHdf5Path, string datasetPath, string filter)
     {
-        var run = experimentCatalog.GetRun(experimentRunId)
-                  ?? throw new InvalidOperationException("Experiment run is not registered.");
-        var exportsDirectory = Path.Combine(dataLayout.ResolveArtifactPath(run.RunDirectory), "exports");
+        var exportsDirectory = Path.Combine(dataLayout.ResolveArtifactPath(runDirectory), "exports");
         var sourceName = Path.GetFileNameWithoutExtension(sourceHdf5Path);
         var datasetToken = CreateArtifactFileToken(datasetPath, "dataset");
         var filterToken = CreateArtifactFileToken(filter, "all");

@@ -9,11 +9,11 @@
 
     <BooleanToVisibilityConverter x:Key="BoolToVis" />
 
-    <!-- Fonts. Production renders Microsoft YaHei UI; mono = JetBrains Mono
-         with Cascadia/Consolas fallback (JetBrains Mono ships with the app font
-         stack only as a web substitute, so the WPF host falls back to Consolas). -->
-    <FontFamily x:Key="SansFont">Microsoft YaHei UI</FontFamily>
-    <FontFamily x:Key="MonoFont">JetBrains Mono, Cascadia Mono, Consolas</FontFamily>
+    <!-- These roles can switch on the running dispatcher if a Windows font face disappears. -->
+    <FontFamily x:Key="SansFont">Microsoft YaHei UI, ../Assets/Fonts/#Noto Sans CJK SC</FontFamily>
+    <FontFamily x:Key="MonoFont">JetBrains Mono, Cascadia Mono, Consolas, ../Assets/Fonts/#Noto Sans CJK SC</FontFamily>
+    <FontFamily x:Key="FigureFont">Times New Roman, Microsoft YaHei UI, ../Assets/Fonts/#Noto Sans CJK SC</FontFamily>
+    <FontFamily x:Key="SymbolFont">Segoe UI Symbol, ../Assets/Fonts/#Noto Sans CJK SC</FontFamily>
 
     <!-- Accent · engineering blue -->
     <SolidColorBrush x:Key="AccentBrush" Color="#0b6fb8" />
@@ -109,7 +109,7 @@
     </Style>
     <!-- Tabular mono for every number / hex / path / port -->
     <Style x:Key="MonoText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
+        <Setter Property="FontFamily" Value="{DynamicResource MonoFont}" />
         <Setter Property="FontSize" Value="12" />
         <Setter Property="Foreground" Value="{StaticResource Text3Brush}" />
         <Setter Property="TextWrapping" Value="Wrap" />
@@ -476,7 +476,7 @@
 
     <Style x:Key="GuideChevronText" TargetType="TextBlock">
         <Setter Property="Text" Value="▾" />
-        <Setter Property="FontFamily" Value="Segoe UI Symbol" />
+        <Setter Property="FontFamily" Value="{DynamicResource SymbolFont}" />
         <Setter Property="FontSize" Value="14" />
         <Setter Property="FontWeight" Value="Bold" />
         <Setter Property="HorizontalAlignment" Value="Center" />
@@ -936,7 +936,7 @@
         <Setter Property="BorderBrush" Value="{StaticResource ActiveBorderBrush}" />
     </Style>
     <Style x:Key="StatusPillTextNeutral" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
+        <Setter Property="FontFamily" Value="{DynamicResource MonoFont}" />
         <Setter Property="FontSize" Value="11" />
         <Setter Property="FontWeight" Value="Bold" />
         <Setter Property="Foreground" Value="{StaticResource NeutralFgBrush}" />
@@ -953,7 +953,7 @@
          earlier failure discoverable after routine progress text has replaced it. -->
     <Style x:Key="StatusErrorBadgeButton" TargetType="Button">
         <Setter Property="Foreground" Value="{StaticResource ErrorFgBrush}" />
-        <Setter Property="FontFamily" Value="{StaticResource MonoFont}" />
+        <Setter Property="FontFamily" Value="{DynamicResource MonoFont}" />
         <Setter Property="FontSize" Value="11" />
         <Setter Property="FontWeight" Value="Bold" />
         <Setter Property="Height" Value="24" />

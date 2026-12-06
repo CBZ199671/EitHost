@@ -10,6 +10,9 @@ internal static partial class EnglishUiText
     private static readonly FrozenDictionary<string, string> Exact =
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
+            ["系统字体读取失败，已切换到内置字体。"] = "The system font could not be read. The workstation has switched to its bundled font.",
+            ["字体显示仍不可用。采集已停止，待写数据已完成收尾，可以重新打开工作站。"] = "Text rendering is still unavailable. Acquisition has stopped and pending writes have finished. You can reopen the workstation.",
+            ["字体显示失败，采集正在收尾。是否立即退出并放弃尚未写入的数据？"] = "Text rendering failed. Acquisition is stopping and data is being saved. Exit now and discard pending writes?",
             ["打开日历"] = "Open calendar",
             ["上一个"] = "Previous",
             ["下一个"] = "Next",
@@ -93,6 +96,7 @@ internal static partial class EnglishUiText
             ["离线重构未完成。请打开“系统日志”，导出现场快照以便排查。"] = "Offline reconstruction did not finish. Open System log and export a field snapshot.",
             ["回放加载失败。请重新选择实验；仍失败时导出现场快照。"] = "Replay load failed. Select the experiment again; export a field snapshot if it still fails.",
             ["采集操作失败。请检查设备电源和连接，再重试。"] = "Acquisition failed. Check device power and connections, then retry.",
+            ["成像已暂停，采集和解调继续。请打开“系统日志”查看原因并处理后重试。"] = "Imaging is paused; acquisition and demodulation continue. Open System Log, resolve the cause and retry.",
             ["成像服务未就绪。请稍后重试；仍失败时导出现场快照。"] = "Imaging service is not ready. Retry shortly; export a field snapshot if it still fails.",
             ["操作未完成。请打开“系统日志”，导出现场快照以便排查。"] = "Operation did not finish. Open System log and export a field snapshot.",
             ["参考尚未建立，请选择后面的帧。"] = "Reference not set yet. Select a later frame.",
@@ -227,6 +231,10 @@ internal static partial class EnglishUiText
             ["伪三维：来源帧已过期，等待两层更新。"] = "Pseudo-3D: source frames expired; waiting for both layers.",
             ["低置信度重构 · 图像仅供参考"] = "Low-confidence reconstruction · for reference only",
             ["后端计算失败"] = "Backend computation failed",
+            ["模型相对值（非 S/m 物理单位）"] = "Model-relative values (not in S/m)",
+            ["模型相对值（未标定 S/m）"] = "Model-relative values (not in S/m)",
+            ["物理标定电导率（S/m）"] = "Physically calibrated conductivity (S/m)",
+            ["物理标定电导率 S/m"] = "Physically calibrated conductivity (S/m)",
             ["会话锁定色标"] = "Session-locked color scale",
             ["文件(F)"] = "File (F)",
             ["刷新 catalog"] = "Refresh catalog",
@@ -242,6 +250,33 @@ internal static partial class EnglishUiText
             ["工具(T)"] = "Tools (T)",
             ["扫描新增设备"] = "Scan for new devices",
             ["生成硬件报告"] = "Generate hardware report",
+            ["设备相位标定与水桶测试…"] = "Device phase calibration and tank test…",
+            ["设备相位标定与水桶测试"] = "Device phase calibration and tank test",
+            ["复值物理重构的设备标定"] = "Phase calibration for complex physics reconstructions",
+            ["标定设备"] = "Acquisition set",
+            ["此套设备和接线与原标定相同"] = "This set and wiring match the original calibration",
+            ["绑定已打开的标准件"] = "Use imported standard for this set",
+            ["快速标定可直接接入纯电阻板。启动该套设备后，在所需频率下保持接线不变。"] = "For a quick calibration, connect the resistor board and start this set at the required frequency. Keep the wiring unchanged.",
+            ["采集纯电阻"] = "Measure resistor board",
+            ["使用这次标定"] = "Use this calibration",
+            ["已绑定标定"] = "Active calibrations",
+            ["取消此标定"] = "Remove calibration",
+            ["打开标准件或夹测记录…"] = "Open standard or bracket data…",
+            ["保存本组夹测…"] = "Save this bracket…",
+            ["采集新的水桶夹测"] = "Record a water tank bracket",
+            ["在实测页启动选定的设备并锁定空水参考。每次等水面稳定后采集一段，换柱前先取出上一根。"] = "Start the selected device and lock a water-only reference. Let the water settle before recording each stage. Immerse one cylinder at a time.",
+            ["空心铜管"] = "Hollow copper tube",
+            ["采集前空水"] = "Capture initial water",
+            ["新建夹测"] = "New bracket",
+            ["两列共用前后空水插值参考"] = "Use interpolated water reference in both columns",
+            ["使用纯电阻校正（已核对设备和接线）"] = "Use resistor correction (hardware and wiring verified)",
+            ["附加试验偏角（°）"] = "Additional trial offset (°)",
+            ["正值会从每个参考和目标相量中扣除这个角度。"] = "A positive offset is subtracted from every reference and target phasor.",
+            ["重构并比较"] = "Reconstruct and compare",
+            ["原始 · 实部"] = "Original · real",
+            ["原始 · 虚部"] = "Original · imaginary",
+            ["试验 · 实部"] = "Trial · real",
+            ["试验 · 虚部"] = "Trial · imaginary",
             ["安装/修复驱动"] = "Install / repair driver",
             ["语言(L)"] = "Language (L)",
             ["简体中文"] = "Simplified Chinese",
@@ -255,6 +290,13 @@ internal static partial class EnglishUiText
             ["测量域动态（实验）"] = "Measurement-domain Dynamic (Experimental)",
             ["快速图像域"] = "Fast Image Domain",
             ["完整记录：raw + 解调 + 重构"] = "Full Record: raw + demodulation + reconstruction",
+            ["采集记录：原始 AD + 解调"] = "Acquisition Record: raw ADC + demodulation",
+            ["正在结束采集"] = "Finishing acquisition",
+            ["立即退出"] = "Exit now",
+            ["采集正在收尾，写入完成后将自动退出。立即退出可能丢失尚未写入的数据。"] = "Acquisition is finishing. The application will exit automatically when pending writes complete. Exiting now may discard unwritten data.",
+            ["开 · 采集记录"] = "On · Acquisition Record",
+            ["连续保存原始 AD、解调和离线重构所需的参考与质量信息；图像实时预览，可在实验记录中离线重构并保存。"] = "Saves raw ADC, demodulation, references and quality information. Images are previewed live and can be reconstructed and saved offline from the experiment record.",
+            ["采集记录保存原始 AD 和解调，可离线重构。完整记录还会保存实时重构结果。"] = "Acquisition Record saves raw ADC and demodulation for offline reconstruction. Full Record also saves live reconstruction results.",
             ["仅预览：不入库、不自动保存"] = "Preview Only: no database write or automatic save",
             ["目标 - 参考"] = "Target - Reference",
             ["参考 - 目标"] = "Reference - Target",
@@ -617,6 +659,20 @@ internal static partial class EnglishUiText
             ["批量 raw CSV"] = "Batch Raw CSV",
             ["所选实验 · 派生成像"] = "Selected Experiment · Derived Imaging",
             ["实验回放"] = "Experiment Replay",
+            ["跳转到采集时间"] = "Jump to acquisition time",
+            ["定位最近帧"] = "Find nearest frame",
+            ["本地时间：yyyy-MM-dd HH:mm:ss.fff；同一天可只输入 HH:mm:ss.fff"] = "Local time: yyyy-MM-dd HH:mm:ss.fff; on the same day, HH:mm:ss.fff also works",
+            ["采集时间：—"] = "Acquired at: —",
+            ["输入本地时间，定位最近的采集帧。"] = "Enter local time to find the nearest acquired frame.",
+            ["点击 ROI 曲线查看对应图像。"] = "Click the ROI curve to show its image.",
+            ["当前线路没有可回放帧。"] = "This lane has no replayable frames.",
+            ["时间格式：yyyy-MM-dd HH:mm:ss.fff；同一天也可输入 HH:mm:ss.fff。"] = "Time format: yyyy-MM-dd HH:mm:ss.fff; HH:mm:ss.fff also works for the current day.",
+            ["该 ROI 点没有对应的可回放图像帧。"] = "This ROI point has no corresponding replayable image frame.",
+            ["采集时间："] = "Acquired at: ",
+            ["最近帧："] = "Nearest frame: ",
+            ["ROI 点已定位："] = "ROI point selected: ",
+            ["相差"] = "difference",
+            ["点击查看图像"] = "click to show image",
             ["二维实时回放包含采集时选中设备实际显示且完成 Kalman 更新的重构帧，以及可信中性记录；帧数受设备切换和界面刷新影响。伪三维组回放可按轮次查看两层已保存结果。离线回放独立重算全部解调块，参考前与无效区间保留原因。"] = "2D live replay includes displayed reconstructions with completed Kalman updates and trusted neutral records. Device selection and UI refresh affect its frame count. Paired replay shows both layers' saved results by acquisition round. Offline replay independently processes every demodulated block and records reasons for pre-reference and invalid intervals.",
             ["实时回放"] = "Live Replay",
             ["暂停实时回放"] = "Pause Live Replay",
@@ -1305,6 +1361,7 @@ internal static partial class EnglishUiText
                 ("采集停止清理超时；读取或自动落盘资源仍在后台安全清理", "Acquisition stop cleanup timed out; read or auto-save resources are still being cleaned up safely in the background"),
                 ("内存采集", "memory acquisition"),
                 ("已自动保存", "saved automatically"),
+                ("自动保存 HDF5 完成，但 catalog 摘要查询失败", "Automatic HDF5 save completed, but the catalog summary query failed"),
                 ("未采集到有效数据", "No valid data was acquired"),
                 ("当前没有正在采集或停止中的会话", "There is no acquiring or stopping session right now"),
                 ("尚未采集到完整的", "has not acquired a complete"),
@@ -1366,6 +1423,7 @@ internal static partial class EnglishUiText
                 ("补重构", "catch-up reconstruction"),
                 ("已刷新实验数据库", "Experiment database refreshed"),
                 ("刷新实验数据库失败", "Failed to refresh the experiment database"),
+                ("刷新实验列表失败", "Failed to refresh the experiment list"),
                 ("含只读旧记录", "including read-only legacy records"),
                 ("请选择统一实验记录", "Select a unified experiment record"),
                 ("请选择可归档的统一实验记录", "Select a unified experiment record that can be archived"),
@@ -2018,6 +2076,8 @@ internal static partial class EnglishUiText
         {
             return exact;
         }
+        if (NeuralExact.TryGetValue(source, out var neuralText)) return neuralText;
+        if (NeuralAdaptationExact.TryGetValue(source, out var adaptationText)) return adaptationText;
 
         var protectedPaths = new List<string>();
         var translatableSource = EmbeddedPathRegex().Replace(source, match =>
@@ -2026,7 +2086,8 @@ internal static partial class EnglishUiText
             return $"\uE000{protectedPaths.Count - 1}\uE001";
         });
 
-        var translated = TotalExperimentCountRegex().Replace(translatableSource, "${count} experiments total");
+        var translated = TranslateNeuralSegments(translatableSource);
+        translated = TotalExperimentCountRegex().Replace(translated, "${count} experiments total");
         translated = FilteredExperimentCountRegex().Replace(translated, "${shown} / ${total} experiments");
         translated = SegmentCountRegex().Replace(
             translated,

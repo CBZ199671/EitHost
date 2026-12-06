@@ -261,7 +261,10 @@ public sealed class EcdCwrSimulationReconstructionRunner
                 customLambdaEnabled: true,
                 differenceOrientation: options.DifferenceOrientation,
                 transformed.MeasurementWeight208,
-                transformed.WeightPolicyVersion);
+                transformed.WeightPolicyVersion)
+            {
+                ScalarVoltageMode = "signed_real"
+            };
             var result = await backend.ReconstructAsync(request, cancellationToken).ConfigureAwait(false);
             if (!result.Succeeded || !File.Exists(result.OutputHdf5Path))
             {

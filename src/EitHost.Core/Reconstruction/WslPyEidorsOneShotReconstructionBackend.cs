@@ -117,16 +117,13 @@ public sealed class WslPyEidorsOneShotReconstructionBackend : IRealtimeReconstru
 
             try
             {
-                return resultReader.Read(
+                var result = resultReader.Read(
                     outputPath,
                     request.BlockNumber,
                     stopwatch.Elapsed,
                     request.PersistResultFiles,
-                    options.BackendRequiresCanonicalMeshIndex) with
-                {
-                    ReconstructionScaleStatus = request.ReconstructionScaleStatus,
-                    ReconstructionScaleProvenance = request.ReconstructionScaleProvenance
-                };
+                    options.BackendRequiresCanonicalMeshIndex);
+                return request.AcceptResult(result, options.ComplexPrecision);
             }
             catch (Exception ex) when (ex is not PyEidorsReconstructionException)
             {

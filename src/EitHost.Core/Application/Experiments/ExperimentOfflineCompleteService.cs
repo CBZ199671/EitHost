@@ -1,15 +1,19 @@
+using EitHost.Core.Storage.Catalog;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using EitHost.Core.Acquisition;
+using EitHost.Core.Diagnostics;
 using EitHost.Core.Application.Realtime;
 using EitHost.Core.Diagnostics.ElectrodeContact;
+using EitHost.Core.Diagnostics.Baseline;
 using EitHost.Core.Reconstruction;
 using EitHost.Core.Storage.Frames;
 using EitHost.Core.Storage.Hdf5;
 using PureHDF;
 
-namespace EitHost.Core.Storage.Catalog;
+namespace EitHost.Core.Application.Experiments;
 
 public sealed record OfflineCompletePreflight(
     Guid ExperimentRunId,
@@ -49,6 +53,7 @@ public sealed record OfflineRevisionDeletionReport(
 /// </summary>
 public sealed class ExperimentOfflineCompleteService
 {
+    private const int CatalogFrameBatchSize = 128;
     private const long EstimatedBytesPerReconstruction = 512L * 1024L;
     private const long StorageSafetyBytes = 64L * 1024L * 1024L;
     private const int OfflineReferenceMinimumFrameCount = 100;
@@ -59,6 +64,7 @@ public sealed class ExperimentOfflineCompleteService
     private readonly DataRootLayout layout;
     private readonly ExperimentCatalog catalog;
     private readonly IRealtimeReconstructionBackend backend;
+    private readonly Func<ReconstructionInversePolicy, Func<IRealtimeReconstructionBackend>?>? captureOfflineBackendFactory;
     private readonly DerivedArtifactHdf5Writer writer;
     private readonly GlobalReconstructionMeshStore meshStore;
     private readonly CanonicalExperimentReplaySource replaySource;
@@ -69,11 +75,13 @@ public sealed class ExperimentOfflineCompleteService
         DataRootLayout layout,
         ExperimentCatalog catalog,
         IRealtimeReconstructionBackend backend,
-        DerivedArtifactHdf5Writer? writer = null)
+        DerivedArtifactHdf5Writer? writer = null,
+        Func<ReconstructionInversePolicy, Func<IRealtimeReconstructionBackend>?>? captureOfflineBackendFactory = null)
     {
         this.layout = layout ?? throw new ArgumentNullException(nameof(layout));
         this.catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         this.backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        this.captureOfflineBackendFactory = captureOfflineBackendFactory;
         this.writer = writer ?? new DerivedArtifactHdf5Writer();
         meshStore = new GlobalReconstructionMeshStore(this.layout, this.writer);
         replaySource = new CanonicalExperimentReplaySource(this.layout, this.catalog);
@@ -304,6 +312,19 @@ public sealed class ExperimentOfflineCompleteService
             existingRevision?.CreatedAt ?? now,
             now));
 
+        var pendingFrames = new List<ReconstructionLaneFrameCatalogRecord>(CatalogFrameBatchSize);
+
+        void FlushPendingFrames()
+        {
+            if (pendingFrames.Count == 0)
+            {
+                return;
+            }
+
+            catalog.RecordReconstructionLaneFrames(pendingFrames);
+            pendingFrames.Clear();
+        }
+
         try
         {
             if (TryFinishInterruptedPublish(run, revisionId, preflight.RawSampleRows, blocks.Length))
@@ -312,12 +333,18 @@ public sealed class ExperimentOfflineCompleteService
             }
 
             Directory.CreateDirectory(layout.GetOfflineRevisionDirectory(run.RunDirectory, revisionId, staging: true));
+            progress?.Report(new ExperimentCatchUpProgress(
+                experimentRunId, ExperimentCatchUpPhase.Preparing, 0, blocks.Length));
             var epochs = replaySource.ListReferenceEpochs(experimentRunId)
                 .OrderBy(epoch => epoch.LockedStartSampleIndex)
                 .ThenBy(epoch => epoch.ReferenceEpoch)
                 .ToArray();
             ValidateReferenceEpochs(epochs);
-            var referenceCandidates = replaySource.ListReferenceCandidates(experimentRunId);
+            var selectedCandidateIds = epochs
+                .SelectMany(epoch => epoch.SourceCandidateIds ?? [])
+                .ToHashSet(StringComparer.Ordinal);
+            var referenceCandidates = replaySource.ListReferenceCandidates(
+                experimentRunId, selectedCandidateIds);
             var diagnosticStates = CreateOfflineDiagnosticStates(
                 manifest,
                 epochs,
@@ -326,10 +353,44 @@ public sealed class ExperimentOfflineCompleteService
                 .GroupBy(item => (item.BlockNumber, item.Kind))
                 .ToDictionary(group => group.Key, group => group.OrderByDescending(item => item.CreatedAt).First());
             var inputs = new List<OfflineBlockInput>(blocks.Length);
-            foreach (var block in blocks)
+            var prepared = 0;
+            var preparationClock = Stopwatch.StartNew();
+            var lastPreparationProgressAt = TimeSpan.Zero;
+            var shardReaders = new Dictionary<string, Hdf5OfflineShardReader>(StringComparer.OrdinalIgnoreCase);
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                inputs.Add(ReadInput(block, manifest, epochs, artifactLookup));
+                foreach (var block in blocks)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!artifactLookup.TryGetValue((block.BlockNumber, "demod"), out var artifact))
+                    {
+                        throw new InvalidDataException($"block {block.BlockNumber} 缺少 demod 工件。");
+                    }
+
+                    var path = layout.ResolveArtifactPath(artifact.ArtifactPath);
+                    if (!shardReaders.TryGetValue(path, out var shardReader))
+                    {
+                        shardReader = new Hdf5OfflineShardReader(path);
+                        shardReaders.Add(path, shardReader);
+                    }
+
+                    inputs.Add(ReadInput(block, manifest, epochs, shardReader));
+                    prepared++;
+                    var elapsed = preparationClock.Elapsed;
+                    if (prepared == blocks.Length || elapsed - lastPreparationProgressAt >= TimeSpan.FromMilliseconds(250))
+                    {
+                        progress?.Report(new ExperimentCatchUpProgress(
+                            experimentRunId, ExperimentCatchUpPhase.Preparing, prepared, blocks.Length));
+                        lastPreparationProgressAt = elapsed;
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var shardReader in shardReaders.Values)
+                {
+                    shardReader.Dispose();
+                }
             }
 
             var diagnosedInputs = ApplyIndependentContactDiagnostics(
@@ -337,53 +398,151 @@ public sealed class ExperimentOfflineCompleteService
                 manifest,
                 diagnosticStates);
             var plans = CreatePlans(diagnosedInputs, manifest);
+            var persistedFrames = catalog.ListReconstructionLaneFrames(
+                    experimentRunId, ReconstructionLane.OfflineComplete, revisionId)
+                .ToDictionary(frame => frame.SourceBlockNumber);
+            var validatedMeshes = new HashSet<(string Path, string Fingerprint)>();
             progress?.Report(new ExperimentCatchUpProgress(
                 experimentRunId,
                 ExperimentCatchUpPhase.Reconstructing,
                 0,
                 plans.Count));
             var completed = 0;
-            var presentationScale = new RealtimeImageColorScaleTracker();
             OfflineBlockInput? previousPresentationInput = null;
-            foreach (var plan in plans)
+            var progressClock = Stopwatch.StartNew();
+            var lastProgressAt = TimeSpan.Zero;
+            var presentations = new OfflineFramePresentationEvidence[plans.Count];
+            for (var index = 0; index < plans.Count; index++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var presentation = EvaluateOfflinePresentation(
-                    plan,
-                    diagnosticStates,
-                    previousPresentationInput);
-                previousPresentationInput = plan.Input;
-                if (plan.Outcome == ReconstructionFrameOutcome.Reconstructed)
+                presentations[index] = EvaluateOfflinePresentation(
+                    plans[index], diagnosticStates, previousPresentationInput, UsesComplexPhysics(manifest));
+                previousPresentationInput = plans[index].Input;
+            }
+
+            void FinishFrame(ReconstructionLaneFrameCatalogRecord? frame)
+            {
+                if (frame is not null)
                 {
-                    await ReconstructAndRecordAsync(
-                        run,
-                        revisionId,
-                        fingerprint,
-                        manifest,
-                        plan,
-                        presentation,
-                        presentationScale,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    RecordTerminalOutcome(run, revisionId, fingerprint, plan, presentation);
+                    pendingFrames.Add(frame);
+                    if (pendingFrames.Count >= CatalogFrameBatchSize)
+                    {
+                        FlushPendingFrames();
+                    }
                 }
 
                 completed++;
-                progress?.Report(new ExperimentCatchUpProgress(
-                    experimentRunId,
-                    ExperimentCatchUpPhase.Reconstructing,
-                    completed,
-                    plans.Count));
+                var elapsed = progressClock.Elapsed;
+                if (completed == plans.Count || elapsed - lastProgressAt >= TimeSpan.FromMilliseconds(250))
+                {
+                    progress?.Report(new ExperimentCatchUpProgress(
+                        experimentRunId,
+                        ExperimentCatchUpPhase.Reconstructing,
+                        completed,
+                        plans.Count));
+                    lastProgressAt = elapsed;
+                }
             }
 
+            var backendWork = plans
+                .Where(plan => plan.Outcome == ReconstructionFrameOutcome.Reconstructed)
+                .Select(plan => new OfflineReconstructionWorkItem(
+                    plan.SegmentNumber,
+                    plan.SequenceNumber,
+                    () => CreateOfflineRequest(run, revisionId, fingerprint, manifest, plan)))
+                .ToArray();
+            var offlineBackendFactory = captureOfflineBackendFactory?.Invoke(manifest.Inverse);
+            // The explicit finally below owns both asynchronous disposal and the sequential fallback.
+#pragma warning disable CA2000
+            var workerPool = OfflineReconstructionWorkerPool.Start(
+                backendWork, offlineBackendFactory, cancellationToken);
+#pragma warning restore CA2000
+            try
+            {
+                if (workerPool is null)
+                {
+                    var presentationScale = new RealtimeImageColorScaleTracker();
+                    foreach (var plan in plans)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ReconstructionLaneFrameCatalogRecord? frame;
+                        if (plan.Outcome == ReconstructionFrameOutcome.Reconstructed)
+                        {
+                            var request = CreateOfflineRequest(run, revisionId, fingerprint, manifest, plan);
+                            var result = await backend.ReconstructAsync(request, cancellationToken).ConfigureAwait(false);
+                            frame = RecordReconstruction(
+                                run, revisionId, fingerprint, manifest, plan,
+                                new OfflineReconstructionWorkerResult(plan.SequenceNumber, request, result),
+                                presentations[plan.SequenceNumber - 1], presentationScale,
+                                persistedFrames, validatedMeshes);
+                        }
+                        else
+                        {
+                            frame = CreateTerminalOutcome(
+                                run, revisionId, fingerprint, manifest, plan,
+                                presentations[plan.SequenceNumber - 1]);
+                        }
+
+                        FinishFrame(frame);
+                    }
+                }
+                else
+                {
+                    foreach (var plan in plans.Where(plan => plan.Outcome != ReconstructionFrameOutcome.Reconstructed))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        FinishFrame(CreateTerminalOutcome(
+                            run, revisionId, fingerprint, manifest, plan,
+                            presentations[plan.SequenceNumber - 1]));
+                    }
+
+                    var scaleBySegment = new Dictionary<int, RealtimeImageColorScaleTracker>();
+                    for (var index = 0; index < backendWork.Length; index++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var reconstruction = await workerPool.ReadNextAsync().ConfigureAwait(false);
+                        if (reconstruction.SequenceNumber < 1 || reconstruction.SequenceNumber > plans.Count)
+                        {
+                            throw new InvalidDataException("离线 worker 返回无效的帧序号。");
+                        }
+
+                        var plan = plans[reconstruction.SequenceNumber - 1];
+                        if (plan.Outcome != ReconstructionFrameOutcome.Reconstructed)
+                        {
+                            throw new InvalidDataException("离线 worker 返回非重构帧。");
+                        }
+
+                        if (!scaleBySegment.TryGetValue(plan.SegmentNumber, out var presentationScale))
+                        {
+                            presentationScale = new RealtimeImageColorScaleTracker();
+                            scaleBySegment.Add(plan.SegmentNumber, presentationScale);
+                        }
+
+                        FinishFrame(RecordReconstruction(
+                            run, revisionId, fingerprint, manifest, plan, reconstruction,
+                            presentations[reconstruction.SequenceNumber - 1], presentationScale,
+                            persistedFrames, validatedMeshes));
+                    }
+
+                    await workerPool.WaitForCompletionAsync().ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                if (workerPool is not null)
+                {
+                    await workerPool.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+
+            FlushPendingFrames();
             ValidateStagedCoverage(experimentRunId, revisionId, blocks.Length);
             PublishStagedRevision(run, revisionId, preflight.RawSampleRows, blocks.Length);
             return CreatePublishedReport(experimentRunId, revisionId);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
+            try { FlushPendingFrames(); }
+            catch (Exception flushError) { ex.Data["catalog batch flush failure"] = flushError.ToString(); }
             catalog.SetReconstructionRevisionStatus(
                 experimentRunId,
                 ReconstructionLane.OfflineComplete,
@@ -395,6 +554,8 @@ public sealed class ExperimentOfflineCompleteService
         }
         catch (Exception ex)
         {
+            try { FlushPendingFrames(); }
+            catch (Exception flushError) { ex.Data["catalog batch flush failure"] = flushError.ToString(); }
             catalog.SetReconstructionRevisionStatus(
                 experimentRunId,
                 ReconstructionLane.OfflineComplete,
@@ -410,47 +571,19 @@ public sealed class ExperimentOfflineCompleteService
         ProcessingBlockCatalogRecord block,
         ReconstructionPipelineManifestPayload manifest,
         IReadOnlyList<ImagingReferenceEpochRecord> epochs,
-        IReadOnlyDictionary<(int BlockNumber, string Kind), DerivedArtifactCatalogRecord> artifacts)
+        Hdf5OfflineShardReader shardReader)
     {
-        if (!artifacts.TryGetValue((block.BlockNumber, "demod"), out var demodArtifact))
-        {
-            throw new InvalidDataException($"block {block.BlockNumber} 缺少 demod 工件。");
-        }
-
-        double[]? target = null;
-        double[]? fullAmplitude256 = null;
-        double[]? fullReal256 = null;
-        double[]? fullImaginary256 = null;
+        var demod = shardReader.ReadBlock(block.ExperimentRunId, block.BlockNumber);
+        var target = demod.Target;
         Pseudo3dAcquisitionStamp? timeDivision = null;
-        var highQuality = block.AcceptedFrameCount >= manifest.Demodulation.MinimumAcceptedFrames;
-        using (var file = Hdf5FileAccess.OpenReadWithRetry(
-                   layout.ResolveArtifactPath(demodArtifact.ArtifactPath)))
+        var highQuality = demod.HighQuality ??
+            block.AcceptedFrameCount >= manifest.Demodulation.MinimumAcceptedFrames;
+        if (demod.TimeDivisionJson is not null)
         {
-            var blockRoot = file.LinkExists(DataRootLayout.GetDerivedBlockRoot(block.BlockNumber))
-                ? DataRootLayout.GetDerivedBlockRoot(block.BlockNumber)
-                : string.Empty;
-            ValidateBlockIdentity(file, block, blockRoot);
-            if (file.LinkExists(At(blockRoot, "/demod/mean_amplitude_208")))
-            {
-                target = file.Dataset(At(blockRoot, "/demod/mean_amplitude_208")).Read<double[]>();
-            }
-
-            if (file.LinkExists(At(blockRoot, "/quality/is_high_quality")))
-            {
-                highQuality = file.Dataset(At(blockRoot, "/quality/is_high_quality")).Read<bool>();
-            }
-
-            fullAmplitude256 = ReadOptionalVector(file, At(blockRoot, "/demod/mean_full_amplitude_256"));
-            fullReal256 = ReadOptionalVector(file, At(blockRoot, "/demod/mean_full_real_256"));
-            fullImaginary256 = ReadOptionalVector(file, At(blockRoot, "/demod/mean_full_imaginary_256"));
-            if (file.LinkExists(At(blockRoot, "/demod/time_division_json")))
-            {
-                timeDivision = JsonSerializer.Deserialize<Pseudo3dAcquisitionStamp>(
-                    file.Dataset(At(blockRoot, "/demod/time_division_json")).Read<string>()) ??
-                    throw new InvalidDataException($"block {block.BlockNumber} 的分时采集标记为空。");
-                if (timeDivision.Round != block.BlockNumber || timeDivision.SampleMidpoint != block.AcquiredAt)
-                    throw new InvalidDataException($"block {block.BlockNumber} 的分时轮次或采样中点不匹配。");
-            }
+            timeDivision = JsonSerializer.Deserialize<Pseudo3dAcquisitionStamp>(demod.TimeDivisionJson) ??
+                throw new InvalidDataException($"block {block.BlockNumber} 的分时采集标记为空。");
+            if (timeDivision.Round != block.BlockNumber || timeDivision.SampleMidpoint != block.AcquiredAt)
+                throw new InvalidDataException($"block {block.BlockNumber} 的分时轮次或采样中点不匹配。");
         }
 
         if (target is not { Length: RealtimeReconstructionRequest.BoundaryVoltageCount })
@@ -473,9 +606,9 @@ public sealed class ExperimentOfflineCompleteService
             block,
             target,
             null,
-            fullAmplitude256,
-            fullReal256,
-            fullImaginary256,
+            demod.FullAmplitude256,
+            demod.FullReal256,
+            demod.FullImaginary256,
             null,
             string.Empty,
             null,
@@ -760,7 +893,8 @@ public sealed class ExperimentOfflineCompleteService
     private static OfflineFramePresentationEvidence EvaluateOfflinePresentation(
         OfflineFramePlan plan,
         IReadOnlyDictionary<int, OfflineDiagnosticState> diagnosticStates,
-        OfflineBlockInput? previousInput)
+        OfflineBlockInput? previousInput,
+        bool complexPhysics)
     {
         var input = plan.Input;
         if (input.ReferenceEpoch is null)
@@ -780,15 +914,15 @@ public sealed class ExperimentOfflineCompleteService
                 $"block {input.Block.BlockNumber} 缺少 reference epoch {input.ReferenceEpoch.ReferenceEpoch} 的离线边界状态。");
         }
 
-        if (state.BoundaryChangeGate is null)
+        if (state.BoundaryChangeGate is null || complexPhysics)
         {
             return new OfflineFramePresentationEvidence(
                 plan.Outcome == ReconstructionFrameOutcome.Reconstructed ? "conductivity" : "neutral",
                 input.ElectrodeStates,
                 input.ContactSummary,
                 input.ContactEvidencePolicy,
-                state.BoundaryStatus,
-                state.BoundaryStatus);
+                complexPhysics ? "complex-voltage" : state.BoundaryStatus,
+                complexPhysics ? "复值重构保留相位变化。" : state.BoundaryStatus);
         }
 
         var continuityReset = previousInput is null ||
@@ -860,14 +994,21 @@ public sealed class ExperimentOfflineCompleteService
 
                 if (!manifest.Weighting.TemporalDespiking)
                 {
+                    var weights = input.BaseWeights!;
+                    var basePolicy = input.BasePolicy;
+                    if (UsesComplexPhysics(manifest) && input.NoisePrecisionWeight208 is { } precision)
+                    {
+                        weights = CombineWeights(weights, precision);
+                        basePolicy += $"+{manifest.Reference.BoundaryNoisePolicyVersion}";
+                    }
                     plans[inputIndex] = ReconstructionPlan(
                         input,
                         inputIndex,
                         segmentNumber,
                         resetKalman: !hasKalmanUpdate,
                         input.Target,
-                        input.BaseWeights!,
-                        input.BasePolicy,
+                        weights,
+                        basePolicy,
                         false);
                     hasKalmanUpdate = true;
                     continue;
@@ -968,15 +1109,15 @@ public sealed class ExperimentOfflineCompleteService
         return plans.Select(plan => plan ?? throw new InvalidOperationException("Offline frame plan is incomplete.")).ToArray();
     }
 
-    private async Task ReconstructAndRecordAsync(
+    private static bool UsesComplexPhysics(ReconstructionPipelineManifestPayload manifest) =>
+        manifest.Inverse.ComplexPrecision is not null;
+
+    private RealtimeReconstructionRequest CreateOfflineRequest(
         ExperimentRunRecord run,
         string revisionId,
         string algorithmFingerprint,
         ReconstructionPipelineManifestPayload manifest,
-        OfflineFramePlan plan,
-        OfflineFramePresentationEvidence presentation,
-        RealtimeImageColorScaleTracker presentationScale,
-        CancellationToken cancellationToken)
+        OfflineFramePlan plan)
     {
         var input = plan.Input;
         var sessionId = $"{run.ExperimentRunId:N}:offline:{revisionId}:ref{input.ReferenceEpoch!.ReferenceEpoch}:seg{plan.SegmentNumber}";
@@ -996,7 +1137,7 @@ public sealed class ExperimentOfflineCompleteService
                 maxVarianceInflation: manifest.DynamicKalman.MaximumVarianceInflation,
                 mode: ResolveDynamicMode(manifest.DynamicKalman.Mode))
             : null;
-        var request = new RealtimeReconstructionRequest(
+        return new RealtimeReconstructionRequest(
             run.SetLabel,
             input.Block.BlockNumber,
             input.Block.AcquiredAt,
@@ -1014,8 +1155,53 @@ public sealed class ExperimentOfflineCompleteService
             plan.WeightPolicy!,
             dynamic,
             manifest.Inverse.ReconstructionScale,
-            manifest.Inverse.ReconstructionScaleProvenance);
-        var result = await backend.ReconstructAsync(request, cancellationToken).ConfigureAwait(false);
+            manifest.Inverse.ReconstructionScaleProvenance,
+            offlineFastSpd: true)
+        {
+            BoundMesh = meshStore.GetWorkerMesh(),
+            ScalarVoltageMode = UsesComplexPhysics(manifest) ? null : "amplitude_only",
+            ComplexMeasurements = UsesComplexPhysics(manifest)
+                ? CreateOfflinePhasors(input, plan.Target!, manifest.Inverse.PhaseCalibration)
+                : null
+        };
+    }
+
+    private static BoundaryVoltagePhasors CreateOfflinePhasors(OfflineBlockInput input, double[] processedAmplitude,
+        PhysicsPhaseCalibration? phaseCalibration)
+    {
+        if (!TryValidateFullComplexInput(input, out var reason))
+            throw new InvalidDataException($"block {input.Block.BlockNumber} 缺少复值物理重构输入：{reason}");
+        var epoch = input.ReferenceEpoch!;
+        return BoundaryVoltagePhasors.ForPhysics(
+            EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(epoch.ReferenceFullReal256),
+            EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(epoch.ReferenceFullImaginary256),
+            EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(input.FullReal256!),
+            EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(input.FullImaginary256!),
+            EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(input.FullAmplitude256!),
+            processedAmplitude, phaseCalibration);
+    }
+
+    private ReconstructionLaneFrameCatalogRecord? RecordReconstruction(
+        ExperimentRunRecord run,
+        string revisionId,
+        string algorithmFingerprint,
+        ReconstructionPipelineManifestPayload manifest,
+        OfflineFramePlan plan,
+        OfflineReconstructionWorkerResult reconstruction,
+        OfflineFramePresentationEvidence presentation,
+        RealtimeImageColorScaleTracker presentationScale,
+        IReadOnlyDictionary<int, ReconstructionLaneFrameCatalogRecord> persistedFrames,
+        HashSet<(string Path, string Fingerprint)> validatedMeshes)
+    {
+        var input = plan.Input;
+        var dynamic = reconstruction.Request.DynamicKalman;
+        var result = reconstruction.Result;
+        if (reconstruction.Request.BlockNumber != input.Block.BlockNumber ||
+            result.BlockNumber != input.Block.BlockNumber)
+        {
+            throw new InvalidDataException($"block {input.Block.BlockNumber} 收到了其他帧的离线重构结果。");
+        }
+
         if (!result.Succeeded)
         {
             throw new InvalidDataException(result.ErrorMessage ?? $"block {input.Block.BlockNumber} 离线重构失败。");
@@ -1048,14 +1234,10 @@ public sealed class ExperimentOfflineCompleteService
             scaleRange = colorScale.Range;
         }
 
-        var existing = catalog.GetReconstructionLaneFrame(
-            run.ExperimentRunId,
-            ReconstructionLane.OfflineComplete,
-            revisionId,
-            input.Block.BlockNumber);
-        if (existing is not null && IsPersistedFrameValid(existing))
+        if (persistedFrames.TryGetValue(input.Block.BlockNumber, out var existing) &&
+            IsPersistedFrameValid(existing, validatedMeshes: validatedMeshes))
         {
-            return;
+            return null;
         }
 
         var processedAt = DateTimeOffset.UtcNow;
@@ -1084,7 +1266,7 @@ public sealed class ExperimentOfflineCompleteService
             null,
             result.WeightedSystemConditionNumber,
             "offline-complete-v1",
-            input.ReferenceEpoch.ReferenceEpoch,
+            input.ReferenceEpoch!.ReferenceEpoch,
             plan.WeightPolicy!,
             input.ReferenceVoltage208!,
             plan.Target,
@@ -1105,8 +1287,10 @@ public sealed class ExperimentOfflineCompleteService
             result.MeshIndexSchema,
             result.ParameterEntity,
             result.LogicalMeshFingerprint,
-            result.OrderedIndexFingerprint));
-        catalog.RecordReconstructionLaneFrame(new ReconstructionLaneFrameCatalogRecord(
+            result.OrderedIndexFingerprint,
+            ImaginaryAdmittivity: result.ImaginaryAdmittivity,
+            RawImaginaryAdmittivity: result.RawImaginaryAdmittivity));
+        return new ReconstructionLaneFrameCatalogRecord(
             run.ExperimentRunId,
             ReconstructionLane.OfflineComplete,
             revisionId,
@@ -1133,18 +1317,19 @@ public sealed class ExperimentOfflineCompleteService
                 presentation.BoundaryChangeAction),
             SourceStartSampleIndex: input.Block.SourceStartSampleIndex,
             SourceEndSampleIndex: input.Block.SourceEndSampleIndex,
-            ResultHash: HashDoubles(result.Conductivity)));
+            ResultHash: HashDoubles(result.Conductivity));
     }
 
-    private void RecordTerminalOutcome(
+    private static ReconstructionLaneFrameCatalogRecord CreateTerminalOutcome(
         ExperimentRunRecord run,
         string revisionId,
         string algorithmFingerprint,
+        ReconstructionPipelineManifestPayload manifest,
         OfflineFramePlan plan,
         OfflineFramePresentationEvidence presentation)
     {
         var input = plan.Input;
-        catalog.RecordReconstructionLaneFrame(new ReconstructionLaneFrameCatalogRecord(
+        return new ReconstructionLaneFrameCatalogRecord(
             run.ExperimentRunId,
             ReconstructionLane.OfflineComplete,
             revisionId,
@@ -1155,7 +1340,7 @@ public sealed class ExperimentOfflineCompleteService
             DateTimeOffset.UtcNow,
             algorithmFingerprint,
             PresentationJson: CreatePresentationJson(
-                catalog.GetOfflinePipelineReadiness(run.ExperimentRunId).Manifest!,
+                manifest,
                 "neutral",
                 plan.ExclusionReason,
                 null,
@@ -1166,7 +1351,7 @@ public sealed class ExperimentOfflineCompleteService
                 presentation.BoundaryChangeAction),
             ExclusionReason: plan.ExclusionReason,
             SourceStartSampleIndex: input.Block.SourceStartSampleIndex,
-            SourceEndSampleIndex: input.Block.SourceEndSampleIndex));
+            SourceEndSampleIndex: input.Block.SourceEndSampleIndex);
     }
 
     private bool TryFinishInterruptedPublish(
@@ -1241,17 +1426,29 @@ public sealed class ExperimentOfflineCompleteService
             throw new InvalidDataException($"离线完整覆盖校验失败：{frames.Count}/{denominator}。");
         }
 
-        foreach (var frame in frames.Where(frame => frame.Outcome == ReconstructionFrameOutcome.Reconstructed))
+        var readers = new Dictionary<string, Hdf5OfflineShardReader>(StringComparer.OrdinalIgnoreCase);
+        var validatedMeshes = new HashSet<(string Path, string Fingerprint)>();
+        try
         {
-            if (!IsPersistedFrameValid(frame))
+            foreach (var frame in frames.Where(frame => frame.Outcome == ReconstructionFrameOutcome.Reconstructed))
             {
-                throw new InvalidDataException(
-                    $"block {frame.SourceBlockNumber} 的离线重构工件缺失、dataset 无效或结果哈希不一致。");
+                if (!IsPersistedFrameValid(frame, readers, validatedMeshes))
+                {
+                    throw new InvalidDataException(
+                        $"block {frame.SourceBlockNumber} 的离线重构工件缺失、dataset 无效或结果哈希不一致。");
+                }
             }
+        }
+        finally
+        {
+            foreach (var reader in readers.Values) reader.Dispose();
         }
     }
 
-    private bool IsPersistedFrameValid(ReconstructionLaneFrameCatalogRecord frame)
+    private bool IsPersistedFrameValid(
+        ReconstructionLaneFrameCatalogRecord frame,
+        Dictionary<string, Hdf5OfflineShardReader>? readers = null,
+        HashSet<(string Path, string Fingerprint)>? validatedMeshes = null)
     {
         if (frame.Outcome != ReconstructionFrameOutcome.Reconstructed ||
             frame.ArtifactPath is null ||
@@ -1283,35 +1480,48 @@ public sealed class ExperimentOfflineCompleteService
             return false;
         }
 
-        using var file = Hdf5FileAccess.OpenReadWithRetry(path);
-        if (!file.LinkExists(frame.DatasetPath) ||
-            !string.Equals(
-                frame.ResultHash,
-                HashDoubles(file.Dataset(frame.DatasetPath).Read<double[]>()),
-                StringComparison.Ordinal))
+        Hdf5OfflineShardReader? ownedReader = null;
+        try
         {
-            return false;
-        }
+            Hdf5OfflineShardReader reader;
+            if (readers is null)
+            {
+                ownedReader = new Hdf5OfflineShardReader(path);
+                reader = ownedReader;
+            }
+            else if (!readers.TryGetValue(path, out reader!))
+            {
+                reader = new Hdf5OfflineShardReader(path);
+                readers.Add(path, reader);
+            }
 
-        var metadataPath = DataRootLayout.GetDerivedDatasetPath(
-            frame.SourceBlockNumber,
-            "/metadata/reconstruction_json");
-        if (!file.LinkExists(metadataPath))
+            var payload = reader.ReadReconstruction(frame.SourceBlockNumber, frame.DatasetPath);
+            if (payload.Conductivity is null || payload.MetadataJson is null ||
+                !string.Equals(frame.ResultHash, HashDoubles(payload.Conductivity), StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var metadata = JsonSerializer.Deserialize<DerivedReconstructionMetadata>(payload.MetadataJson);
+            if (string.IsNullOrWhiteSpace(metadata?.MeshFingerprint) ||
+                string.IsNullOrWhiteSpace(metadata.MeshArtifactPath))
+            {
+                return false;
+            }
+
+            var meshIdentity = (metadata.MeshArtifactPath, metadata.MeshFingerprint);
+            if (validatedMeshes is null || validatedMeshes.Add(meshIdentity))
+            {
+                _ = meshStore.Load(metadata.MeshArtifactPath, metadata.MeshFingerprint);
+            }
+
+            EnsureRevisionMeshIdentity(frame.ExperimentRunId, frame.RevisionId, metadata.MeshFingerprint);
+            return true;
+        }
+        finally
         {
-            return false;
+            ownedReader?.Dispose();
         }
-
-        var metadata = JsonSerializer.Deserialize<DerivedReconstructionMetadata>(
-            file.Dataset(metadataPath).Read<string>());
-        if (string.IsNullOrWhiteSpace(metadata?.MeshFingerprint) ||
-            string.IsNullOrWhiteSpace(metadata.MeshArtifactPath))
-        {
-            return false;
-        }
-
-        _ = meshStore.Load(metadata.MeshArtifactPath, metadata.MeshFingerprint);
-        EnsureRevisionMeshIdentity(frame.ExperimentRunId, frame.RevisionId, metadata.MeshFingerprint);
-        return true;
     }
 
     private void EnsureRevisionMeshIdentity(Guid runId, string revisionId, string fingerprint)

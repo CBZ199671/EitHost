@@ -18,6 +18,8 @@ public sealed record WslPyEidorsReconstructionOptions(
 
     internal bool BackendRequiresCanonicalMeshIndex { get; init; }
 
+    public string? ComplexPrecision { get; internal init; }
+
     public string ResolveExchangeDirectory()
     {
         return string.IsNullOrWhiteSpace(ExchangeDirectory)

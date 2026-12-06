@@ -1,0 +1,87 @@
+<Window x:Class="EitHost.App.BucketPhaseWindow" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="设备相位标定与水桶测试" Width="870" Height="830" MinWidth="640" MinHeight="510"
+        WindowStartupLocation="CenterOwner">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="18">
+            <WrapPanel VerticalAlignment="Center">
+                <Button Content="打开标准件或夹测记录…" Click="Open_Click" Margin="0,0,10,4" />
+                <ComboBox x:Name="Cases" MinWidth="220" Margin="0,0,10,4" VerticalContentAlignment="Center"
+                          SelectionChanged="Case_Changed" />
+                <Button x:Name="Save" Content="保存本组夹测…" Click="Save_Click" IsEnabled="False" Margin="0,0,4,4" />
+            </WrapPanel>
+            <Expander Header="复值物理重构的设备标定" Margin="0,8" IsExpanded="True">
+                <StackPanel Margin="5,5,0,0">
+                    <WrapPanel>
+                        <TextBlock Text="标定设备" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <ComboBox x:Name="PhaseSet" DisplayMemberPath="Title" MinWidth="130" SelectionChanged="PhaseSet_Changed"/>
+                        <TextBlock x:Name="PhaseOperation" VerticalAlignment="Center" Margin="10,0,0,0"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="HardwareIdentity" TextWrapping="Wrap" Margin="0,3"/>
+                    <TextBlock x:Name="ImportedAngles" TextWrapping="Wrap" Margin="0,4,0,2"/>
+                    <WrapPanel>
+                        <CheckBox x:Name="ConfirmSource" Content="此套设备和接线与原标定相同" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <Button x:Name="ImportPhase" Content="绑定已打开的标准件" Click="ImportPhase_Click"/>
+                    </WrapPanel>
+                    <TextBlock Text="快速标定可直接接入纯电阻板。启动该套设备后，在所需频率下保持接线不变。" TextWrapping="Wrap" Margin="0,8,0,3"/>
+                    <WrapPanel>
+                        <Button x:Name="Quick" Content="采集纯电阻" Click="Quick_Click" Margin="0,0,8,0"/>
+                        <Button x:Name="ApplyQuick" Content="使用这次标定" Click="ApplyQuick_Click" Margin="0,0,8,0"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="QuickInfo" TextWrapping="Wrap" Margin="0,4,0,2"/>
+                    <WrapPanel Margin="0,4">
+                        <TextBlock Text="已绑定标定" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                        <ComboBox x:Name="Phases" MinWidth="160" MaxWidth="500" DisplayMemberPath="Label" VerticalContentAlignment="Center"/>
+                        <Button x:Name="Detach" Content="取消此标定" Click="Detach_Click" Margin="8,0,0,0"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="PhaseInfo" TextWrapping="Wrap"/>
+                </StackPanel>
+            </Expander>
+            <Expander Header="采集新的水桶夹测" Margin="0,8">
+                <StackPanel Margin="5,5,0,0">
+                    <TextBlock Text="在实测页启动选定的设备并锁定空水参考。每次等水面稳定后采集一段，换柱前先取出上一根。"
+                               TextWrapping="Wrap" />
+                    <WrapPanel Margin="0,6,0,3">
+                        <ComboBox x:Name="Material" MinWidth="108" SelectedIndex="0" Margin="0,0,8,0">
+                            <ComboBoxItem Content="亚克力柱" Tag="亚克力柱" />
+                            <ComboBoxItem Content="空心铜管" Tag="空心铜管" />
+                        </ComboBox>
+                        <Button x:Name="Capture" Content="采集前空水" Click="Capture_Click" />
+                        <Button Content="新建夹测" Click="New_Click" Margin="8,0" />
+                    </WrapPanel>
+                    <TextBlock x:Name="CaptureStatus" TextWrapping="Wrap" />
+                </StackPanel>
+            </Expander>
+            <Separator Margin="0,5" />
+            <TextBlock x:Name="WaterStatus" TextWrapping="Wrap" Margin="0,4" />
+            <TextBlock x:Name="StandardStatus" TextWrapping="Wrap" Margin="0,2,0,6" />
+            <WrapPanel>
+                <CheckBox x:Name="BracketReference" Content="两列共用前后空水插值参考" IsChecked="True" Margin="0,4,14,4" />
+                <CheckBox x:Name="UseStandard" Content="使用纯电阻校正（已核对设备和接线）" IsEnabled="False" Margin="0,4,8,4" />
+            </WrapPanel>
+            <WrapPanel Margin="0,5,0,8">
+                <TextBlock Text="附加试验偏角（°）" VerticalAlignment="Center" />
+                <TextBox x:Name="Angle" Text="0" Width="66" Margin="5,0,12,0" VerticalContentAlignment="Center"
+                         ToolTip="正值会从每个参考和目标相量中扣除这个角度。" />
+                <Button x:Name="Compare" Content="重构并比较" Click="Compare_Click" IsEnabled="False" />
+            </WrapPanel>
+            <TextBlock x:Name="ResultStatus" TextWrapping="Wrap" Margin="0,2,0,5" />
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" /><RowDefinition Height="185" />
+                    <RowDefinition Height="Auto" /><RowDefinition Height="185" />
+                </Grid.RowDefinitions>
+                <TextBlock Text="原始 · 实部" HorizontalAlignment="Center" />
+                <TextBlock Text="试验 · 实部" Grid.Column="1" HorizontalAlignment="Center" />
+                <Image x:Name="RawReal" Grid.Row="1" />
+                <Image x:Name="TrialReal" Grid.Row="1" Grid.Column="1" />
+                <TextBlock Text="原始 · 虚部" Grid.Row="2" HorizontalAlignment="Center" />
+                <TextBlock Text="试验 · 虚部" Grid.Row="2" Grid.Column="1" HorizontalAlignment="Center" />
+                <Image x:Name="RawImag" Grid.Row="3" />
+                <Image x:Name="TrialImag" Grid.Row="3" Grid.Column="1" />
+            </Grid>
+        </StackPanel>
+    </ScrollViewer>
+</Window>

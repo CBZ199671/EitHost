@@ -27,7 +27,7 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
     private readonly Func<ActiveBufferedAcquisitionSession<TPairing>, ushort[], DateTimeOffset, string, BufferedAcquisitionAutoFlushResult> autoFlush;
     private readonly Action<ActiveBufferedAcquisitionSession<TPairing>, long, long>? valuesDropped;
     private readonly Task readerTask;
-    private readonly List<Task<BufferedAcquisitionAutoFlushResult>> autoFlushTasks = [];
+    private readonly List<Task> autoFlushTasks = [];
     private readonly List<BufferedAcquisitionAutoFlushResult> autoFlushResults = [];
     private readonly HashSet<string> autoFlushResultPaths = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<Exception> autoFlushFailures = [];
@@ -230,6 +230,7 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
         var completion = await firstAutoFlushCompletion.Task.ConfigureAwait(true);
         if (completion.Result is { } result)
         {
+            await result.Completion.ConfigureAwait(false);
             return result;
         }
 
@@ -562,22 +563,7 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
 
         var capturedAt = DateTimeOffset.Now;
         var task = Task.Factory.StartNew(
-            () =>
-            {
-                TrySetBackgroundThreadPriority("EitHost HDF5 auto-save");
-                try
-                {
-                    var values = MaterializeSegments(detached.Segments, detached.ValueCount);
-                    return autoFlush(this, values, capturedAt, reason);
-                }
-                finally
-                {
-                    lock (gate)
-                    {
-                        activeAutoFlushCount--;
-                    }
-                }
-            },
+            () => AutoFlush(detached, capturedAt, reason),
             CancellationToken.None,
             TaskCreationOptions.LongRunning,
             TaskScheduler.Default);
@@ -586,19 +572,40 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
             autoFlushTasks.Add(task);
         }
 
-        _ = TrackFirstAutoFlushCompletionAsync(task);
+        _ = task.ContinueWith(completed =>
+        {
+            lock (gate)
+            {
+                autoFlushTasks.Remove(completed);
+                activeAutoFlushCount--;
+            }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
-    private async Task TrackFirstAutoFlushCompletionAsync(Task<BufferedAcquisitionAutoFlushResult> task)
+    private void AutoFlush(DetachedAdcSegments detached, DateTimeOffset capturedAt, string reason)
     {
+        TrySetBackgroundThreadPriority("EitHost HDF5 auto-save");
         try
         {
-            var result = await task.ConfigureAwait(false);
-            await result.Completion.ConfigureAwait(false);
+            var values = MaterializeSegments(detached.Segments, detached.ValueCount);
+            var result = autoFlush(this, values, capturedAt, reason);
+            lock (gate)
+            {
+                if (autoFlushResultPaths.Add(result.Hdf5Path))
+                {
+                    autoFlushResults.Add(result);
+                }
+            }
+
             firstAutoFlushCompletion.TrySetResult(new AutoFlushCompletion(result, null));
         }
         catch (Exception ex)
         {
+            lock (gate)
+            {
+                autoFlushFailures.Add(ex);
+            }
+
             firstAutoFlushCompletion.TrySetResult(new AutoFlushCompletion(null, ex));
         }
     }
@@ -721,41 +728,32 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
 
     private async Task WaitForAutoFlushesAsync()
     {
-        var processedTaskCount = 0;
-        while (true)
+        // The reader has stopped, so no new saves can be admitted.
+        Task[] writes;
+        lock (gate)
         {
-            Task<BufferedAcquisitionAutoFlushResult>[] tasks;
-            lock (gate)
-            {
-                tasks = autoFlushTasks.Skip(processedTaskCount).ToArray();
-                processedTaskCount = autoFlushTasks.Count;
-            }
+            writes = autoFlushTasks.ToArray();
+        }
 
-            if (tasks.Length == 0)
-            {
-                return;
-            }
+        await Task.WhenAll(writes).ConfigureAwait(false);
+        Task[] presentations;
+        lock (gate)
+        {
+            presentations = autoFlushResults.Select(result => result.Completion).Distinct().ToArray();
+        }
 
-            foreach (var task in tasks)
+        // UI receipts never occupy a writer slot. Observe them once, at stop.
+        foreach (var presentation in presentations)
+        {
+            try
             {
-                try
+                await presentation.ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                lock (gate)
                 {
-                    var result = await task.ConfigureAwait(false);
-                    await result.Completion.ConfigureAwait(false);
-                    lock (gate)
-                    {
-                        if (autoFlushResultPaths.Add(result.Hdf5Path))
-                        {
-                            autoFlushResults.Add(result);
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    lock (gate)
-                    {
-                        autoFlushFailures.Add(ex);
-                    }
+                    autoFlushFailures.Add(ex);
                 }
             }
         }

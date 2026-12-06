@@ -29,6 +29,10 @@ internal sealed class RawAcquisitionPersistenceController
     private readonly Guid sessionId;
     private readonly long autoFlushByteThreshold;
     private readonly RawAcquisitionPersistenceCallbacks callbacks;
+    private long lastProcessMemoryTimestamp;
+    private readonly object autoSaveUiGate = new();
+    private readonly List<(Action Apply, string Status, bool IsError)> pendingAutoSaveUi = [];
+    private TaskCompletionSource? autoSaveUiCompletion;
 
     internal RawAcquisitionPersistenceController(
         ExperimentWorkspaceViewModel workspace,
@@ -86,7 +90,7 @@ internal sealed class RawAcquisitionPersistenceController
                 return (Saved: saved, Summary: summary);
             }).ConfigureAwait(true);
             var saved = result.Saved;
-            ApplySavedArtifact(saved);
+            ApplySavedArtifact(saved, result.Summary?.Run);
             LogSavedCapture(capture, saved);
             if (result.Summary is { } summary)
             {
@@ -136,7 +140,11 @@ internal sealed class RawAcquisitionPersistenceController
                 }
             }
 
-            return (SavedCaptures: savedCaptures, Failures: failures);
+            var lastSaved = savedCaptures.LastOrDefault()?.Saved;
+            var lastRun = lastSaved is { CatalogRegistered: true }
+                ? catalog.GetRun(lastSaved.RunId)
+                : null;
+            return (SavedCaptures: savedCaptures, Failures: failures, LastRun: lastRun);
         }).ConfigureAwait(true);
         var savedRuns = result.SavedCaptures.Select(item => item.Saved).ToArray();
         var failures = result.Failures;
@@ -147,10 +155,14 @@ internal sealed class RawAcquisitionPersistenceController
 
         if (savedRuns.Length > 0)
         {
-            ApplySavedArtifact(savedRuns[^1]);
+            ApplySavedArtifact(savedRuns[^1], result.LastRun);
             if (savedRuns.Any(saved => saved.CatalogRegistered))
             {
+                // The refresh itself runs off the calling thread; wait for the
+                // published snapshot so batch save reports the catalog rows it
+                // just wrote instead of a stale list.
                 callbacks.RefreshCanonicalRuns();
+                await workspace.CatalogRefreshTask.ConfigureAwait(true);
             }
         }
 
@@ -306,25 +318,133 @@ internal sealed class RawAcquisitionPersistenceController
         var saved = SaveCapture(capture, logPanel: false);
         var rowCount = capture.AdcCounts.GetLength(0);
 
-        var completion = callbacks.InvokeOnUiAsync(() =>
+        // Fetch the catalog summary on the save thread; the UI callback below
+        // must not touch SQLite while acquisition callbacks are pumping.
+        ExperimentRunCatalogSummary? summary = null;
+        string? summaryError = null;
+        if (saved.CatalogRegistered)
         {
-            ApplySavedArtifact(saved);
-            if (saved.CatalogRegistered && catalog.GetRunSummary(saved.RunId) is { } summary)
+            try
             {
-                callbacks.UpsertCanonicalRun(summary);
+                summary = catalog.GetRunSummary(saved.RunId);
             }
+            catch (Exception ex)
+            {
+                summaryError = ex.Message;
+            }
+        }
 
+        var error = saved.CatalogError ?? summaryError;
+        var status = saved.CatalogRegistered
+            ? summaryError is null
+                ? $"{activeSession.Pairing.Title} 内存水位触发自动保存 HDF5：{rowCount} 行。"
+                : $"{activeSession.Pairing.Title} 自动保存 HDF5 完成，但 catalog 摘要查询失败：{summaryError}"
+            : $"{activeSession.Pairing.Title} 自动保存 HDF5 完成，但 catalog 未登记：{saved.CatalogError}";
+        if (error is not null)
+        {
+            callbacks.AddDiagnostic($"{status} 文件：{saved.Hdf5Path}");
+        }
+
+        var completion = QueueAutoSaveUi(() =>
+        {
             callbacks.AddAcquisitionLog(
                 $"{DateTime.Now:HH:mm:ss} {activeSession.Pairing.Title} auto saved HDF5 {rowCount} rows ({reason}) {saved.Hdf5Path}");
-            callbacks.SetStatus(saved.CatalogRegistered
-                ? $"{activeSession.Pairing.Title} 内存水位触发自动保存 HDF5：{rowCount} 行。"
-                : $"{activeSession.Pairing.Title} 自动保存 HDF5 完成，但 catalog 未登记：{saved.CatalogError}");
-        });
+            if (error is not null)
+            {
+                callbacks.AddAcquisitionLog($"{status} 文件：{saved.Hdf5Path}");
+            }
+
+            ApplySavedArtifact(saved, summary?.Run);
+            if (summary is { } runSummary)
+            {
+                callbacks.UpsertCanonicalRun(runSummary);
+            }
+        }, status, error is not null);
 
         return new BufferedAcquisitionAutoFlushResult(saved.Hdf5Path, rowCount, values.LongLength)
         {
             Completion = completion
         };
+    }
+
+    private Task QueueAutoSaveUi(Action apply, string status, bool isError)
+    {
+        TaskCompletionSource completion;
+        bool schedule;
+        lock (autoSaveUiGate)
+        {
+            // Batch scheduling only. Each saved file and its error remain observable.
+            // These callbacks retain metadata, never the ADC buffer.
+            pendingAutoSaveUi.Add((apply, status, isError));
+            schedule = autoSaveUiCompletion is null;
+            completion = autoSaveUiCompletion ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        if (schedule)
+        {
+            _ = ApplyAutoSaveUiAsync(completion);
+        }
+
+        return completion.Task;
+    }
+
+    private async Task ApplyAutoSaveUiAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            await callbacks.InvokeOnUiAsync(() =>
+            {
+                (Action Apply, string Status, bool IsError)[] updates;
+                lock (autoSaveUiGate)
+                {
+                    updates = pendingAutoSaveUi.ToArray();
+                    pendingAutoSaveUi.Clear();
+                    autoSaveUiCompletion = null;
+                }
+
+                List<Exception>? failures = null;
+                string? errorStatus = null;
+                foreach (var update in updates)
+                {
+                    try
+                    {
+                        update.Apply();
+                    }
+                    catch (Exception ex)
+                    {
+                        (failures ??= []).Add(ex);
+                    }
+
+                    if (update.IsError)
+                    {
+                        errorStatus = update.Status;
+                    }
+                }
+
+                if (failures is not null)
+                {
+                    var failure = new AggregateException("自动保存 UI 回执失败。", failures);
+                    callbacks.AddDiagnostic(failure.ToString());
+                    callbacks.SetStatus(failure.Message);
+                    throw failure;
+                }
+
+                callbacks.SetStatus(errorStatus ?? updates[^1].Status);
+            }).ConfigureAwait(false);
+            completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            lock (autoSaveUiGate)
+            {
+                if (ReferenceEquals(autoSaveUiCompletion, completion))
+                {
+                    pendingAutoSaveUi.Clear();
+                    autoSaveUiCompletion = null;
+                }
+            }
+            completion.TrySetException(ex);
+        }
     }
 
     internal async Task PersistRealtimeAsync(
@@ -377,7 +497,7 @@ internal sealed class RawAcquisitionPersistenceController
                 $"catalog={(result.CatalogCheckpointed ? 1 : 0)} " +
                 $"queue={state.RunCoordinator.Snapshot.PendingRawPersistenceCount} " +
                 $"allocated_mb_s={allocationMegabytesPerSecond:0.###} " +
-                $"loh_after_gc_mb={lohAfterGcMegabytes:0.###}";
+                $"loh_after_gc_mb={lohAfterGcMegabytes:0.###}" + SampleProcessMemory(metricTimestamp, memoryInfo);
             if (!result.CatalogCheckpointed)
             {
                 callbacks.AddDiagnostic(persistenceMetric);
@@ -385,20 +505,12 @@ internal sealed class RawAcquisitionPersistenceController
             }
 
             var dispatcherPostedAt = Stopwatch.GetTimestamp();
+            var reason = batch.Reason;
             callbacks.PostToUi(() =>
             {
                 var dispatcherDelay = Stopwatch.GetElapsedTime(dispatcherPostedAt).TotalMilliseconds;
-                workspace.DataTools.ApplySavedRawArtifact(
-                    config.ImagingRunId,
-                    result.Hdf5Path,
-                    catalogRegistered: true);
-                if (result.CanonicalSummary is { } summary)
-                {
-                    callbacks.UpsertCanonicalRun(summary);
-                }
-
                 callbacks.AddRealtimeLog(
-                    $"{DateTime.Now:HH:mm:ss} {context.Pairing.Title} realtime raw checkpoint {result.SampleRows} rows ({batch.Reason}) " +
+                    $"{DateTime.Now:HH:mm:ss} {context.Pairing.Title} realtime raw checkpoint {result.SampleRows} rows ({reason}) " +
                     $"write={result.WriteElapsed.TotalMilliseconds:0.0}ms flush={result.DurabilityCheckpointElapsed.TotalMilliseconds:0.0}ms " +
                     $"ui={dispatcherDelay:0.0}ms q={state.RunCoordinator.Snapshot.PendingRawPersistenceCount} " +
                     $"{result.Hdf5Path} catalog=ok");
@@ -416,6 +528,25 @@ internal sealed class RawAcquisitionPersistenceController
                 callbacks.SetStatus($"{context.Pairing.Title} 实时采集 HDF5 保存失败：{ex.Message}");
             });
             throw;
+        }
+    }
+
+    private string SampleProcessMemory(long timestamp, GCMemoryInfo info)
+    {
+        var last = Interlocked.Read(ref lastProcessMemoryTimestamp);
+        if ((last != 0 && Stopwatch.GetElapsedTime(last, timestamp) < TimeSpan.FromMinutes(1)) ||
+            Interlocked.CompareExchange(ref lastProcessMemoryTimestamp, timestamp, last) != last)
+            return string.Empty;
+        try
+        {
+            using var process = Process.GetCurrentProcess();
+            const double mib = 1024.0 * 1024;
+            return FormattableString.Invariant(
+                $" private_mb={process.PrivateMemorySize64 / mib:F2} working_set_mb={process.WorkingSet64 / mib:F2} managed_used_after_gc_mb={(info.HeapSizeBytes - info.FragmentedBytes) / mib:F2} handles={process.HandleCount} gen2_collections={GC.CollectionCount(2)}");
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+        {
+            return string.Empty;
         }
     }
 
@@ -478,8 +609,8 @@ internal sealed class RawAcquisitionPersistenceController
         });
     }
 
-    private void ApplySavedArtifact(SavedRawRun saved) =>
-        workspace.DataTools.ApplySavedRawArtifact(saved.RunId, saved.Hdf5Path, saved.CatalogRegistered);
+    private void ApplySavedArtifact(SavedRawRun saved, ExperimentRunRecord? knownRun) =>
+        workspace.DataTools.ApplySavedRawArtifact(saved.RunId, saved.Hdf5Path, saved.CatalogRegistered, knownRun);
 
     private void LogSavedCapture(CapturedRawBlock capture, SavedRawRun saved)
     {

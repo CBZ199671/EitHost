@@ -5,9 +5,8 @@ namespace EitHost.Core.Application.Realtime;
 public sealed class RealtimeRawBatch<TContext> : IDisposable
     where TContext : notnull
 {
-    private readonly IReadOnlyList<RealtimeRawBatchSegment> segments;
-    private readonly ArrayPool<ushort>? segmentPool;
-    private int disposed;
+    private ushort[]? values;
+    private readonly ArrayPool<ushort>? bufferPool;
 
     public RealtimeRawBatch(
         TContext context,
@@ -19,25 +18,35 @@ public sealed class RealtimeRawBatch<TContext> : IDisposable
         DateTimeOffset capturedAt,
         string reason,
         IReadOnlyList<Storage.Hdf5.RawAcquisitionDiscontinuityEvent> discontinuities)
-        : this(
-            context,
-            segments?.Select(segment => new RealtimeRawBatchSegment(segment, segment.Length)).ToArray()
-                ?? throw new ArgumentNullException(nameof(segments)),
-            valueCount,
-            segmentSequence,
-            startSampleIndex,
-            endSampleIndex,
-            capturedAt,
-            reason,
-            discontinuities,
-            segmentPool: null,
-            returnSegmentsToPool: false)
+        : this(context, CombineSegments(segments, valueCount), valueCount, segmentSequence,
+            startSampleIndex, endSampleIndex, capturedAt, reason, discontinuities, null)
     {
+    }
+
+    public static RealtimeRawBatch<TContext> CopyFromRows(
+        TContext context, ushort[,] rows, int segmentSequence, long startSampleIndex,
+        long endSampleIndex, DateTimeOffset capturedAt, string reason,
+        IReadOnlyList<Storage.Hdf5.RawAcquisitionDiscontinuityEvent> discontinuities)
+    {
+        ArgumentNullException.ThrowIfNull(rows);
+        var pool = ArrayPool<ushort>.Shared;
+        var buffer = pool.Rent(rows.Length);
+        try
+        {
+            System.Buffer.BlockCopy(rows, 0, buffer, 0, checked(rows.Length * sizeof(ushort)));
+            return new RealtimeRawBatch<TContext>(context, buffer, rows.Length, segmentSequence, startSampleIndex,
+                endSampleIndex, capturedAt, reason, discontinuities, pool);
+        }
+        catch
+        {
+            pool.Return(buffer);
+            throw;
+        }
     }
 
     internal RealtimeRawBatch(
         TContext context,
-        IReadOnlyList<RealtimeRawBatchSegment> segments,
+        ushort[] values,
         int valueCount,
         int segmentSequence,
         long startSampleIndex,
@@ -45,49 +54,23 @@ public sealed class RealtimeRawBatch<TContext> : IDisposable
         DateTimeOffset capturedAt,
         string reason,
         IReadOnlyList<Storage.Hdf5.RawAcquisitionDiscontinuityEvent> discontinuities,
-        ArrayPool<ushort> segmentPool)
-        : this(
-            context,
-            segments,
-            valueCount,
-            segmentSequence,
-            startSampleIndex,
-            endSampleIndex,
-            capturedAt,
-            reason,
-            discontinuities,
-            segmentPool: segmentPool ?? throw new ArgumentNullException(nameof(segmentPool)),
-            returnSegmentsToPool: true)
-    {
-    }
-
-    private RealtimeRawBatch(
-        TContext context,
-        IReadOnlyList<RealtimeRawBatchSegment> segments,
-        int valueCount,
-        int segmentSequence,
-        long startSampleIndex,
-        long endSampleIndex,
-        DateTimeOffset capturedAt,
-        string reason,
-        IReadOnlyList<Storage.Hdf5.RawAcquisitionDiscontinuityEvent> discontinuities,
-        ArrayPool<ushort>? segmentPool,
-        bool returnSegmentsToPool)
+        ArrayPool<ushort>? bufferPool)
     {
         ArgumentNullException.ThrowIfNull(context);
-        ArgumentNullException.ThrowIfNull(segments);
+        ArgumentNullException.ThrowIfNull(values);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(valueCount);
         ArgumentOutOfRangeException.ThrowIfNegative(segmentSequence);
         ArgumentOutOfRangeException.ThrowIfNegative(startSampleIndex);
         ArgumentException.ThrowIfNullOrWhiteSpace(reason);
         ArgumentNullException.ThrowIfNull(discontinuities);
-        if (segments.Sum(segment => segment.Count) != valueCount)
+        if (values.Length < valueCount)
         {
-            throw new ArgumentException("Realtime raw batch segment lengths must equal value count.", nameof(segments));
+            throw new ArgumentException("Realtime raw buffer is smaller than value count.", nameof(values));
         }
 
         Context = context;
-        this.segments = segments;
+        this.values = values;
+        this.bufferPool = bufferPool;
         ValueCount = valueCount;
         SegmentSequence = segmentSequence;
         StartSampleIndex = startSampleIndex;
@@ -95,7 +78,31 @@ public sealed class RealtimeRawBatch<TContext> : IDisposable
         CapturedAt = capturedAt;
         Reason = reason.Trim();
         Discontinuities = discontinuities;
-        this.segmentPool = returnSegmentsToPool ? segmentPool : null;
+    }
+
+    private static ushort[] CombineSegments(IReadOnlyList<ushort[]> segments, int valueCount)
+    {
+        ArgumentNullException.ThrowIfNull(segments);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(valueCount);
+        if (segments.Sum(segment => segment.Length) != valueCount)
+        {
+            throw new ArgumentException("Realtime raw segment lengths must equal value count.", nameof(segments));
+        }
+
+        if (segments.Count == 1)
+        {
+            return segments[0];
+        }
+
+        var result = new ushort[valueCount];
+        var offset = 0;
+        foreach (var segment in segments)
+        {
+            segment.CopyTo(result, offset);
+            offset += segment.Length;
+        }
+
+        return result;
     }
 
     public TContext Context { get; }
@@ -107,44 +114,15 @@ public sealed class RealtimeRawBatch<TContext> : IDisposable
     public string Reason { get; }
     public IReadOnlyList<Storage.Hdf5.RawAcquisitionDiscontinuityEvent> Discontinuities { get; }
 
-    public ushort[] MaterializeValues()
-    {
-        var values = new ushort[ValueCount];
-        CopyValuesTo(values);
-        return values;
-    }
+    internal ushort[] Buffer => Volatile.Read(ref values) ?? throw new ObjectDisposedException(nameof(RealtimeRawBatch<TContext>));
 
-    public void CopyValuesTo(Span<ushort> destination)
-    {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-        if (destination.Length < ValueCount)
-        {
-            throw new ArgumentException("Destination is smaller than realtime raw batch.", nameof(destination));
-        }
-
-        var offset = 0;
-        foreach (var segment in segments)
-        {
-            segment.Buffer.AsSpan(0, segment.Count).CopyTo(destination[offset..]);
-            offset += segment.Count;
-        }
-    }
+    public ushort[] MaterializeValues() => Buffer.AsSpan(0, ValueCount).ToArray();
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref disposed, 1) != 0 || segmentPool is null)
-        {
-            return;
-        }
-
-        foreach (var segment in segments)
-        {
-            segmentPool.Return(segment.Buffer);
-        }
+        if (Interlocked.Exchange(ref values, null) is { } buffer) bufferPool?.Return(buffer);
     }
 }
-
-internal readonly record struct RealtimeRawBatchSegment(ushort[] Buffer, int Count);
 
 public sealed class RealtimeRawBatchCollector<TContext> : IDisposable
     where TContext : notnull
@@ -154,7 +132,7 @@ public sealed class RealtimeRawBatchCollector<TContext> : IDisposable
     private readonly long flushValueThreshold;
     private readonly Func<DateTimeOffset> utcNow;
     private readonly ArrayPool<ushort> segmentPool;
-    private readonly List<RealtimeRawBatchSegment> segments = [];
+    private ushort[]? buffer;
     private readonly List<Storage.Hdf5.RawAcquisitionDiscontinuityEvent> discontinuities = [];
     private int valueCount;
     private int nextSegmentSequence;
@@ -228,10 +206,22 @@ public sealed class RealtimeRawBatchCollector<TContext> : IDisposable
             }
         }
 
-        var copy = segmentPool.Rent(count);
-        source.AsSpan(0, count).CopyTo(copy);
-        segments.Add(new RealtimeRawBatchSegment(copy, count));
-        valueCount = checked(valueCount + count);
+        var requiredLength = checked(valueCount + count);
+        if (buffer is null)
+        {
+            // Leave room for the entire USB read which crosses the flush threshold.
+            buffer = segmentPool.Rent(checked((int)Math.Min(int.MaxValue, flushValueThreshold + count)));
+        }
+        else if (buffer.Length < requiredLength)
+        {
+            var expanded = segmentPool.Rent(requiredLength);
+            buffer.AsSpan(0, valueCount).CopyTo(expanded);
+            segmentPool.Return(buffer);
+            buffer = expanded;
+        }
+
+        source.AsSpan(0, count).CopyTo(buffer.AsSpan(valueCount));
+        valueCount = requiredLength;
         if (discontinuity is not null)
         {
             discontinuities.Add(discontinuity);
@@ -249,14 +239,14 @@ public sealed class RealtimeRawBatchCollector<TContext> : IDisposable
             return null;
         }
 
-        var detached = segments.ToArray();
+        var detached = buffer!;
         var detachedCount = valueCount;
         var capturedAt = batchStartedAt;
         var startSampleIndex = batchStartSampleIndex;
         var endSampleIndex = checked(startSampleIndex + detachedCount / channelCount);
         var segmentSequence = nextSegmentSequence++;
         var detachedDiscontinuities = discontinuities.ToArray();
-        segments.Clear();
+        buffer = null;
         discontinuities.Clear();
         valueCount = 0;
         batchStartSampleIndex = endSampleIndex;
@@ -281,12 +271,12 @@ public sealed class RealtimeRawBatchCollector<TContext> : IDisposable
         }
 
         disposed = true;
-        foreach (var segment in segments)
+        if (buffer is not null)
         {
-            segmentPool.Return(segment.Buffer);
+            segmentPool.Return(buffer);
         }
 
-        segments.Clear();
+        buffer = null;
         discontinuities.Clear();
         valueCount = 0;
     }

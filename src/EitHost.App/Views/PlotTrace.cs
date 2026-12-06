@@ -46,8 +46,14 @@ public sealed class PlotTickPanel : Panel
 
     protected override Size MeasureOverride(Size availableSize)
     {
-        foreach (UIElement child in InternalChildren) child.Measure(new Size(availableSize.Width, double.PositiveInfinity));
-        return new Size(double.IsFinite(availableSize.Width) ? availableSize.Width : 80, 0);
+        // Reserve only the width needed by the labels; the plot receives the remaining space.
+        var width = 0.0;
+        foreach (UIElement child in InternalChildren)
+        {
+            child.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            width = Math.Max(width, child.DesiredSize.Width);
+        }
+        return new Size(width, 0);
     }
 
     protected override Size ArrangeOverride(Size finalSize)

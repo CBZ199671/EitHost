@@ -211,7 +211,7 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
         {
             var normalized = RealtimeStoragePolicy.Normalize(value);
             if (SetEdited(ref realtimeStorageMode, normalized) &&
-                normalized == RealtimeStoragePolicy.PreviewValue &&
+                normalized != RealtimeStoragePolicy.FullRecordValue &&
                 realtimeSaveReconstructionResults)
             {
                 realtimeSaveReconstructionResults = false;
@@ -287,7 +287,8 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
             realtimeMeshSize = profile.RealtimeMeshSize;
             realtimeDifferenceLambda = profile.RealtimeDifferenceLambda;
             realtimeStorageMode = RealtimeStoragePolicy.Normalize(profile.RealtimeStorageMode);
-            realtimeSaveReconstructionResults = profile.RealtimeSaveReconstructionResults;
+            realtimeSaveReconstructionResults = profile.RealtimeSaveReconstructionResults &&
+                realtimeStorageMode == RealtimeStoragePolicy.FullRecordValue;
             realtimeEnableOutlierDetection = profile.RealtimeEnableOutlierDetection;
             realtimeEnableOutlierCompensation = profile.RealtimeEnableOutlierCompensation;
             realtimeEnableTemporalDespiking = profile.RealtimeEnableTemporalDespiking;

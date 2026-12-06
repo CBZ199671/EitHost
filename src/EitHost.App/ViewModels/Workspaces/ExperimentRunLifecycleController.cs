@@ -1,3 +1,4 @@
+using EitHost.Core.Application.Experiments;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using EitHost.Core.Diagnostics.ElectrodeContact;
@@ -82,7 +83,7 @@ internal sealed class ExperimentRunLifecycleController
 
     internal void RegisterConfig(RealtimeImagingRunConfig config, RealtimeRunState state)
     {
-        if (!config.PersistImagingFrames || state.ContactOperatingFingerprint is null)
+        if (!config.PersistAllDemodulatedBlocks || state.ContactOperatingFingerprint is null)
         {
             return;
         }
@@ -167,20 +168,22 @@ internal sealed class ExperimentRunLifecycleController
             var coverage = experimentCatalog.GetCoverage(config.ImagingRunId);
             var rawStatus = !config.PersistRawAcquisitionHdf5
                 ? "not_requested"
-                : failure is not null
+                : failure is not null || state.RunCoordinator.Snapshot.UsbOverflowCount > 0
                     ? "incomplete"
                     : coverage.RawSampleRows == 0
                         ? "empty"
-                        : "complete";
-            var demodStatus = !config.PersistImagingFrames
+                        : coverage.RawSampleRows == state.TotalRawSamples ? "complete" : "incomplete";
+            var demodStatus = !config.PersistAllDemodulatedBlocks
                 ? "not_requested"
-                : coverage.DemodFailedCount > 0
+                : coverage.DemodFailedCount > 0 || state.DemodPersistenceFailures > 0 ||
+                  state.RunCoordinator.Snapshot.UsbOverflowCount > 0
                     ? "incomplete"
-                    : coverage.DemodReadyCount == state.BlocksProcessed
+                    : state.PipelineDroppedSampleRows == 0 && state.PipelineDroppedBlocks == 0 &&
+                      coverage.DemodReadyCount == state.BlocksProcessed
                         ? "complete"
                         : "pending";
             var reconstructionStatus = !config.PersistImagingFrames
-                ? "not_requested"
+                ? config.PersistAllDemodulatedBlocks ? "pending" : "not_requested"
                 : coverage.ReconstructionFailedCount > 0
                     ? "incomplete"
                     : coverage.ReconstructionReadyCount > 0 && coverage.ReconstructionPendingCount == 0
@@ -194,15 +197,18 @@ internal sealed class ExperimentRunLifecycleController
                 demodStatus,
                 reconstructionStatus);
             FinalizePipelineManifest(config);
+            var failureMessage = failure?.Message ?? (state.DemodPersistenceFailures > 0
+                ? $"{state.DemodPersistenceFailures} 个解调块保存失败。"
+                : null);
             experimentCatalog.EndRun(
                 config.ImagingRunId,
                 DateTimeOffset.UtcNow,
-                failure is null ? ExperimentCatalog.CompletedStatus : ExperimentCatalog.FailedStatus,
-                failure?.Message);
+                failureMessage is null ? ExperimentCatalog.CompletedStatus : ExperimentCatalog.FailedStatus,
+                failureMessage);
             state.ExperimentCatalogRunStarted = false;
             callbacks.Diagnostic(
                 $"{config.SetLabel} experiment end id={config.ImagingRunId:D} " +
-                $"status={(failure is null ? ExperimentCatalog.CompletedStatus : ExperimentCatalog.FailedStatus)} " +
+                $"status={(failureMessage is null ? ExperimentCatalog.CompletedStatus : ExperimentCatalog.FailedStatus)} " +
                 $"raw={rawStatus} demod={demodStatus} reconstruction={reconstructionStatus}");
             callbacks.RefreshRuns();
         }
@@ -313,7 +319,12 @@ internal sealed class ExperimentRunLifecycleController
                     () => demodCatchUpService.Run(experimentRunId, progress, cancellation.Token),
                     cancellation.Token)
                 .ConfigureAwait(false);
-            RefreshPipelineManifestInputs(experimentRunId, setLabel);
+            if (report.RecoveredBlockCount != 0 ||
+                !string.Equals(report.DemodStatus, "complete", StringComparison.Ordinal) ||
+                !experimentCatalog.GetOfflinePipelineReadiness(experimentRunId).Available)
+            {
+                RefreshPipelineManifestInputs(experimentRunId, setLabel);
+            }
             if (UsePublishedOfflineComplete(experimentRunId, setLabel))
             {
                 return;
@@ -409,7 +420,12 @@ internal sealed class ExperimentRunLifecycleController
 
     private static string DescribeProgress(string setLabel, ExperimentCatchUpProgress update)
     {
-        var phase = update.Phase == ExperimentCatchUpPhase.Demodulating ? "补解调" : "完整重构";
+        var phase = update.Phase switch
+        {
+            ExperimentCatchUpPhase.Demodulating => "补解调",
+            ExperimentCatchUpPhase.Preparing => "准备重构输入",
+            _ => "完整重构"
+        };
         var unit = update.Phase == ExperimentCatchUpPhase.Demodulating ? "段" : "块";
         return update.TotalUnits <= 0
             ? $"{setLabel} 离线完整重算 · {phase}：无待处理{unit}。"

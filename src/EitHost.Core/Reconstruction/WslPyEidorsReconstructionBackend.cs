@@ -7,15 +7,17 @@ using EitHost.Core.Storage.Hdf5;
 
 namespace EitHost.Core.Reconstruction;
 
-public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBackend, IPseudo3dKrigingBackend
+public sealed class WslPyEidorsReconstructionBackend : IOfflineReconstructionSequenceBackend, IPseudo3dKrigingBackend
 {
     private static readonly JsonSerializerOptions CompactJson = new()
     {
         WriteIndented = false,
         PropertyNameCaseInsensitive = true
     };
+    private static readonly object WslWorkerStartGate = new();
 
     private readonly WslPyEidorsReconstructionOptions options;
+    private readonly int? offlineBlasThreadLimit;
     private readonly Hdf5ReconstructionResultReader resultReader;
     private readonly Hdf5Pseudo3dKrigingProtocol pseudo3dProtocol;
     private readonly SemaphoreSlim requestGate = new(1, 1);
@@ -28,10 +30,17 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
     public WslPyEidorsReconstructionBackend(
         WslPyEidorsReconstructionOptions? options = null,
         Hdf5ReconstructionResultReader? resultReader = null,
-        Hdf5Pseudo3dKrigingProtocol? pseudo3dProtocol = null)
+        Hdf5Pseudo3dKrigingProtocol? pseudo3dProtocol = null,
+        int? offlineBlasThreadLimit = null)
     {
+        if (offlineBlasThreadLimit is <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(offlineBlasThreadLimit));
+        }
+
         this.options = WslPyEidorsBackendManifest.ResolveConfiguredOrDefault(
             options ?? new WslPyEidorsReconstructionOptions());
+        this.offlineBlasThreadLimit = offlineBlasThreadLimit;
         this.resultReader = resultReader ?? new Hdf5ReconstructionResultReader();
         this.pseudo3dProtocol = pseudo3dProtocol ?? new Hdf5Pseudo3dKrigingProtocol();
     }
@@ -123,11 +132,7 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
                     result = resultReader.Read(outputPath!, request.BlockNumber, stopwatchElapsed,
                         request.PersistResultFiles, options.BackendRequiresCanonicalMeshIndex);
                 }
-                return result with
-                {
-                    ReconstructionScaleStatus = request.ReconstructionScaleStatus,
-                    ReconstructionScaleProvenance = request.ReconstructionScaleProvenance
-                };
+                return request.AcceptResult(result, options.ComplexPrecision);
             }
             catch (Exception ex) when (ex is not PyEidorsReconstructionException)
             {
@@ -158,6 +163,83 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
             DeleteTransientExchangeFiles(inputPath, outputPath, request.PersistResultFiles);
             requestGate.Release();
         }
+    }
+
+    public async Task<IReadOnlyList<RealtimeReconstructionResult>> ReconstructSequenceAsync(
+        IReadOnlyList<RealtimeReconstructionRequest> requests,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count is < 1 or > 64)
+        {
+            throw new ArgumentOutOfRangeException(nameof(requests));
+        }
+
+        WorkerSession? requestSession = null;
+        IReadOnlyList<RealtimeReconstructionResult>? batchResults = null;
+        await requestGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            requestSession = EnsureWorkerStarted();
+            var memory = await SupportsMemoryTransportAsync(requestSession, cancellationToken).ConfigureAwait(false);
+            if (!memory || requestSession.SequenceSupported != true)
+            {
+                throw PyEidorsReconstructionException.FromBackend(
+                    "BackendUpgradeRequired",
+                    "PyEIDORS backend lacks reconstruct_sequence; install the matching upgraded backend.");
+            }
+
+            var requestId = CreateRequestId(requests[0]);
+            var json = "{\"requests\":[" + string.Join(",",
+                requests.Select(request => BuildProfileRequestJson(request, options))) + "]}";
+            var done = await SendWorkerRequestCoreAsync(
+                requestSession, requestId, "reconstruct_sequence", "", "", cancellationToken,
+                Encoding.UTF8.GetBytes(json), "json").ConfigureAwait(false);
+            if (!string.Equals(done.Status, "ok", StringComparison.OrdinalIgnoreCase))
+            {
+                throw PyEidorsReconstructionException.FromBackend(
+                    done.ErrorType,
+                    string.IsNullOrWhiteSpace(done.Error) ? GetRecentStderrText(requestSession) : done.Error,
+                    done.Traceback,
+                    GetRecentStderrText(requestSession));
+            }
+
+            try
+            {
+                using var data = new MemoryStream(
+                    done.Payload ?? throw new InvalidDataException("Worker omitted sequence result."),
+                    writable: false);
+                var decoded = resultReader.ReadSequence(
+                    data, requests, done.Elapsed, options.BackendRequiresCanonicalMeshIndex);
+                batchResults = decoded.Select((result, index) =>
+                    requests[index].AcceptResult(result, options.ComplexPrecision)).ToArray();
+            }
+            catch (Exception ex) when (ex is not PyEidorsReconstructionException)
+            {
+                throw PyEidorsReconstructionException.FromFrontendResult("memory sequence HDF5", ex);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (requestSession is not null)
+            {
+                RestartWorkerAfterCanceledRequest(requestSession);
+            }
+
+            throw;
+        }
+        finally
+        {
+            requestGate.Release();
+        }
+
+        if (batchResults is not null)
+        {
+            return batchResults;
+        }
+
+        throw new InvalidDataException("PyEIDORS sequence result is missing.");
     }
 
     public async Task<Pseudo3dKrigingResult> InterpolatePseudo3dAsync(
@@ -344,8 +426,12 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
             startInfo.ArgumentList.Add("-lc");
             startInfo.ArgumentList.Add(command);
 
-            var started = Hdf5ChildProcess.Start(startInfo)
-                ?? throw new InvalidOperationException("Failed to start wsl.exe PyEIDORS backend worker.");
+            Process started;
+            lock (WslWorkerStartGate)
+            {
+                started = Hdf5ChildProcess.Start(startInfo)
+                    ?? throw new InvalidOperationException("Failed to start wsl.exe PyEIDORS backend worker.");
+            }
             var session = new WorkerSession(started);
             currentSession = session;
             AddRecentStderr(session, "worker command: " + command);
@@ -368,6 +454,12 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
             && transports.ValueKind == JsonValueKind.Array
             && transports.EnumerateArray().Any(item =>
                 item.ValueKind == JsonValueKind.String && item.GetString() == WorkerBinaryProtocol.Transport);
+        session.SequenceSupported = done.Status == "ok"
+            && done.Metadata is { ValueKind: JsonValueKind.Object } sequenceMetadata
+            && sequenceMetadata.TryGetProperty("commands", out var commands)
+            && commands.ValueKind == JsonValueKind.Array
+            && commands.EnumerateArray().Any(item =>
+                item.ValueKind == JsonValueKind.String && item.GetString() == "reconstruct_sequence");
         return session.MemoryTransportSupported.Value;
     }
 
@@ -644,9 +736,15 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
 
     private string BuildWorkerLaunchCommand()
     {
+        var environmentPrefix = BuildWorkerEnvironmentPrefix();
+        if (offlineBlasThreadLimit is { } threadLimit)
+        {
+            environmentPrefix += $" OPENBLAS_NUM_THREADS={threadLimit} OMP_NUM_THREADS={threadLimit} MKL_NUM_THREADS={threadLimit} NUMEXPR_NUM_THREADS={threadLimit}";
+        }
+
         if (!string.IsNullOrWhiteSpace(options.WorkerLaunchCommand))
         {
-            return $"{BuildWorkerEnvironmentPrefix()} exec {options.WorkerLaunchCommand.Trim()}";
+            return $"{environmentPrefix} exec {options.WorkerLaunchCommand.Trim()}";
         }
 
         if (!options.UseNixDevelop
@@ -665,13 +763,13 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
         var workerCommand = $"{workerExecutable}{workerArguments}";
         if (!options.UseNixDevelop)
         {
-            return $"{BuildWorkerEnvironmentPrefix()} exec {workerCommand}";
+            return $"{environmentPrefix} exec {workerCommand}";
         }
 
         var profile = string.IsNullOrWhiteSpace(options.NixDevelopProfile)
             ? string.Empty
             : " " + ShellQuote(options.NixDevelopProfile.Trim());
-        return $"{BuildWorkerEnvironmentPrefix()} exec nix develop{profile} -c {workerCommand}";
+        return $"{environmentPrefix} exec nix develop{profile} -c {workerCommand}";
     }
 
     internal static string BuildWorkerEnvironmentPrefix()
@@ -993,27 +1091,29 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
         RealtimeReconstructionRequest request,
         WslPyEidorsReconstructionOptions? options)
     {
-        var zeros = new double[RealtimeReconstructionRequest.BoundaryVoltageCount];
+        var phasors = options?.ComplexPrecision is null || request.ScalarVoltageMode is not null ? null : request.ComplexMeasurements
+            ?? throw new InvalidOperationException("所选复值物理后端需要同一参考代次的 208 点实部和虚部。");
+        var zeros = phasors is null ? new double[RealtimeReconstructionRequest.BoundaryVoltageCount] : null;
         var metadata = CreateMetadata(request, options);
         var payload = new
         {
             reference_frame = new
             {
-                real = request.ReferenceVoltage208,
-                imag = zeros,
+                real = phasors?.ReferenceReal ?? request.ReferenceVoltage208,
+                imag = phasors?.ReferenceImaginary ?? zeros,
                 timestamp = request.Timestamp.ToUnixTimeMilliseconds() / 1000.0,
                 frame_index = Math.Max(0, request.BlockNumber - 1),
                 metadata
             },
             target_frame = new
             {
-                real = request.TargetVoltage208,
-                imag = zeros,
+                real = phasors?.TargetReal ?? request.TargetVoltage208,
+                imag = phasors?.TargetImaginary ?? zeros,
                 timestamp = DateTimeOffset.Now.ToUnixTimeMilliseconds() / 1000.0,
                 frame_index = request.BlockNumber,
                 metadata
             },
-            use_part = "real",
+            use_part = phasors is null ? "real" : "complex",
             measurement_weight = request.MeasurementWeight208,
             method = "gn-difference",
             regularization_alpha = request.DifferenceLambda,
@@ -1032,6 +1132,7 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
         var route = RealtimeReconstructionRequest.NormalizeReconstructionRoute(request.ReconstructionRoute);
         var useGpu = options?.BackendRequiresGpu == true;
         var requiresAmgx = options?.BackendRequiresAmgx == true;
+        var precision = request.ScalarVoltageMode is null ? options?.ComplexPrecision : null;
         var regularization = route switch
         {
             "laplace_rm" => "laplace",
@@ -1046,6 +1147,12 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
             ["backend_profile_requires_gpu"] = useGpu,
             ["backend_profile_requires_amgx"] = requiresAmgx,
             ["backend_profile_requires_canonical_mesh_index"] = options?.BackendRequiresCanonicalMeshIndex == true,
+            ["eithost_bound_mesh"] = request.BoundMesh is { } mesh ? new
+            {
+                path = WslPathMapper.ToWslPath(mesh.FilePath),
+                logical_mesh_fingerprint = mesh.LogicalFingerprint,
+                ordered_index_fingerprint = mesh.OrderedFingerprint
+            } : null,
             ["set_label"] = request.SetLabel,
             ["block_number"] = request.BlockNumber,
             ["persist_result_files"] = request.PersistResultFiles,
@@ -1073,7 +1180,8 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
                 : "model_relative",
             ["frequency_hz"] = request.ExcitationFrequencyHz,
             ["excitation_channel_cycles"] = request.ExcitationChannelCycles,
-            ["eit_value_mode"] = "amplitude_only",
+            ["eit_value_mode"] = request.ScalarVoltageMode ?? (precision is null ? "amplitude_only" : "complex_admittance"),
+            ["rm_dtype"] = precision ?? "float64",
             ["input_mode"] = "adjacent_pair_voltage",
             ["input_layout"] = "row_major_16x13_208",
             ["measurement_weights"] = request.MeasurementWeight208,
@@ -1095,7 +1203,9 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
             ["dynamic_kalman_nis_threshold_per_dof"] = request.DynamicKalman?.NisThresholdPerDof,
             ["dynamic_kalman_max_variance_inflation"] = request.DynamicKalman?.MaxVarianceInflation,
             ["dynamic_kalman_mode"] = request.DynamicKalman?.Mode,
-            ["dynamic_kalman_max_measurement_state_product"] = request.DynamicKalman?.MaxMeasurementStateProduct,
+            // A complex M-by-N observation is represented by a real 2M-by-2N matrix.
+            ["dynamic_kalman_max_measurement_state_product"] = (long?)request.DynamicKalman?.MaxMeasurementStateProduct *
+                (precision is null ? 1 : 4),
             ["dynamic_kalman_static_noser_anchor_relative_std"] = request.DynamicKalman?.StaticNoserAnchorRelativeStd,
             ["dynamic_kalman_static_noser_anchor_minimum_gain"] = request.DynamicKalman?.StaticNoserAnchorMinimumGain,
             ["dynamic_kalman_static_guard_rms_ratio"] = request.DynamicKalman?.StaticGuardRmsRatio,
@@ -1109,6 +1219,7 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
             ["rm_auto_build"] = true,
             ["rm_regularization"] = regularization,
             ["rm_form"] = "measurement",
+            ["offline_rm_fast_spd"] = request.OfflineFastSpd,
             ["rm_output_display_mode"] = "absolute_sigma",
             ["rm_artifact_dir"] = ".pyeidors_cache/eithost_realtime_rm",
             ["online_hot_path"] = "rm_matmul",
@@ -1260,6 +1371,7 @@ public sealed class WslPyEidorsReconstructionBackend : IRealtimeReconstructionBa
 
         public Process Process { get; }
         public bool? MemoryTransportSupported { get; set; }
+        public bool? SequenceSupported { get; set; }
 
         public ConcurrentDictionary<string, TaskCompletionSource<WorkerDoneMessage>> Pending { get; } =
             new(StringComparer.Ordinal);

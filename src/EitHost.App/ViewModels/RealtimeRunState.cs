@@ -41,6 +41,7 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
     }
 
     internal RealtimeImagingRunConfig? Config { get; set; }
+    internal RealtimeDdsCommandChannel? DdsCommands { get; set; }
 
     internal bool ExperimentCatalogRunStarted { get; set; }
 
@@ -70,6 +71,33 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
     internal RealtimeRawChannelBuffer? RawPreviewBuffer { get; set; }
     internal Usb2070AcquisitionMetadata? RawRingAcquisitionMetadata { get; set; }
     internal LatestOnlyAsyncWorker<RealtimeVisualizationWorkItem>? VisualizationWorker { get; set; }
+
+    internal async Task CompleteVisualizationAsync(Action<string> diagnostic)
+    {
+        if (VisualizationWorker is not { } worker) return;
+        VisualizationWorker = null;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { await worker.CompleteAsync(timeout.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested)
+        {
+            worker.Cancel();
+            diagnostic($"{SetLabel} visualization worker stop timeout");
+            _ = DisposeWorkerAsync();
+            return;
+        }
+        catch (Exception)
+        {
+            // DisposeAsync observes the same worker failure and releases its resources.
+        }
+        await DisposeWorkerAsync().ConfigureAwait(false);
+
+        async Task DisposeWorkerAsync()
+        {
+            try { await worker.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception exception) { diagnostic($"{SetLabel} visualization worker cleanup failed: {exception}"); }
+        }
+    }
+
     internal VisualizationRenderer.RealtimeImageRasterCache ImageRasterCache { get; } = new();
     internal volatile RealtimeRoiGeometry? RoiGeometry;
     internal object PendingNeutralRoiGate { get; } = new();
@@ -175,12 +203,22 @@ internal sealed record RealtimeImagingRunConfig(
 {
     [System.Text.Json.Serialization.JsonIgnore]
     internal Workspaces.Pseudo3dAcquisitionGroup? TimeDivisionGroup { get; init; }
+    internal string? PhysicsComplexPrecision { get; init; }
+    internal PhysicsPhaseCalibration? PhaseCalibration { get; init; }
+    internal PhaseTestSettings PhaseSettings => new(DacSettings.ActualFrequencyHz, AcquisitionSettings.SampleRateHz,
+        PgaGain, AcquisitionSettings.Range.ToString(), ExcitationSettings.ChannelCycles);
+    internal bool SupportsPhaseStandard => TimeDivisionGroup is null && !UseFrequencyDivisionLockIn &&
+        ExcitationSettings.Mode == DdsExcitationMode.Adjacent &&
+        AcquisitionSettings.EnabledOneBasedChannels.SequenceEqual(Enumerable.Range(1, 16));
+    internal bool RequiresBoundaryPhasors => PhysicsComplexPrecision is not null ||
+        EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(ReconstructionRoute);
     public Guid? TimeDivisionSessionId => TimeDivisionGroup?.SessionId;
     public string? TimeDivisionProfile => TimeDivisionGroup is null ? null : Pseudo3dAcquisitionProfile.Version;
 
     internal bool PersistRawAcquisitionHdf5 => StoragePolicy.PersistContinuousRaw;
 
     internal bool PersistImagingFrames => StoragePolicy.PersistImagingFrames;
+    internal bool RetainBackendExchange => PersistImagingFrames && PersistReconstructionResults;
 
     internal bool PersistAllDemodulatedBlocks => StoragePolicy.PersistAllDemodulatedBlocks;
 }

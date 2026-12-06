@@ -24,7 +24,8 @@ public sealed record RealtimeReconstructionRequest
         string weightPolicyVersion = "all-one-v1",
         RealtimeDynamicKalmanOptions? dynamicKalman = null,
         string reconstructionScaleStatus = ReconstructionScale.ModelRelative,
-        string? reconstructionScaleProvenance = null)
+        string? reconstructionScaleProvenance = null,
+        bool offlineFastSpd = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(setLabel);
         ArgumentNullException.ThrowIfNull(referenceVoltage208);
@@ -75,6 +76,7 @@ public sealed record RealtimeReconstructionRequest
         ReconstructionScaleProvenance = ReconstructionScale.NormalizeProvenance(
             ReconstructionScaleStatus,
             reconstructionScaleProvenance);
+        OfflineFastSpd = offlineFastSpd;
     }
 
     public string SetLabel { get; }
@@ -113,10 +115,35 @@ public sealed record RealtimeReconstructionRequest
 
     public string ReconstructionScaleProvenance { get; }
 
+    public bool OfflineFastSpd { get; }
+
+    public BoundaryVoltagePhasors? ComplexMeasurements { get; init; }
+
+    public BoundReconstructionMesh? BoundMesh { get; init; }
+
+    // Historical algorithm manifests and signed-real comparison studies
+    // explicitly define scalar measurements even on a complex PETSc runtime.
+    internal string? ScalarVoltageMode { get; init; }
+
+    internal RealtimeReconstructionResult AcceptResult(RealtimeReconstructionResult result, string? complexPrecision)
+    {
+        if (complexPrecision is not null && ScalarVoltageMode is null &&
+            (result.ImaginaryAdmittivity is not { } imaginary || imaginary.Length != result.Conductivity.Length ||
+             imaginary.Any(v => !double.IsFinite(v)) || result.Conductivity.Any(v => !double.IsFinite(v))))
+            throw new InvalidDataException("复值物理重构结果必须包含长度一致、数值有限的实部和虚部。");
+        return result with
+        {
+            ReconstructionScaleStatus = ReconstructionScaleStatus,
+            ReconstructionScaleProvenance = ReconstructionScaleProvenance
+        };
+    }
+
     public static string NormalizeReconstructionRoute(string? route)
     {
         return route?.Trim() switch
         {
+            "neural_wccn" => "neural_wccn",
+            "neural_resunet" => "neural_resunet",
             "laplace_rm" => "laplace_rm",
             "curvature_rm" => "curvature_rm",
             "noser_rm" or "" or null => DefaultReconstructionRoute,
@@ -154,3 +181,5 @@ public sealed record RealtimeReconstructionRequest
         return value;
     }
 }
+
+public sealed record BoundReconstructionMesh(string FilePath, string LogicalFingerprint, string OrderedFingerprint);

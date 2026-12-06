@@ -85,6 +85,8 @@ internal static class OperatorMessageText
                 : Say("参考已失效，图像已暂停。请检查电极接触，再点击“准备重锁”。");
         if (failure && Has("离线")) return Say("离线重构未完成。请打开“系统日志”，导出现场快照以便排查。");
         if (failure && Has("回放", "实验记录")) return Say("回放加载失败。请重新选择实验；仍失败时导出现场快照。");
+        if (Has("已暂停重构") && Has("采集和解调继续运行", "采集、解调和参考稳定性继续运行"))
+            return Say("成像已暂停，采集和解调继续。请打开“系统日志”查看原因并处理后重试。");
         if (failure && Has("采集", "USB2070", "DDS")) return Say("采集操作失败。请检查设备电源和连接，再重试。");
         if (failure && Has("后端", "PyEIDORS", "WSL", "重构")) return Say("成像服务未就绪。请稍后重试；仍失败时导出现场快照。");
         if (failure) return Say("操作未完成。请打开“系统日志”，导出现场快照以便排查。");

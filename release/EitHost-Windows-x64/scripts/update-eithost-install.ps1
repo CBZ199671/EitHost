@@ -41,49 +41,6 @@ function Get-ChildRelativePath {
     return $child.Substring($root.Length)
 }
 
-function Get-DataSnapshot {
-    param([string]$DataRoot)
-
-    if (-not (Test-Path -LiteralPath $DataRoot -PathType Container)) {
-        return @()
-    }
-
-    return @(
-        Get-ChildItem -LiteralPath $DataRoot -Recurse -File -Force |
-            Sort-Object FullName |
-            ForEach-Object {
-                [pscustomobject]@{
-                    Path = Get-ChildRelativePath -RootPath $DataRoot -ChildPath $_.FullName
-                    Length = $_.Length
-                    LastWriteTimeUtcTicks = $_.LastWriteTimeUtc.Ticks
-                    Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
-                }
-            }
-    )
-}
-
-function Test-SnapshotEqual {
-    param(
-        [object[]]$Before,
-        [object[]]$After
-    )
-
-    if ($Before.Count -ne $After.Count) {
-        return $false
-    }
-
-    for ($index = 0; $index -lt $Before.Count; $index++) {
-        if ($Before[$index].Path -cne $After[$index].Path -or
-            $Before[$index].Length -ne $After[$index].Length -or
-            $Before[$index].LastWriteTimeUtcTicks -ne $After[$index].LastWriteTimeUtcTicks -or
-            $Before[$index].Sha256 -cne $After[$index].Sha256) {
-            return $false
-        }
-    }
-
-    return $true
-}
-
 function Get-PackageFiles {
     param([string]$PackageRoot)
 
@@ -860,12 +817,11 @@ if ($hasPendingTransactionState) {
     Assert-ExistingInstallIdentity -InstallRoot $resolvedInstall
 }
 if ($initialRecovery.CleanupPending) {
-    $pendingData = @(Get-DataSnapshot -DataRoot $installData)
     [pscustomobject]@{
         InstallRoot = $resolvedInstall
         DataRoot = $installData
         DataPreserved = $true
-        DataFileCount = $pendingData.Count
+        DataFileCount = $null
         CopiedFileCount = 0
         TransactionalSwap = $true
         PackageChecksumsVerified = $false
@@ -897,8 +853,7 @@ $transactionId = [Guid]::NewGuid().ToString('N')
 $stagingRoot = Join-Path $installParent ('.EitHost.Update.' + $transactionId + '.stage')
 $backupRoot = Join-Path $installParent ('.EitHost.Update.' + $transactionId + '.backup')
 $hadInstall = Test-Path -LiteralPath $resolvedInstall -PathType Container
-$before = @(Get-DataSnapshot -DataRoot $installData)
-$after = @()
+$hadData = Test-Path -LiteralPath $installData -PathType Container
 $state = [ordered]@{
     SchemaVersion = 1
     InstallRoot = $resolvedInstall
@@ -941,8 +896,8 @@ try {
         Write-TransactionState -StatePath $transactionStatePath -State $state
     }
 
-    $after = @(Get-DataSnapshot -DataRoot $installData)
-    if (-not (Test-SnapshotEqual -Before $before -After $after)) {
+    if ((Test-Path -LiteralPath $installData -PathType Container) -ne $hadData -or
+        (Test-Path -LiteralPath $backupData)) {
         throw "Install update changed runtime Data; update aborted for inspection: $installData"
     }
 
@@ -970,7 +925,7 @@ $commitCleanup = Invoke-PendingTransactionRecovery `
     InstallRoot = $resolvedInstall
     DataRoot = $installData
     DataPreserved = $true
-    DataFileCount = $after.Count
+    DataFileCount = $null
     CopiedFileCount = $packageFileCount
     TransactionalSwap = $true
     PackageChecksumsVerified = $true

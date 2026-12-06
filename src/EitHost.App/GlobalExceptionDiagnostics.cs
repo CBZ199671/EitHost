@@ -65,11 +65,12 @@ internal static class GlobalExceptionDiagnostics
     internal static void RecordRealtimeMessage(
         string message,
         string? logPath = null,
-        long maxLogBytes = DefaultMaxLogBytes)
+        long maxLogBytes = DefaultMaxLogBytes,
+        DateTimeOffset? recordedAt = null)
     {
         try
         {
-            var entry = $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}";
+            var entry = $"{recordedAt ?? DateTimeOffset.Now:O} {message}{Environment.NewLine}";
             Append(entry, logPath, maxLogBytes);
         }
         catch

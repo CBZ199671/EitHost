@@ -1,5 +1,6 @@
 using System.IO;
 using EitHost.Core.Reconstruction;
+using EitHost.Core.Storage.Catalog;
 
 namespace EitHost.App.ViewModels.Workspaces;
 
@@ -132,6 +133,8 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
 
     internal WslPyEidorsReconstructionOptions Options { get; private set; }
 
+    internal EitHost.Core.Reconstruction.Neural.NeuralBackendService? NeuralBackend { get; set; }
+
     internal IReadOnlyList<SelectionOption> ProfileOptions { get; private set; }
 
     internal bool OwnsBackend => ownsBackend;
@@ -192,6 +195,23 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
         }
 
         return options.BackendProfile;
+    }
+
+    internal Func<IRealtimeReconstructionBackend>? CaptureOfflineBackendFactory(ReconstructionInversePolicy inverse)
+    {
+        ThrowIfDisposed();
+        if (!ownsBackend)
+        {
+            return null;
+        }
+
+        ThrowIfBackendConfigurationUnavailable();
+        var options = Options;
+        if (!string.Equals(options.BackendProfile, inverse.BackendProfile, StringComparison.Ordinal))
+            options = applyBackendProfile(options, inverse.BackendProfile);
+        if (inverse.ComplexPrecision is not null && inverse.ComplexPrecision != options.ComplexPrecision)
+            throw new InvalidDataException($"后端 {inverse.BackendProfile} 与采集时记录的 {inverse.ComplexPrecision} 精度不一致。");
+        return () => new WslPyEidorsReconstructionBackend(options, offlineBlasThreadLimit: 2);
     }
 
     internal async Task<string?> SelectProfileAsync(
@@ -437,6 +457,11 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
 
             await backendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             entered = true;
+            if (EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(request.ReconstructionRoute))
+            {
+                var neural = NeuralBackend ?? throw new InvalidOperationException("神经网络后端尚未配置。");
+                return await neural.ReconstructAsync(request, backend, cancellationToken).ConfigureAwait(false);
+            }
             return await backend.ReconstructAsync(request, cancellationToken).ConfigureAwait(false);
         }
         finally

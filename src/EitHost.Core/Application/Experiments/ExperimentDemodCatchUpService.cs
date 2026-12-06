@@ -1,11 +1,13 @@
+using EitHost.Core.Storage.Catalog;
 using EitHost.Core.Demodulation;
 using EitHost.Core.Acquisition;
 using EitHost.Core.Hardware.Usb2070;
 using EitHost.Core.Storage.Hdf5;
 using PureHDF;
+using PureHDF.Selections;
 using System.Globalization;
 
-namespace EitHost.Core.Storage.Catalog;
+namespace EitHost.Core.Application.Experiments;
 
 public sealed class ExperimentDemodCatchUpService
 {
@@ -52,6 +54,26 @@ public sealed class ExperimentDemodCatchUpService
             .Where(block => string.Equals(block.DemodStatus, "ready", StringComparison.Ordinal))
             .Select(block => (block.SourceStartSampleIndex, block.SourceEndSampleIndex))
             .ToList();
+        var exactReadyRanges = readyRanges.ToHashSet();
+        var readyRawRows = segments.Sum(segment => segment.SampleRows);
+        var readyCoveredRows = CalculateCoveredRows(readyRanges);
+        if (string.Equals(run.RawStatus, "complete", StringComparison.Ordinal) &&
+            string.Equals(run.DemodStatus, "complete", StringComparison.Ordinal) &&
+            segments.Length > 0 && readyRanges.Count > 0 &&
+            segments.All(segment => File.Exists(layout.ResolveArtifactPath(segment.ArtifactPath))))
+        {
+            return new ExperimentDemodCatchUpReport(
+                experimentRunId,
+                readyRawRows,
+                readyCoveredRows,
+                0,
+                0,
+                readyRanges.Count,
+                0,
+                0,
+                "complete",
+                Math.Max(0, readyRawRows - readyCoveredRows));
+        }
         var usedBlockNumbers = existing.Select(block => block.BlockNumber).ToHashSet();
         var nextBlockNumber = usedBlockNumbers.Count == 0 ? 1 : usedBlockNumbers.Max() + 1;
         RealtimeBlockDemodulator? demodulator = null;
@@ -71,7 +93,8 @@ public sealed class ExperimentDemodCatchUpService
             foreach (var replayedBlock in finiteBlocks ?? demodulator!.ProcessAvailableBlocks())
             {
                 var range = (replayedBlock.StartSampleIndex, replayedBlock.EndSampleIndex);
-                if (readyRanges.Any(ready => RangesOverlap(ready, range)))
+                if (exactReadyRanges.Contains(range) ||
+                    readyRanges.Any(ready => RangesOverlap(ready, range)))
                 {
                     skippedBlocks++;
                     continue;
@@ -121,6 +144,7 @@ public sealed class ExperimentDemodCatchUpService
                             processedAt));
                     existing.Add(record);
                     readyRanges.Add(range);
+                    exactReadyRanges.Add(range);
                     usedBlockNumbers.Add(blockNumber);
                     recoveredBlocks++;
                 }
@@ -222,7 +246,12 @@ public sealed class ExperimentDemodCatchUpService
                             {
                                 StartSampleIndex = finite.RawStart + replayed.StartSampleIndex,
                                 EndSampleIndex = finite.RawStart + replayed.EndSampleIndex,
-                                TimeDivision = finite.Stamp with { SampleMidpoint = midpoint, Qualified = replayed.IsHighQuality }
+                                TimeDivision = finite.Stamp with
+                                {
+                                    SampleMidpoint = midpoint,
+                                    Qualified = replayed.IsHighQuality && finite.Stamp.TimingUncertaintyMilliseconds
+                                        is >= 0 and <= Pseudo3dTimingUncertaintyException.MaximumMilliseconds
+                                }
                             };
                             PersistAvailableBlocks([block]);
                         }
@@ -327,22 +356,32 @@ public sealed class ExperimentDemodCatchUpService
         return raw;
     }
 
-    private static void ValidateSegmentIdentity(IH5Group file, RawSegmentCatalogRecord segment)
+    internal static void ValidateSegmentIdentity(IH5Group file, RawSegmentCatalogRecord segment)
     {
         var runId = Guid.Parse(file.Dataset("/metadata/run/experiment_run_id").Read<string>());
         var sequence = file.Dataset("/metadata/run/segment_sequence").Read<int>();
         var start = file.Dataset("/metadata/run/start_sample_index").Read<long>();
         var end = file.Dataset("/metadata/run/end_sample_index").Read<long>();
+        // After a forced exit the catalog can already have recovered the ADC extent
+        // while the last periodic end_sample_index still describes an earlier flush.
+        var endMatches = end == segment.EndSampleIndex;
+        if (!endMatches && end >= start && end < segment.EndSampleIndex &&
+            file.LinkExists(RawShardHdf5Appender.EventCountPath))
+        {
+            var dimensions = file.Dataset("/raw/adc_counts").Space.Dimensions;
+            endMatches = dimensions.Length == 2 && dimensions[1] == (ulong)segment.ChannelCount &&
+                dimensions[0] == (ulong)(segment.EndSampleIndex - start);
+        }
         if (runId != segment.ExperimentRunId ||
             sequence != segment.SegmentSequence ||
             start != segment.StartSampleIndex ||
-            end != segment.EndSampleIndex)
+            !endMatches)
         {
             throw new InvalidDataException("Raw segment HDF5 identity does not match catalog metadata.");
         }
     }
 
-    private static IReadOnlyList<RawAcquisitionDiscontinuityEvent> ReadDiscontinuities(
+    internal static IReadOnlyList<RawAcquisitionDiscontinuityEvent> ReadDiscontinuities(
         IH5Group file,
         RawSegmentCatalogRecord segment)
     {
@@ -354,38 +393,42 @@ public sealed class ExperimentDemodCatchUpService
                 "Raw segment discontinuity flag does not match catalog metadata.");
         }
 
-        if (!embeddedHasDiscontinuity)
+        var committedCount = file.LinkExists(RawShardHdf5Appender.EventCountPath)
+            ? file.Dataset(RawShardHdf5Appender.EventCountPath).Read<long>() : (long?)null;
+        if (committedCount < 0 || committedCount > int.MaxValue)
+            throw new InvalidDataException("Raw event checkpoint count is invalid.");
+        if (!embeddedHasDiscontinuity || committedCount == 0)
         {
             return [];
         }
 
+        var hasReasons = file.LinkExists("/metadata/acquisition/overflow_event_reason");
         if (!file.LinkExists("/metadata/acquisition/overflow_events") ||
-            !file.LinkExists("/metadata/acquisition/overflow_event_detected_at_utc"))
+            !file.LinkExists("/metadata/acquisition/overflow_event_detected_at_utc") ||
+            (committedCount.HasValue && !hasReasons))
         {
             throw new InvalidDataException("Raw segment marks a discontinuity but has no overflow event metadata.");
         }
 
-        var ranges = file.Dataset("/metadata/acquisition/overflow_events").Read<long[,]>();
-        var detectedAt = file.Dataset("/metadata/acquisition/overflow_event_detected_at_utc").Read<string[]>();
-        var reasons = file.LinkExists("/metadata/acquisition/overflow_event_reason")
-            ? file.Dataset("/metadata/acquisition/overflow_event_reason").Read<string[]>()
-            : Enumerable.Repeat(
-                RawAcquisitionDiscontinuityEvent.UsbBufferOverflowReason,
-                ranges.GetLength(0)).ToArray();
-        if (ranges.Rank != 2 ||
-            ranges.GetLength(1) != 2 ||
-            detectedAt.Length != ranges.GetLength(0) ||
-            reasons.Length != ranges.GetLength(0))
-        {
-            throw new InvalidDataException("Raw segment overflow event metadata shape is invalid.");
-        }
+        var rangeColumn = file.Dataset("/metadata/acquisition/overflow_events");
+        var rangeDimensions = rangeColumn.Space.Dimensions;
+        if (rangeDimensions.Length != 2 || rangeDimensions[1] != 2)
+            throw new InvalidDataException("Raw segment overflow event range shape is invalid.");
+        var count = checked((int)(committedCount ?? (long)rangeDimensions[0]));
+        var ranges = ReadColumn<long[,]>(rangeColumn, [(ulong)count, 2]);
+        var detectedAt = ReadColumn<string[]>(file.Dataset("/metadata/acquisition/overflow_event_detected_at_utc"), [(ulong)count]);
+        var reasons = hasReasons
+            ? ReadColumn<string[]>(file.Dataset("/metadata/acquisition/overflow_event_reason"), [(ulong)count])
+            : Enumerable.Repeat(RawAcquisitionDiscontinuityEvent.UsbBufferOverflowReason, count).ToArray();
 
-        var events = new List<RawAcquisitionDiscontinuityEvent>(ranges.GetLength(0));
+        var events = new List<RawAcquisitionDiscontinuityEvent>(count);
         long previousEnd = segment.StartSampleIndex;
-        for (var index = 0; index < ranges.GetLength(0); index++)
+        for (var index = 0; index < count; index++)
         {
             var start = ranges[index, 0];
             var end = ranges[index, 1];
+            if (committedCount.HasValue && start >= segment.EndSampleIndex) break;
+            if (committedCount.HasValue) end = Math.Min(end, segment.EndSampleIndex);
             if (start < segment.StartSampleIndex ||
                 end > segment.EndSampleIndex ||
                 end <= start ||
@@ -407,6 +450,18 @@ public sealed class ExperimentDemodCatchUpService
         }
 
         return events;
+
+        T ReadColumn<T>(IH5Dataset column, ulong[] expected)
+        {
+            var dimensions = column.Space.Dimensions;
+            if (dimensions.SequenceEqual(expected)) return column.Read<T>();
+            if (!committedCount.HasValue || dimensions.Length != expected.Length || dimensions[0] < expected[0] ||
+                (dimensions.Length == 2 && dimensions[1] != expected[1]))
+                throw new InvalidDataException("Raw segment overflow event metadata shape is invalid.");
+            // A forced exit can leave allocated but unpublished rows after this prefix.
+            var prefix = new HyperslabSelection(expected.Length, new ulong[expected.Length], expected);
+            return column.Read<T>(fileSelection: prefix, memoryDims: expected);
+        }
     }
 
     private static bool RangesOverlap(

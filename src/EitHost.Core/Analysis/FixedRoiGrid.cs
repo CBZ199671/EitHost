@@ -4,18 +4,7 @@ public sealed record FixedRoiRingSpecification(
     double OuterRadiusFraction,
     int SectorCount);
 
-public interface IFixedRoiResolutionProfile
-{
-    string Id { get; }
-
-    string DisplayName { get; }
-
-    double NominalResolutionDiameterFraction { get; }
-
-    IReadOnlyList<FixedRoiRingSpecification> CreateRings();
-}
-
-public sealed class SunflowerNominalD10ResolutionProfile : IFixedRoiResolutionProfile
+public sealed class SunflowerNominalD10ResolutionProfile
 {
     public const double DefaultResolutionDiameterFraction = 0.10;
 
@@ -114,9 +103,9 @@ public sealed class FixedRoiGrid
 {
     private readonly IReadOnlyList<IReadOnlyList<FixedRoiCell>> cellsByRing;
 
-    public FixedRoiGrid(IFixedRoiResolutionProfile? resolutionProfile = null)
+    public FixedRoiGrid()
     {
-        ResolutionProfile = resolutionProfile ?? SunflowerNominalD10ResolutionProfile.Instance;
+        ResolutionProfile = SunflowerNominalD10ResolutionProfile.Instance;
         var ringSpecifications = ResolutionProfile.CreateRings()
             ?? throw new InvalidOperationException("固定 ROI 分辨率配置未返回环定义。");
         if (ringSpecifications.Count == 0)
@@ -163,7 +152,7 @@ public sealed class FixedRoiGrid
         CenterCell = cellsByRing[0][0];
     }
 
-    public IFixedRoiResolutionProfile ResolutionProfile { get; }
+    public SunflowerNominalD10ResolutionProfile ResolutionProfile { get; }
 
     public IReadOnlyList<FixedRoiCell> Cells { get; }
 

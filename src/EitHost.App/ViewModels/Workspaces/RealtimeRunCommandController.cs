@@ -1,6 +1,7 @@
 using EitHost.Core.Analysis;
 using EitHost.Core.Application.Realtime;
 using EitHost.Core.Concurrency;
+using EitHost.Core.Diagnostics;
 using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Domain;
 using EitHost.Core.Demodulation;
@@ -209,6 +210,7 @@ internal sealed class RealtimeRunCommandController
         string backendProfile;
         try
         {
+            callbacks.ValidateReconstruction?.Invoke(pairing, parameters);
             backendProfile = callbacks.GetBackendProfile();
             if (string.IsNullOrWhiteSpace(backendProfile))
             {
@@ -222,18 +224,27 @@ internal sealed class RealtimeRunCommandController
             return false;
         }
 
+        var config = CreateConfig(pairing, portName, parameters, backendProfile) with
+        {
+            TimeDivisionGroup = group,
+            PhysicsComplexPrecision = callbacks.GetComplexPrecision?.Invoke()
+        };
+        if (config.PhysicsComplexPrecision is not null && config.SupportsPhaseStandard &&
+            !EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute))
+            config = config with { PhaseCalibration = callbacks.ResolvePhaseCalibration?.Invoke(config) };
         callbacks.ClearCompletedCalibrations(pairing.Title);
         var state = sessions.CreateState(
             pairing.Title,
             callbacks.PublishRunSnapshot,
             callbacks.PublishReferenceSnapshot);
+        state.Config = config;
         RealtimePreviewController.ResetTimers(state);
+        preview.Clear(pairing.Title, config.ImagingRunId);
         if (callbacks.GetDisplayPairing() is null || selectForDisplay)
         {
             callbacks.SelectDisplayPairing(pairing);
         }
 
-        preview.Clear(pairing.Title);
         preview.StartPump();
         var presentation = CreateStartingPresentation(parameters);
         PublishStartingPresentation(pairing.Title, parameters, presentation);
@@ -244,8 +255,6 @@ internal sealed class RealtimeRunCommandController
         }
 
         callbacks.SetStatus($"{pairing.Title} 实时成像正在启动：准备 DDS、USB2070 和 PyEIDORS。");
-        var config = CreateConfig(pairing, portName, parameters, backendProfile) with { TimeDivisionGroup = group };
-        state.Config = config;
         state.VisualizationWorker = new LatestOnlyAsyncWorker<RealtimeVisualizationWorkItem>(
             (item, _) =>
             {
@@ -393,15 +402,21 @@ internal sealed class RealtimeRunCommandController
     internal static string CreateStartSummary(DeviceRunParameterProfile parameters)
     {
         var storagePolicy = RealtimeStoragePolicy.From(parameters.RealtimeStorageMode);
-        var storage = storagePolicy.PersistContinuousRaw
-            ? "完整记录：连续 raw + 解调状态 + 重构结果"
-            : "仅预览：不持久化";
-        var saveRecon = parameters.RealtimeSaveReconstructionResults
+        var storage = storagePolicy.Mode switch
+        {
+            RealtimeStorageMode.FullRecord => "完整记录：连续 raw + 解调状态 + 重构结果",
+            RealtimeStorageMode.RawAndDemod => "采集记录：原始 AD + 解调",
+            _ => "仅预览：不持久化"
+        };
+        var saveRecon = storagePolicy.PersistImagingFrames && parameters.RealtimeSaveReconstructionResults
             ? "归档后端诊断 HDF5（随实验）"
             : "不归档后端诊断 HDF5";
-        var saveFrames = storagePolicy.PersistImagingFrames
-            ? "规范记录解调/诊断/参考/电导率 HDF5"
-            : "不记录派生数据";
+        var saveFrames = storagePolicy.Mode switch
+        {
+            RealtimeStorageMode.FullRecord => "规范记录解调/诊断/参考/电导率 HDF5",
+            RealtimeStorageMode.RawAndDemod => "实时预览，离线保存重构",
+            _ => "不记录派生数据"
+        };
         var outlierDetection = parameters.RealtimeEnableOutlierDetection ? "异常值检测开" : "异常值检测关";
         var outlierCompensation = parameters.RealtimeEnableOutlierCompensation ? "异常值补偿开" : "异常值补偿关";
         var temporalDespiking = parameters.RealtimeEnableTemporalDespiking ? "时序去毛刺开（延迟2块）" : "时序去毛刺关";
@@ -500,6 +515,10 @@ internal sealed class RealtimeRunCommandController
 
     private void LogAcceptedStart(RealtimeImagingRunConfig config)
     {
+        if (config.PhysicsComplexPrecision is not null && !EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute))
+            callbacks.AddLog(config.PhaseCalibration is { } phase
+                ? $"{config.SetLabel} 复值物理相位标定已启用 · {phase.Settings.FrequencyHz:G7} Hz · {phase.Id}"
+                : $"{config.SetLabel} 当前硬件或采集设置无匹配的复值物理相位标定，本次使用原始相位。");
         var blockProfile = RealtimeBlockAggregationProfile.Resolve(config.FramesPerBlock, config.MinimumAcceptedFrames);
         var estimatedBlockLatencyMilliseconds = blockProfile.EstimateAcquisitionLatencyMilliseconds(
             config.DacSettings.ActualFrequencyHz,
@@ -558,7 +577,10 @@ internal sealed record RealtimeRunCommandCallbacks(
     Action<string> SetStatus,
     Action NotifyRunStateChanged,
     Action NotifyCanExecuteChanged,
-    Func<Pseudo3dRunSelection>? GetPseudo3dSelection = null);
+    Func<Pseudo3dRunSelection>? GetPseudo3dSelection = null,
+    Action<PairingSummaryItem, DeviceRunParameterProfile>? ValidateReconstruction = null,
+    Func<string?>? GetComplexPrecision = null,
+    Func<RealtimeImagingRunConfig, PhysicsPhaseCalibration?>? ResolvePhaseCalibration = null);
 
 internal sealed record RealtimeStartPresentation(
     string ImageStats,

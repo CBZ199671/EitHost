@@ -417,15 +417,40 @@ internal sealed class RealtimeReferenceActionController
         var actionAt = DateTimeOffset.Now;
         var actionGroupId = Guid.NewGuid().ToString("N");
         var windowsBySet = new Dictionary<string, IReadOnlyList<EcdCwrReferenceWindow>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var state in activeStates)
+        var snapshots = new Dictionary<string, SynchronizedReferenceSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var preparingSet = "";
+        try
         {
-            lock (state.ReferenceCandidateGate)
+            foreach (var state in activeStates)
             {
-                var automaticWindow = state.ReferenceCandidateHistory.BuildAutomaticWindow(
-                    actionAt,
-                    MinimumReferenceFrames);
-                windowsBySet[state.SetLabel] = automaticWindow is null ? [] : [automaticWindow];
+                preparingSet = state.SetLabel;
+                lock (state.ReferenceCandidateGate)
+                {
+                    var automaticWindow = state.ReferenceCandidateHistory.BuildAutomaticWindow(
+                        actionAt,
+                        MinimumReferenceFrames);
+                    windowsBySet[state.SetLabel] = automaticWindow is null ? [] : [automaticWindow];
+                    if (automaticWindow is null) continue;
+
+                    // Freeze each window and its payload together, before another set's preparation
+                    // lets acquisition evict these source IDs from the rolling candidate history.
+                    snapshots[state.SetLabel] = new SynchronizedReferenceSnapshot(
+                        state,
+                        state.ReferenceCandidateHistory.ResolveObservations(automaticWindow).ToArray(),
+                        automaticWindow.SourceCandidateIds.Select(sourceId =>
+                            state.ReferenceCandidateFrameBySourceId.TryGetValue(sourceId, out var frame)
+                                ? frame
+                                : throw new InvalidOperationException($"Reference frame '{sourceId}' is unavailable."))
+                            .ToArray());
+                }
             }
+        }
+        catch (InvalidOperationException ex)
+        {
+            callbacks.Diagnostic($"synchronized reference failed action={actionGroupId} phase=snapshot set={preparingSet}: {ex.Message}");
+            workspace.SynchronizedReferenceSummary = $"多集合同步：{preparingSet} 候选冻结失败；{ex.Message}";
+            callbacks.PublishStatus($"{preparingSet} 共同参考候选准备失败；所有集合继续使用原参考，请重新准备。");
+            return;
         }
 
         EcdCwrSynchronizedReferencePlan plan;
@@ -435,42 +460,34 @@ internal sealed class RealtimeReferenceActionController
         }
         catch (InvalidOperationException ex)
         {
+            callbacks.Diagnostic($"synchronized reference failed action={actionGroupId} phase=plan: {ex.Message}");
             workspace.SynchronizedReferenceSummary = $"多集合同步：准备失败；{ex.Message}";
             callbacks.PublishStatus("多集合同步参考未启动：至少一个集合缺少共同操作前的完整高质量窗口。");
             return;
         }
 
-        var byLabel = activeStates.ToDictionary(state => state.SetLabel, StringComparer.OrdinalIgnoreCase);
         var prepared = new List<SynchronizedPreparedReference>(activeStates.Length);
         try
         {
             foreach (var selection in plan.Selections)
             {
-                var state = byLabel[selection.SetLabel];
-                IReadOnlyList<EcdCwrRobustReferenceObservation> observations;
-                DemodulatedFrame[] frames;
-                lock (state.ReferenceCandidateGate)
-                {
-                    observations = state.ReferenceCandidateHistory.ResolveObservations(selection.Window);
-                    frames = selection.Window.SourceCandidateIds
-                        .Where(state.ReferenceCandidateFrameBySourceId.ContainsKey)
-                        .Select(sourceId => state.ReferenceCandidateFrameBySourceId[sourceId])
-                        .ToArray();
-                }
+                preparingSet = selection.SetLabel;
+                var snapshot = snapshots[selection.SetLabel];
 
                 prepared.Add(new SynchronizedPreparedReference(
-                    state,
+                    snapshot.State,
                     selection,
                     new EcdCwrRobustReferenceBuilder().CreateFromObservations(
-                        observations,
-                        RealtimeReferenceLifecycleController.CreateRobustReferenceOptions(state.Config!)),
-                    frames));
+                        snapshot.Observations,
+                        RealtimeReferenceLifecycleController.CreateRobustReferenceOptions(snapshot.State.Config!)),
+                    snapshot.Frames));
             }
         }
         catch (InvalidOperationException ex)
         {
+            callbacks.Diagnostic($"synchronized reference failed action={actionGroupId} phase=calculate set={preparingSet}: {ex.Message}");
             workspace.SynchronizedReferenceSummary = $"多集合同步：参考计算失败；{ex.Message}";
-            callbacks.PublishStatus("多集合同步参考未启动；所有集合继续使用原参考。");
+            callbacks.PublishStatus($"{preparingSet} 共同参考计算失败；所有集合继续使用原参考。");
             return;
         }
 
@@ -837,6 +854,11 @@ internal sealed class RealtimeReferenceActionController
             state.ReplacementPreparedReference is not null &&
             state.ReplacementReferenceSynchronizedSetCount == states.Count);
     }
+
+    private sealed record SynchronizedReferenceSnapshot(
+        RealtimeRunState State,
+        IReadOnlyList<EcdCwrRobustReferenceObservation> Observations,
+        DemodulatedFrame[] Frames);
 
     private sealed record SynchronizedPreparedReference(
         RealtimeRunState State,

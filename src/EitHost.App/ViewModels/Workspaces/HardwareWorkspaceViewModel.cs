@@ -6,7 +6,7 @@ using EitHost.Core.Application.Hardware;
 namespace EitHost.App.ViewModels.Workspaces;
 
 public sealed class HardwareWorkspaceViewModel
-    : WorkspaceViewModelBase, IHardwareWorkspaceViewModel
+    : WorkspaceViewModelBase
 {
     private string pairingLabel = "EIT-01";
     private int pairingUsb2070DeviceNumber;
@@ -15,12 +15,6 @@ public sealed class HardwareWorkspaceViewModel
     private PairingSummaryItem? selectedBoundPairing;
     private PairingSummaryItem? selectedRealtimeDisplayPairing;
     private HardwareWorkspaceSnapshot stateSnapshot = HardwareWorkspaceSnapshot.Empty;
-    private AcquisitionSessionController? acquisitionController;
-    private DdsRunController? ddsRunController;
-    private HardwareEvidenceController? evidenceController;
-    private HardwareDiscoveryController? discoveryController;
-    private HardwareRunCommandController? runCommandController;
-    private RealtimePairingRecoveryController? pairingRecoveryController;
     private DeviceRunParameterEditor? runParameterEditor;
     private string hardwareSmokeReportPath = string.Empty;
     private string hardwareSmokeSummary = "尚未生成硬件报告。";
@@ -268,92 +262,8 @@ public sealed class HardwareWorkspaceViewModel
 
     public AsyncRelayCommand StopAllDevicesCommand { get; private set; } = null!;
 
-    internal AcquisitionSessionController AcquisitionController =>
-        acquisitionController ?? throw new InvalidOperationException("Acquisition controller has not been attached.");
-
-    internal DdsRunController DdsRunController =>
-        ddsRunController ?? throw new InvalidOperationException("DDS run controller has not been attached.");
-
-    internal HardwareEvidenceController EvidenceController =>
-        evidenceController ?? throw new InvalidOperationException("Hardware evidence controller has not been attached.");
-
-    internal HardwareDiscoveryController DiscoveryController =>
-        discoveryController ?? throw new InvalidOperationException("Hardware discovery controller has not been attached.");
-
-    internal HardwareRunCommandController RunCommandController =>
-        runCommandController ?? throw new InvalidOperationException("Hardware run command controller has not been attached.");
-
-    internal RealtimePairingRecoveryController PairingRecoveryController =>
-        pairingRecoveryController ?? throw new InvalidOperationException("Realtime pairing recovery controller has not been attached.");
-
     internal DeviceRunParameterEditor RunParameterEditor =>
         runParameterEditor ?? throw new InvalidOperationException("Device run parameter editor has not been attached.");
-
-    internal void AttachAcquisitionController(AcquisitionSessionController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (acquisitionController is not null)
-        {
-            throw new InvalidOperationException("Acquisition controller is already attached.");
-        }
-
-        acquisitionController = controller;
-    }
-
-    internal void AttachDdsRunController(DdsRunController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (ddsRunController is not null)
-        {
-            throw new InvalidOperationException("DDS run controller is already attached.");
-        }
-
-        ddsRunController = controller;
-    }
-
-    internal void AttachEvidenceController(HardwareEvidenceController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (evidenceController is not null)
-        {
-            throw new InvalidOperationException("Hardware evidence controller is already attached.");
-        }
-
-        evidenceController = controller;
-    }
-
-    internal void AttachDiscoveryController(HardwareDiscoveryController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (discoveryController is not null)
-        {
-            throw new InvalidOperationException("Hardware discovery controller is already attached.");
-        }
-
-        discoveryController = controller;
-    }
-
-    internal void AttachRunCommandController(HardwareRunCommandController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (runCommandController is not null)
-        {
-            throw new InvalidOperationException("Hardware run command controller is already attached.");
-        }
-
-        runCommandController = controller;
-    }
-
-    internal void AttachPairingRecoveryController(RealtimePairingRecoveryController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (pairingRecoveryController is not null)
-        {
-            throw new InvalidOperationException("Realtime pairing recovery controller is already attached.");
-        }
-
-        pairingRecoveryController = controller;
-    }
 
     internal void AttachRunParameterEditor(DeviceRunParameterEditor editor)
     {

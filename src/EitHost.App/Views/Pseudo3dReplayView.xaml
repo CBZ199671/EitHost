@@ -24,7 +24,7 @@
                             <Path Data="{Binding UpperCurve}" Stroke="#B45422" StrokeThickness="2" />
                         </Canvas>
                     </Viewbox>
-                    <TextBlock Text="208通道边界电压幅值" FontSize="11" FontFamily="Times New Roman, Microsoft YaHei UI" Foreground="#475569" />
+                    <TextBlock Text="208通道边界电压幅值" FontSize="11" FontFamily="{DynamicResource FigureFont}" Foreground="#475569" />
                     <TextBlock Text="{Binding LowerLabel, Converter={StaticResource OperatorMessage}, ConverterParameter=GroupLayer}" TextWrapping="Wrap" MinHeight="24" Margin="0,14,0,0" />
                     <Image Source="{Binding LowerImage}" Height="175" Stretch="Uniform" />
                     <Viewbox Stretch="Fill" Height="70" Margin="0,4,0,0">
@@ -32,13 +32,13 @@
                             <Path Data="{Binding LowerCurve}" Stroke="#087DC1" StrokeThickness="2" />
                         </Canvas>
                     </Viewbox>
-                    <TextBlock Text="208通道边界电压幅值" FontSize="11" FontFamily="Times New Roman, Microsoft YaHei UI" Foreground="#475569" />
+                    <TextBlock Text="208通道边界电压幅值" FontSize="11" FontFamily="{DynamicResource FigureFont}" Foreground="#475569" />
                 </StackPanel>
                 <Grid Grid.Column="2">
                     <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                     <Image Source="{Binding VolumeImage}" Stretch="Uniform" MaxHeight="540" />
                     <TextBlock Grid.Row="1" Text="{Binding ColorScale}" TextWrapping="Wrap" HorizontalAlignment="Center"
-                               FontFamily="Times New Roman, Microsoft YaHei UI" Margin="0,6,0,0" />
+                               FontFamily="{DynamicResource FigureFont}" Margin="0,6,0,0" />
                 </Grid>
             </Grid>
             <Slider Minimum="0" Maximum="{Binding MaxFrameIndex}" Value="{Binding FrameIndex, Mode=TwoWay}"

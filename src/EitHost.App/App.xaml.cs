@@ -16,7 +16,9 @@ namespace EitHost.App;
 public partial class App : Application
 {
     private DataRootSingleInstanceLease? singleInstanceLease;
-    private int unhandledDialogActive;
+    private readonly UiFontRecovery fontRecovery = new((source, error) => GlobalExceptionDiagnostics.Record(source, error));
+    private (Type Type, string Message, System.Reflection.MethodBase? Origin)? lastDispatcherError;
+    private long lastDispatcherErrorAt;
 
     public App()
     {
@@ -142,33 +144,41 @@ public partial class App : Application
         object sender,
         DispatcherUnhandledExceptionEventArgs e)
     {
-        GlobalExceptionDiagnostics.Record("dispatcher", e.Exception);
         if (GlobalExceptionDiagnostics.IsFatal(e.Exception))
         {
+            GlobalExceptionDiagnostics.Record("dispatcher", e.Exception, terminating: true);
+            return;
+        }
+
+        if (MainWindow?.DataContext is not MainWindowViewModel viewModel)
+        {
+            GlobalExceptionDiagnostics.Record("dispatcher", e.Exception);
             return;
         }
 
         e.Handled = true;
-        if (Interlocked.Exchange(ref unhandledDialogActive, 1) != 0)
-        {
+        if (MainWindow is MainWindow window && fontRecovery.TryHandle(e.Exception, () =>
+            {
+                UiFontRecovery.ApplyTo(this);
+                viewModel.ReportFontRecovery();
+            }, window.StopAfterFontFailure))
             return;
-        }
 
+        var signature = (e.Exception.GetType(), e.Exception.Message, e.Exception.TargetSite);
+        if (lastDispatcherError == signature &&
+            System.Diagnostics.Stopwatch.GetElapsedTime(lastDispatcherErrorAt) < TimeSpan.FromSeconds(30))
+            return;
+
+        lastDispatcherError = signature;
+        lastDispatcherErrorAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        GlobalExceptionDiagnostics.Record("dispatcher", e.Exception);
         try
         {
-            MessageBox.Show(
-                UiLanguageContext.Localize($"工作站拦截到未处理异常，本次操作可能未完成。请先停止实验并核查当前数据。\n\n{e.Exception.Message}"),
-                UiLanguageContext.Localize("EIT 工作站运行异常"),
-                MessageBoxButton.OK,
-                MessageBoxImage.Error);
+            viewModel.ReportDispatcherFailure(e.Exception);
         }
         catch
         {
             // The persistent diagnostic is the final fallback if UI reporting fails.
-        }
-        finally
-        {
-            Interlocked.Exchange(ref unhandledDialogActive, 0);
         }
     }
 

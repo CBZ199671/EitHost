@@ -153,9 +153,14 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             return [];
         }
 
+        // One indexed SQLite read covers only the published lane and its trusted
+        // neutral evidence, instead of opening a connection per slider position.
+        var blocksByNumber = catalog.ListReplayIndexProcessingBlocks(
+                imagingRunId, revision.Lane, revision.RevisionId)
+            .ToDictionary(block => block.BlockNumber);
         var laneEntries = laneFrames.Select(frame =>
         {
-            var block = catalog.GetProcessingBlock(imagingRunId, frame.SourceBlockNumber);
+            blocksByNumber.TryGetValue(frame.SourceBlockNumber, out var block);
             return new ImagingFrameIndexEntry(
                 frame.SourceBlockNumber,
                 frame.AcquiredAt,
@@ -168,7 +173,7 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             .Where(evidence => !framesByBlock.ContainsKey(evidence.SourceBlockNumber))
             .Select(evidence =>
             {
-                var block = GetValidatedTrustedNeutralBlock(evidence);
+                var block = GetValidatedTrustedNeutralBlock(evidence, blocksByNumber);
                 return new ImagingFrameIndexEntry(
                     evidence.SourceBlockNumber,
                     evidence.AcquiredAt,
@@ -249,7 +254,7 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             foreach (var laneFrame in artifactGroup)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var conductivity = ReadRequiredConductivity(file, laneFrame);
+                var conductivity = CanonicalExperimentReplaySource.ReadRequiredLaneConductivity(file, laneFrame);
                 var metadata = ReadReconstructionMetadata(file, laneFrame.SourceBlockNumber);
                 if (!string.IsNullOrWhiteSpace(metadata?.MeshFingerprint))
                 {
@@ -296,7 +301,7 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             return null;
         }
 
-        var frame = canonical.GetFrame(imagingRunId, blockNumber)
+        var frame = canonical.GetFrame(imagingRunId, blockNumber, laneFrame, out var metadata)
             ?? throw new InvalidDataException($"Canonical demodulated frame {blockNumber} is unavailable.");
         if (laneFrame is null)
         {
@@ -305,6 +310,10 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             {
                 Conductivity = null,
                 RawConductivity = null,
+                ImaginaryAdmittivity = null,
+                RawImaginaryAdmittivity = null,
+                NeuralRealContrast = null,
+                NeuralImaginaryContrast = null,
                 MeasurementWeight208 = null,
                 ReconstructionConditionNumber = null,
                 ReferenceEpoch = trustedNeutralEvidence!.ReferenceEpoch,
@@ -346,26 +355,11 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
         var offlinePresentation = isOfflineComplete
             ? ReadPersistedPresentation(laneFrame.PresentationJson)
             : null;
-        var conductivity = default(double[]);
-        var rawConductivity = default(double[]);
-        var weights = isOfflineComplete ? null : frame.MeasurementWeight208;
-        var conditionNumber = isOfflineComplete ? null : frame.ReconstructionConditionNumber;
-        var referenceEpoch = frame.ReferenceEpoch;
-        DerivedReconstructionMetadata? metadata = null;
-        if (laneFrame.ArtifactPath is { } artifactPath && laneFrame.DatasetPath is not null)
-        {
-            using var file = Hdf5FileAccess.OpenReadWithRetry(layout.ResolveArtifactPath(artifactPath));
-            conductivity = ReadRequiredConductivity(file, laneFrame);
-
-            var blockRoot = DataRootLayout.GetDerivedBlockRoot(blockNumber);
-            rawConductivity = ReadOptional<double[]>(file, $"{blockRoot}/reconstruction/raw_conductivity");
-            weights = ReadOptional<double[]>(file, $"{blockRoot}/input/measurement_weight_208") ?? weights;
-            conditionNumber = ReadFiniteOptional(
-                file,
-                $"{blockRoot}/reconstruction/weighted_system_condition_number") ?? conditionNumber;
-            metadata = ReadReconstructionMetadata(file, blockNumber);
-            referenceEpoch = metadata?.ReferenceEpoch ?? referenceEpoch;
-        }
+        var conductivity = frame.Conductivity;
+        var rawConductivity = frame.RawConductivity;
+        var weights = isOfflineComplete && conductivity is null ? null : frame.MeasurementWeight208;
+        var conditionNumber = frame.ReconstructionConditionNumber;
+        var referenceEpoch = metadata?.ReferenceEpoch ?? frame.ReferenceEpoch;
 
         if (conductivity is { Length: > 0 } && !string.IsNullOrWhiteSpace(metadata?.MeshFingerprint))
         {
@@ -506,9 +500,12 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
     }
 
     private ProcessingBlockCatalogRecord GetValidatedTrustedNeutralBlock(
-        RealtimeRoiEvidenceCatalogRecord evidence)
+        RealtimeRoiEvidenceCatalogRecord evidence,
+        IReadOnlyDictionary<int, ProcessingBlockCatalogRecord>? blocksByNumber = null)
     {
-        var block = catalog.GetProcessingBlock(experimentRunId, evidence.SourceBlockNumber)
+        var block = (blocksByNumber is null
+                ? catalog.GetProcessingBlock(experimentRunId, evidence.SourceBlockNumber)
+                : blocksByNumber.TryGetValue(evidence.SourceBlockNumber, out var indexed) ? indexed : null)
             ?? throw new InvalidDataException(
                 $"Trusted-neutral evidence block {evidence.SourceBlockNumber} has no canonical demodulated block.");
         if (block.SourceStartSampleIndex != evidence.SourceStartSampleIndex ||
@@ -519,50 +516,6 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
         }
 
         return block;
-    }
-
-    private static string ResolveConductivityDatasetPath(string recordedPath, int blockNumber)
-    {
-        var normalized = recordedPath.TrimEnd('/');
-        var historicalGroupPath = DataRootLayout.GetDerivedDatasetPath(blockNumber, "/reconstruction");
-        return string.Equals(normalized, historicalGroupPath, StringComparison.Ordinal)
-            ? DataRootLayout.GetDerivedDatasetPath(blockNumber, "/reconstruction/conductivity")
-            : recordedPath;
-    }
-
-    private static double[] ReadRequiredConductivity(
-        IH5Group file,
-        ReconstructionLaneFrameCatalogRecord laneFrame)
-    {
-        var blockNumber = laneFrame.SourceBlockNumber;
-        var conductivityPath = ResolveConductivityDatasetPath(laneFrame.DatasetPath!, blockNumber);
-        if (!file.LinkExists(conductivityPath))
-        {
-            throw new InvalidDataException(
-                $"Lane artifact conductivity dataset is missing for block {blockNumber}: {conductivityPath}.");
-        }
-
-        double[] conductivity;
-        try
-        {
-            conductivity = file.Dataset(conductivityPath).Read<double[]>();
-        }
-        catch (Exception ex) when (
-            ex is InvalidCastException ||
-            ex.Message.Contains("cannot be casted to IH5Dataset", StringComparison.OrdinalIgnoreCase))
-        {
-            throw new InvalidDataException(
-                $"Lane artifact conductivity path is not a dataset for block {blockNumber}: {conductivityPath}.",
-                ex);
-        }
-
-        if (conductivity.Length == 0 || conductivity.Any(value => !double.IsFinite(value)))
-        {
-            throw new InvalidDataException(
-                $"Lane artifact conductivity dataset is empty or non-finite for block {blockNumber}: {conductivityPath}.");
-        }
-
-        return conductivity;
     }
 
     private static DerivedReconstructionMetadata? ReadReconstructionMetadata(
@@ -610,17 +563,4 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
         }
     }
 
-    private static T? ReadOptional<T>(IH5Group file, string path) =>
-        file.LinkExists(path) ? file.Dataset(path).Read<T>() : default;
-
-    private static double? ReadFiniteOptional(IH5Group file, string path)
-    {
-        if (!file.LinkExists(path))
-        {
-            return null;
-        }
-
-        var value = file.Dataset(path).Read<double>();
-        return double.IsFinite(value) ? value : null;
-    }
 }

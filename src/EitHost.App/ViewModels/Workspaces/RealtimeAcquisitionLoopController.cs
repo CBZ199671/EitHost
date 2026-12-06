@@ -23,7 +23,7 @@ internal sealed record RealtimeAcquisitionLoopCallbacks(
     Func<Task> DrainDerivedPersistence,
     Func<string, string, Func<Task<DdsCommandResult>>, Task<DdsCommandResult>> SendDdsCommand,
     Action<RealtimeImagingRunConfig, RealtimeRunState, Exception?> CompleteExperimentRun,
-    Action<RealtimeImagingRunConfig, RealtimeRunState> CompleteUi,
+    Func<RealtimeImagingRunConfig, RealtimeRunState, Task> CompleteUi,
     Func<RealtimeImagingRunConfig, RealtimeRunState, IAsyncEnumerable<RealtimeDemodulatedBlock>, CancellationToken, Task>? ConsumeBlockStream = null);
 
 internal sealed class RealtimeAcquisitionLoopController
@@ -61,6 +61,7 @@ internal sealed class RealtimeAcquisitionLoopController
         RealtimePersistenceQueue<RealtimeRawBatch<RealtimeRawPersistenceContext>>? rawPersistenceQueue = null;
         Exception? realtimeLoopFailure = null;
         Exception? rawEnqueueFailure = null;
+        RealtimeRawBatch<RealtimeRawPersistenceContext>? pendingRawOnStop = null;
         try
         {
             callbacks.Diagnostic($"{config.SetLabel} loop enter");
@@ -71,6 +72,7 @@ internal sealed class RealtimeAcquisitionLoopController
             callbacks.PublishStatus($"{config.SetLabel} 实时成像启动中：正在配置 DDS。");
             var ddsStartup = await callbacks.ConfigureDds(config, cancellationToken).ConfigureAwait(false);
             ddsTransport = ddsStartup.Transport;
+            state.DdsCommands = new RealtimeDdsCommandChannel(new DdsProtocolClient(ddsTransport));
             state.ExecutionReceipt = ddsStartup.Execution;
             callbacks.InitializeAdaptiveContact(config, state, ddsStartup.Execution);
             callbacks.RegisterExperimentConfig(config, state);
@@ -91,10 +93,10 @@ internal sealed class RealtimeAcquisitionLoopController
                 new RealtimeDemodulationPipelineOptions(
                     SampleQueueCapacity: SampleQueueCapacity,
                     BlockQueueCapacity: DiagnosticBlockQueueCapacity,
-                    DropOldestBlocksWhenFull: true,
+                    DropOldestBlocksWhenFull: !config.PersistAllDemodulatedBlocks,
                     RetainProcessedBlocks: false,
-                    DropOldestSamplesWhenFull: true,
-                    SampleQueueRecoveryLowWaterMark: SampleQueueRecoveryLowWaterMark,
+                    DropOldestSamplesWhenFull: !config.PersistAllDemodulatedBlocks,
+                    SampleQueueRecoveryLowWaterMark: config.PersistAllDemodulatedBlocks ? null : SampleQueueRecoveryLowWaterMark,
                     DiscontinuityObserver: state.SampleContinuity.Report));
             state.RawPreviewBuffer = new RealtimeRawChannelBuffer(
                 CalculateRawPreviewBufferCapacity(realtimeSettings, config.ReadRows));
@@ -202,8 +204,14 @@ internal sealed class RealtimeAcquisitionLoopController
                     {
                         if (!rawPersistenceQueue.TryEnqueue(rawBatch))
                         {
-                            await rawPersistenceQueue.EnqueueAsync(rawBatch).ConfigureAwait(false);
+                            await rawPersistenceQueue.EnqueueAsync(rawBatch, cancellationToken).ConfigureAwait(false);
                         }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // Stop hardware before waiting for disk space in the writer queue.
+                        pendingRawOnStop = rawBatch;
+                        throw;
                     }
                     catch
                     {
@@ -229,7 +237,41 @@ internal sealed class RealtimeAcquisitionLoopController
         finally
         {
             callbacks.Diagnostic($"{config.SetLabel} loop cleanup begin");
-            if (rawBatchCollector?.Detach("stop") is { } finalRawBatch)
+            try
+            {
+                session?.StopAcquisition();
+            }
+            catch (Exception ex)
+            {
+                callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime AD stop warning {ex.Message}");
+            }
+            finally
+            {
+                session?.Dispose();
+            }
+
+            if (ddsTransport is not null)
+            {
+                try
+                {
+                    await state.DdsCommands!.CloseAsync(
+                        ddsClient => callbacks.SendDdsCommand(
+                            config.SetLabel,
+                            "停止激励",
+                            () => ddsClient.StopExcitationAsync()),
+                        ddsTransport.Dispose).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime DDS stop warning {ex.Message}");
+                }
+                finally
+                {
+                    state.DdsCommands = null;
+                }
+            }
+
+            if ((pendingRawOnStop ?? rawBatchCollector?.Detach("stop")) is { } finalRawBatch)
             {
                 try
                 {
@@ -252,49 +294,35 @@ internal sealed class RealtimeAcquisitionLoopController
 
             rawBatchCollector?.Dispose();
 
-            try
-            {
-                session?.StopAcquisition();
-            }
-            catch (Exception ex)
-            {
-                callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime AD stop warning {ex.Message}");
-            }
-            finally
-            {
-                session?.Dispose();
-            }
-
-            if (ddsTransport is not null)
-            {
-                try
-                {
-                    var ddsClient = new DdsProtocolClient(ddsTransport);
-                    await callbacks.SendDdsCommand(
-                        config.SetLabel,
-                        "停止激励",
-                        () => ddsClient.StopExcitationAsync()).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime DDS stop warning {ex.Message}");
-                }
-                finally
-                {
-                    ddsTransport.Dispose();
-                }
-            }
-
             if (pipeline is not null)
             {
                 try
                 {
-                    await pipeline.AbortAsync().ConfigureAwait(false);
+                    if (config.PersistAllDemodulatedBlocks && realtimeLoopFailure is null)
+                    {
+                        var drained = pipeline.CompleteAsync();
+                        var consumer = state.RunCoordinator.WaitForConsumerAsync();
+                        if (await Task.WhenAny(drained, consumer).ConfigureAwait(false) == consumer && !drained.IsCompleted)
+                        {
+                            // A failed consumer cannot free space in the bounded block queue.
+                            await pipeline.AbortAsync().ConfigureAwait(false);
+                        }
+                        await drained.ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await pipeline.AbortAsync().ConfigureAwait(false);
+                    }
                 }
                 catch (Exception ex)
                 {
-                    callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime demod abort warning {ex.Message}");
+                    realtimeLoopFailure ??= ex;
+                    callbacks.Diagnostic($"{config.SetLabel} demod shutdown failed: {ex}");
                 }
+                state.PipelineDroppedBlocks = pipeline.DroppedBlockCount;
+                state.PipelineDroppedSampleRows = pipeline.DroppedSampleRows;
+                if (config.PersistAllDemodulatedBlocks && state.PipelineDroppedSampleRows > 0)
+                    callbacks.Diagnostic($"{config.SetLabel} 实时解调来不及处理 {state.PipelineDroppedSampleRows} 行，离线重算可从已保存的原始 AD 补齐。");
             }
 
             Exception? consumerFailure = null;
@@ -324,19 +352,7 @@ internal sealed class RealtimeAcquisitionLoopController
                 }
             }
 
-            if (state.VisualizationWorker is { } visualizationWorker)
-            {
-                try
-                {
-                    await visualizationWorker.CompleteAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-                    await visualizationWorker.DisposeAsync().ConfigureAwait(false);
-                    state.VisualizationWorker = null;
-                }
-                catch (TimeoutException)
-                {
-                    callbacks.Diagnostic($"{config.SetLabel} visualization worker stop timeout");
-                }
-            }
+            await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
 
             Exception? rawPersistenceFailure = rawEnqueueFailure;
             if (rawPersistenceQueue is not null)
@@ -398,10 +414,12 @@ internal sealed class RealtimeAcquisitionLoopController
                 await pipeline.DisposeAsync().ConfigureAwait(false);
             }
 
-            callbacks.PublishSummary(
-                config.SetLabel,
-                $"{config.SetLabel} 已停止：blocks={state.BlocksProcessed}, high={state.HighQualityBlocks}, recon={state.ReconstructionFrames}, skip={state.SkippedReconstructionBlocks}。");
-            callbacks.CompleteUi(config, state);
+            var totals = $"{config.SetLabel} 已停止：解调 {state.BlocksProcessed} 块，高质量 {state.HighQualityBlocks} 块，" +
+                $"已重构 {state.ReconstructionFrames} 块，跳过实时重构 {state.SkippedReconstructionBlocks} 块。";
+            if (config.PersistAllDemodulatedBlocks)
+                totals += $" 实时解调未处理 {state.PipelineDroppedSampleRows} 行，USB 溢出 {state.RunCoordinator.Snapshot.UsbOverflowCount} 次。";
+            callbacks.PublishSummary(config.SetLabel, totals);
+            await callbacks.CompleteUi(config, state).ConfigureAwait(false);
             callbacks.Diagnostic($"{config.SetLabel} loop cleanup complete");
             if (realtimeLoopFailure is null && consumerFailure is not null)
             {

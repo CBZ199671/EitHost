@@ -1855,4 +1855,8 @@ public sealed record ImagingFrameDetail(
     string? ReconstructionExclusionReason = null,
     string? ReconstructionAlgorithmFingerprint = null,
     string? ReconstructionMeshFingerprint = null,
-    string? ReconstructionMeshArtifactPath = null);
+    string? ReconstructionMeshArtifactPath = null,
+    double[]? ImaginaryAdmittivity = null,
+    double[]? RawImaginaryAdmittivity = null,
+    double[]? NeuralRealContrast = null,
+    double[]? NeuralImaginaryContrast = null);

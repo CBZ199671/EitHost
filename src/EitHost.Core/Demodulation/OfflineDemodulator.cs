@@ -24,6 +24,26 @@ public sealed class OfflineDemodulator
     private static OfflineDemodulationResult DemodulateCore(
         ushort[,] rawAdcCounts, OfflineDemodulationSettings settings, int? maximumStartSample)
     {
+        var data = PrepareChannels(rawAdcCounts, settings, 0);
+        return Analyze(data, ReferenceWaveform.Create(data[0].Length, settings), settings, maximumStartSample);
+    }
+
+    internal static OfflineDemodulationResult AnalyzeFiniteBurst(
+        ushort[,] raw, int firstRow, int maximumStartSample, RealtimeDemodulationSettings settings)
+    {
+        var locked = settings.ToOfflineSettingsWithLockedWindowSamples(settings.NominalWindowSamples);
+        var data = PrepareChannels(raw, locked, firstRow);
+        var waveform = ReferenceWaveform.Create(data[0].Length, locked);
+        var result = Analyze(data, waveform, locked, maximumStartSample);
+        // Refit only on unstable integration. Both fits must see the identical ADC rows and phase origin.
+        if (result.UniformIntegrationStable) return result;
+        var candidate = Analyze(data, waveform, settings.ToOfflineSettings(), maximumStartSample);
+        return candidate.Average.AcceptedFrameCount >= result.Average.AcceptedFrameCount &&
+            candidate.UniformIntegrationInstability < result.UniformIntegrationInstability ? candidate : result;
+    }
+
+    private static double[][] PrepareChannels(ushort[,] rawAdcCounts, OfflineDemodulationSettings settings, int firstRow)
+    {
         ArgumentNullException.ThrowIfNull(rawAdcCounts);
         ArgumentNullException.ThrowIfNull(settings);
 
@@ -37,8 +57,12 @@ public sealed class OfflineDemodulator
             throw new ArgumentOutOfRangeException(nameof(settings), "Detection channel must be within 0..15.");
         }
 
-        var data = ToChannelMajor(rawAdcCounts);
-        var waveform = ReferenceWaveform.Create(data[0].Length, settings);
+        return ToChannelMajor(rawAdcCounts, firstRow);
+    }
+
+    private static OfflineDemodulationResult Analyze(
+        double[][] data, ReferenceWaveform waveform, OfflineDemodulationSettings settings, int? maximumStartSample)
+    {
         var usedUniformCadence = false;
         var uniformOffsetSamples = 0;
         var uniformIntegrationStable = true;
@@ -60,7 +84,7 @@ public sealed class OfflineDemodulator
         }
 
         if (settings.ForceUniformCadence ||
-            (peakLocationsOverride is null && !DetectedPeaksMatchExpectedCadence(peaks, rawAdcCounts.GetLength(0), settings)))
+            (peakLocationsOverride is null && !DetectedPeaksMatchExpectedCadence(peaks, data[0].Length, settings)))
         {
             var cadence = GenerateUniformFrameCadence(data, waveform, settings, maximumStartSample);
             peaks = cadence.PeakLocations;
@@ -125,9 +149,9 @@ public sealed class OfflineDemodulator
             BoundaryProvenance: "production_realtime_block_relock");
     }
 
-    private static double[][] ToChannelMajor(ushort[,] rawAdcCounts)
+    private static double[][] ToChannelMajor(ushort[,] rawAdcCounts, int firstRow)
     {
-        var rows = rawAdcCounts.GetLength(0);
+        var rows = rawAdcCounts.GetLength(0) - firstRow;
         var data = new double[ChannelCount][];
         for (var channel = 0; channel < ChannelCount; channel++)
         {
@@ -138,7 +162,7 @@ public sealed class OfflineDemodulator
         {
             for (var channel = 0; channel < ChannelCount; channel++)
             {
-                data[channel][row] = rawAdcCounts[row, channel];
+                data[channel][row] = rawAdcCounts[firstRow + row, channel];
             }
         }
 

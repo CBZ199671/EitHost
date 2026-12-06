@@ -30,6 +30,12 @@ public static class RawAdcMatrix
         }
 
         var matrix = new ushort[rowCount, channelCount];
+        if (values is ushort[] array)
+        {
+            Buffer.BlockCopy(array, 0, matrix, 0, valueCount * sizeof(ushort));
+            return matrix;
+        }
+
         for (var row = 0; row < rowCount; row++)
         {
             for (var channel = 0; channel < channelCount; channel++)

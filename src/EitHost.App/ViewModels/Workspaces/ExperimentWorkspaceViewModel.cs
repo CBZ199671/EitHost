@@ -1,3 +1,4 @@
+using EitHost.Core.Application.Experiments;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
@@ -8,12 +9,11 @@ using EitHost.Core.Storage.Hdf5;
 
 namespace EitHost.App.ViewModels.Workspaces;
 
-public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExperimentWorkspaceViewModel
+public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
 {
     private const string LifecycleCatchUpBusyMessage =
         "离线完整重算正在处理数据；请先停止并等待状态消失，或等待重算完成。";
     private ExperimentRunLifecycleController? runLifecycleController;
-    private RawAcquisitionPersistenceController? rawAcquisitionPersistenceController;
     private const int RecentRunQueryLimit = 500;
     private readonly DataRootLayout dataLayout;
     private readonly ExperimentCatalog experimentCatalog;
@@ -44,6 +44,8 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
     private bool suppressSelectionNotification;
     private CancellationTokenSource? retentionArchiveCancellation;
     private int legacyRefreshVersion;
+    private int catalogRefreshVersion;
+    private readonly Dictionary<string, int> experimentRunIndexByKey = new(StringComparer.Ordinal);
     private int retentionArchiveCompletedCount;
     private int retentionArchiveTotalCount;
     private int selectedStorageLoadVersion;
@@ -138,9 +140,6 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
     internal ExperimentRunLifecycleController RunLifecycleController =>
         runLifecycleController ?? throw new InvalidOperationException("Experiment run lifecycle controller has not been attached.");
 
-    internal RawAcquisitionPersistenceController RawAcquisitionPersistenceController =>
-        rawAcquisitionPersistenceController ?? throw new InvalidOperationException("Raw acquisition persistence controller has not been attached.");
-
     internal void AttachRunLifecycleController(ExperimentRunLifecycleController controller)
     {
         ArgumentNullException.ThrowIfNull(controller);
@@ -150,17 +149,6 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
         }
 
         runLifecycleController = controller;
-    }
-
-    internal void AttachRawAcquisitionPersistenceController(RawAcquisitionPersistenceController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        if (rawAcquisitionPersistenceController is not null)
-        {
-            throw new InvalidOperationException("Raw acquisition persistence controller is already attached.");
-        }
-
-        rawAcquisitionPersistenceController = controller;
     }
 
     public string DataRootPath => dataLayout.RootPath;
@@ -218,6 +206,8 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
     public ObservableCollection<ExperimentRunListItem> ExperimentRuns { get; } = [];
 
     internal Task BackgroundRefreshTask { get; private set; } = Task.CompletedTask;
+
+    internal Task CatalogRefreshTask { get; private set; } = Task.CompletedTask;
 
     internal Task SelectedExperimentStorageRefreshTask { get; private set; } = Task.CompletedTask;
 
@@ -446,24 +436,41 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
 
     public void RefreshCanonicalRuns()
     {
-        ReplaceExperimentRunsFromCurrentSources();
+        CatalogRefreshTask = ReplaceExperimentRunsFromCurrentSourcesAsync();
     }
 
     public void UpsertCanonicalRun(ExperimentRunCatalogSummary summary)
     {
         ArgumentNullException.ThrowIfNull(summary);
+        // An already saved result is newer than any snapshot still in flight.
+        Interlocked.Increment(ref catalogRefreshVersion);
         var item = CreateCanonicalExperimentRunItem(summary);
         var existingIndex = -1;
-        for (var index = 0; index < ExperimentRuns.Count; index++)
+        if (experimentRunIndexByKey.TryGetValue(item.Key, out var indexed))
         {
-            if (string.Equals(ExperimentRuns[index].Key, item.Key, StringComparison.Ordinal))
+            existingIndex = indexed;
+        }
+        else
+        {
+            // Repair fallback: the collection may have been rebuilt without the
+            // index, or an external mutation bypassed it.
+            for (var index = 0; index < ExperimentRuns.Count; index++)
             {
-                existingIndex = index;
-                break;
+                if (string.Equals(ExperimentRuns[index].Key, item.Key, StringComparison.Ordinal))
+                {
+                    experimentRunIndexByKey[item.Key] = index;
+                    existingIndex = index;
+                    break;
+                }
             }
         }
 
         var wasSelected = selectedExperimentRun?.Key == item.Key;
+        var recordingCheckpoint = existingIndex >= 0 &&
+            string.Equals(ExperimentRuns[existingIndex].Run?.Status,
+                ExperimentCatalog.RecordingStatus, StringComparison.Ordinal) &&
+            string.Equals(item.Run?.Status,
+                ExperimentCatalog.RecordingStatus, StringComparison.Ordinal);
         suppressSelectionNotification = wasSelected;
         try
         {
@@ -484,12 +491,25 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
                 }
 
                 ExperimentRuns.Insert(insertAt, item);
+                ShiftExperimentRunIndex(insertAt);
+                experimentRunIndexByKey[item.Key] = insertAt;
             }
 
             if (wasSelected)
             {
-                SelectedExperimentRun = item;
-                DataTools.ApplySelectedExperiment(item, publishBlockedStatus: false);
+                if (recordingCheckpoint)
+                {
+                    // Raw checkpoints refresh counters frequently. The selected
+                    // recording cannot be read offline, so rescanning its growing
+                    // directory at each checkpoint only starves acquisition/UI work.
+                    selectedExperimentRun = item;
+                    OnPropertyChanged(nameof(SelectedExperimentRun));
+                }
+                else
+                {
+                    SelectedExperimentRun = item;
+                    DataTools.ApplySelectedExperiment(item, publishBlockedStatus: false);
+                }
             }
         }
         finally
@@ -498,8 +518,11 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
         }
 
         OnPropertyChanged(nameof(RunFilterSummary));
-        ArchiveRetentionCandidatesCommand.RaiseCanExecuteChanged();
-        DataTools.NotifyCatalogStateChanged(ExperimentRuns);
+        if (!recordingCheckpoint)
+        {
+            ArchiveRetentionCandidatesCommand.RaiseCanExecuteChanged();
+            DataTools.NotifyCatalogStateChanged(ExperimentRuns);
+        }
     }
 
     private async Task RefreshCatalogRunsAsync()
@@ -745,7 +768,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
                 canceled = true;
             }
 
-            ReplaceExperimentRunsFromCurrentSources();
+            await ReplaceExperimentRunsFromCurrentSourcesAsync().ConfigureAwait(true);
             await RefreshDataRootStorageAsync(updateStatusMessage: false).ConfigureAwait(true);
             RetentionArchiveCompletedCount = archived.Count;
             if (canceled)
@@ -844,7 +867,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
         {
             var result = await Task.Run(() => lifecycleService.Archive(run.ExperimentRunId, DateTimeOffset.UtcNow))
                 .ConfigureAwait(true);
-            ReplaceExperimentRunsFromCurrentSources();
+            await ReplaceExperimentRunsFromCurrentSourcesAsync().ConfigureAwait(true);
             await RefreshDataRootStorageAsync(updateStatusMessage: false).ConfigureAwait(true);
             UpdateStatus(
                 $"归档完成：{run.ExperimentRunId:D} · {FormatStorageBytes(result.ManagedBytes)} · " +
@@ -896,7 +919,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
                 SelectedExperimentRun = null;
             }
 
-            ReplaceExperimentRunsFromCurrentSources();
+            await ReplaceExperimentRunsFromCurrentSourcesAsync().ConfigureAwait(true);
             await RefreshDataRootStorageAsync(updateStatusMessage: false).ConfigureAwait(true);
             UpdateStatus(
                 result.CleanupComplete
@@ -1055,7 +1078,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
                         run.ExperimentRunId,
                         revision.RevisionId))
                 .ConfigureAwait(true);
-            ReplaceExperimentRunsFromCurrentSources();
+            await ReplaceExperimentRunsFromCurrentSourcesAsync().ConfigureAwait(true);
             SelectionChanged?.Invoke(SelectedExperimentRun);
             await RefreshDataRootStorageAsync(updateStatusMessage: false).ConfigureAwait(true);
             UpdateStatus(
@@ -1123,29 +1146,91 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
         }
 
         recentRunsView?.Refresh();
-        ReplaceExperimentRunsFromCurrentSources(canonicalRuns);
+        ReplaceExperimentRunsFromCurrentSources(canonicalRuns, pseudo3dMembers);
         OnPropertyChanged(nameof(RunFilterSummary));
+    }
+
+    private void ShiftExperimentRunIndex(int startIndex)
+    {
+        List<string>? shiftedKeys = null;
+        foreach (var pair in experimentRunIndexByKey)
+        {
+            if (pair.Value >= startIndex)
+            {
+                shiftedKeys ??= [];
+                shiftedKeys.Add(pair.Key);
+            }
+        }
+
+        if (shiftedKeys is null)
+        {
+            return;
+        }
+
+        foreach (var key in shiftedKeys)
+        {
+            experimentRunIndexByKey[key]++;
+        }
     }
 
     private void ReplaceExperimentRunsFromCurrentSources()
     {
-        if (!catalogReady)
-        {
-            return;
-        }
-
-        ReplaceExperimentRunsFromCurrentSources(experimentCatalog.ListRunSummaries(RecentRunQueryLimit));
+        CatalogRefreshTask = ReplaceExperimentRunsFromCurrentSourcesAsync();
     }
 
-    private void ReplaceExperimentRunsFromCurrentSources(
-        IReadOnlyList<ExperimentRunCatalogSummary> canonicalRuns)
+    private async Task ReplaceExperimentRunsFromCurrentSourcesAsync()
     {
         if (!catalogReady)
         {
             return;
         }
 
-        pseudo3dMembers = experimentCatalog.ListPseudo3dMembers().ToDictionary(member => member.RunId);
+        var requestVersion = Interlocked.Increment(ref catalogRefreshVersion);
+        IReadOnlyList<ExperimentRunCatalogSummary> canonicalRuns;
+        IReadOnlyDictionary<Guid, Pseudo3dExperimentMember> members;
+        try
+        {
+            // The SQLite catalog reads must stay off the UI thread: this refresh
+            // runs on every save/archive callback while acquisition is live.
+            (canonicalRuns, members) = await Task.Run(() =>
+            {
+                var runs = experimentCatalog.ListRunSummaries(RecentRunQueryLimit);
+                var pseudo3d = experimentCatalog.ListPseudo3dMembers().ToDictionary(member => member.RunId);
+                return (runs, pseudo3d);
+            }).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            if (requestVersion == Volatile.Read(ref catalogRefreshVersion))
+            {
+                UpdateStatus($"刷新实验列表失败：{ex.Message}", "error");
+            }
+
+            return;
+        }
+
+        if (requestVersion != Volatile.Read(ref catalogRefreshVersion))
+        {
+            return;
+        }
+
+        ReplaceExperimentRunsFromCurrentSources(canonicalRuns, members);
+    }
+
+    private void ReplaceExperimentRunsFromCurrentSources(
+        IReadOnlyList<ExperimentRunCatalogSummary> canonicalRuns,
+        IReadOnlyDictionary<Guid, Pseudo3dExperimentMember>? prefetchedMembers = null)
+    {
+        if (!catalogReady)
+        {
+            return;
+        }
+
+        // A directly applied snapshot is always newer than any in-flight
+        // background refresh; invalidate those so they cannot clobber it.
+        Interlocked.Increment(ref catalogRefreshVersion);
+        pseudo3dMembers = prefetchedMembers ??
+            experimentCatalog.ListPseudo3dMembers().ToDictionary(member => member.RunId);
         var previousKey = selectedExperimentRun?.Key;
         var imagingById = imagingRuns
             .GroupBy(item => item.Summary.ImagingRunId)
@@ -1180,11 +1265,13 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase, IExpe
         }
 
         ExperimentRuns.Clear();
+        experimentRunIndexByKey.Clear();
         foreach (var item in items
                      .OrderByDescending(item => item.StartedAt)
                      .ThenBy(item => item.SetLabel, StringComparer.OrdinalIgnoreCase)
                      .Take(RecentRunQueryLimit))
         {
+            experimentRunIndexByKey.TryAdd(item.Key, ExperimentRuns.Count);
             ExperimentRuns.Add(item);
         }
 

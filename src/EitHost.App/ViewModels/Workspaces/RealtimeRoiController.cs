@@ -12,7 +12,7 @@ internal sealed record RealtimeRoiCallbacks(
     Action<string, string> PublishReadiness,
     Action RequestPreviewFlush,
     Action RaiseSaveCanExecute,
-    Action<RealtimeDemodulatedBlock, RealtimeRunState> PersistTrustedNeutralEvidence,
+    Func<RealtimeDemodulatedBlock, RealtimeRunState, Task> PersistTrustedNeutralEvidence,
     Action<string> Diagnostic);
 
 internal sealed class RealtimeRoiController
@@ -46,7 +46,8 @@ internal sealed class RealtimeRoiController
         const string summary = "ROI：快速预览参考仅供观察；定量曲线等待正式参考稳定。";
         var snapshot = CreateUnavailableSnapshot(summary);
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!state.TryCommitReconstructionState(
+        if (!TryCommitResultState(
+                state,
                 dynamicGeneration,
                 referenceEpoch,
                 () =>
@@ -389,12 +390,12 @@ internal sealed class RealtimeRoiController
         callbacks.RequestPreviewFlush();
     }
 
-    internal void PublishNeutral(
+    internal async Task PublishNeutralAsync(
         string setLabel,
         RealtimeDemodulatedBlock block,
         RealtimeRunState state)
     {
-        callbacks.PersistTrustedNeutralEvidence(block, state);
+        await callbacks.PersistTrustedNeutralEvidence(block, state).ConfigureAwait(false);
 
         var sample = new RealtimeNeutralRoiSample(
             block.BlockNumber,
@@ -563,22 +564,38 @@ internal sealed class RealtimeRoiController
         });
     }
 
-    private static bool TryCommitResultState(
+    private bool TryCommitResultState(
         RealtimeRunState state,
         int? expectedDynamicGeneration,
         int? referenceEpoch,
         Action commit)
     {
-        if (expectedDynamicGeneration is null || referenceEpoch is null)
+        var committed = false;
+        void CommitForCurrentRun()
         {
-            commit();
-            return true;
+            lock (previewState.Gate)
+            {
+                if (previewState.PreviewBySetUnsafe.TryGetValue(state.SetLabel, out var cache) &&
+                    cache.ImagingRunId is { } runId && runId != state.Config?.ImagingRunId)
+                {
+                    return;
+                }
+
+                commit();
+                committed = true;
+            }
         }
 
-        return state.TryCommitReconstructionState(
-            expectedDynamicGeneration.Value,
-            referenceEpoch.Value,
-            commit);
+        if (expectedDynamicGeneration is { } generation && referenceEpoch is { } epoch)
+        {
+            state.TryCommitReconstructionState(generation, epoch, CommitForCurrentRun);
+        }
+        else
+        {
+            CommitForCurrentRun();
+        }
+
+        return committed;
     }
 
     private void TrimFixedSamplesUnsafe(string setLabel, List<FixedRoiTemporalSample> samples)
@@ -603,6 +620,8 @@ internal sealed class RealtimeRoiController
 
             samples.RemoveAt(removeIndex);
         }
+
+        PrunePinnedFrames(samples, pinned);
     }
 
     private void UpdatePinnedFramesUnsafe(
@@ -636,5 +655,19 @@ internal sealed class RealtimeRoiController
                 }
             }
         }
+
+        PrunePinnedFrames(samples, pinned);
+    }
+
+    private static void PrunePinnedFrames(
+        IReadOnlyList<FixedRoiTemporalSample> samples,
+        HashSet<int> pinned)
+    {
+        if (pinned.Count <= SeriesLimit)
+        {
+            return;
+        }
+
+        pinned.IntersectWith(samples.Select(sample => sample.FrameIndex));
     }
 }

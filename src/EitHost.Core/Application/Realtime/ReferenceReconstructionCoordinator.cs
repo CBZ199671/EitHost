@@ -674,39 +674,6 @@ public class ReferenceReconstructionCoordinator
         ReferenceSnapshotChanged?.Invoke(CreateSnapshot(normalized, revision));
     }
 
-    public static T? SelectCatchUpEpoch<T>(
-        IEnumerable<T> epochs,
-        long sourceStartSampleIndex,
-        Func<T, long> lockedStartSampleIndex,
-        Func<T, int> epochNumber)
-        where T : class
-    {
-        ArgumentNullException.ThrowIfNull(epochs);
-        ArgumentNullException.ThrowIfNull(lockedStartSampleIndex);
-        ArgumentNullException.ThrowIfNull(epochNumber);
-        ArgumentOutOfRangeException.ThrowIfNegative(sourceStartSampleIndex);
-        var candidates = epochs
-            .Select(epoch => new
-            {
-                Epoch = epoch,
-                LockedStartSampleIndex = lockedStartSampleIndex(epoch),
-                EpochNumber = epochNumber(epoch)
-            })
-            .ToArray();
-        if (candidates.Any(candidate => candidate.LockedStartSampleIndex < 0))
-        {
-            throw new InvalidOperationException(
-                "Reference catch-up provenance requires a non-negative locked sample anchor for every epoch.");
-        }
-
-        return candidates
-            .Where(candidate => candidate.LockedStartSampleIndex < sourceStartSampleIndex)
-            .OrderBy(candidate => candidate.LockedStartSampleIndex)
-            .ThenBy(candidate => candidate.EpochNumber)
-            .Select(candidate => candidate.Epoch)
-            .LastOrDefault();
-    }
-
     private ReferenceReconstructionSnapshot CreateSnapshot(string reason, long revision)
     {
         return new ReferenceReconstructionSnapshot(

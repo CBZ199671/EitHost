@@ -115,6 +115,16 @@ public sealed class GlobalReconstructionMeshStore(
     private readonly object validationGate = new();
     private readonly HashSet<string> validatedFingerprints = new(StringComparer.Ordinal);
     private CanonicalMeshBinding? verifiedBinding;
+    public BoundReconstructionMesh? GetWorkerMesh()
+    {
+        lock (BindingGate)
+        {
+            var binding = verifiedBinding ?? ReadBinding();
+            return binding is null ? null : new BoundReconstructionMesh(
+                layout.ResolveArtifactPath(binding.ArtifactPath), binding.LogicalMeshFingerprint,
+                binding.OrderedIndexFingerprint);
+        }
+    }
     private (long Length, DateTime Written) verifiedMeshStamp;
     private (long Length, DateTime Written) verifiedBindingStamp;
 

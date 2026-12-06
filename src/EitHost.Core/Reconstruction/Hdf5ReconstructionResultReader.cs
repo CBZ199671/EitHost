@@ -1,6 +1,7 @@
 using EitHost.Core.Storage.Hdf5;
 using PureHDF;
 using System.Text.Json;
+using System.Numerics;
 
 namespace EitHost.Core.Reconstruction;
 
@@ -32,6 +33,47 @@ public sealed class Hdf5ReconstructionResultReader
             backendElapsed, outputPersisted: false, requireCanonicalMeshIndex);
     }
 
+    public IReadOnlyList<RealtimeReconstructionResult> ReadSequence(
+        Stream stream,
+        IReadOnlyList<RealtimeReconstructionRequest> requests,
+        TimeSpan backendElapsed,
+        bool requireCanonicalMeshIndex = false)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(requests);
+        if (requests.Count is < 1 or > 64)
+        {
+            throw new ArgumentOutOfRangeException(nameof(requests));
+        }
+
+        using var handle = H5File.Open(stream, leaveOpen: true);
+        if (!handle.AttributeExists("schema") ||
+            handle.Attribute("schema").Read<string>() != "eit_app_reconstruction_sequence_result_h5_v1")
+        {
+            throw new InvalidDataException("PyEIDORS sequence result schema is invalid.");
+        }
+
+        var frames = new RealtimeReconstructionResult[requests.Count];
+        for (var index = 0; index < requests.Count; index++)
+        {
+            var path = $"/frames/{index:000000}";
+            if (!handle.LinkExists(path))
+            {
+                throw new InvalidDataException($"PyEIDORS sequence result is missing {path}.");
+            }
+
+            var group = handle.Group(path);
+            var elapsed = group.AttributeExists("elapsed_seconds")
+                ? TimeSpan.FromSeconds(group.Attribute("elapsed_seconds").Read<double>())
+                : backendElapsed / requests.Count;
+            frames[index] = ReadCore(
+                new IndexedHdf5Group(group), string.Empty, requests[index].BlockNumber,
+                elapsed, outputPersisted: false, requireCanonicalMeshIndex);
+        }
+
+        return frames;
+    }
+
     private static RealtimeReconstructionResult ReadCore(
         IndexedHdf5Group file, string fullPath, int blockNumber,
         TimeSpan backendElapsed, bool outputPersisted, bool requireCanonicalMeshIndex)
@@ -45,14 +87,15 @@ public sealed class Hdf5ReconstructionResultReader
                 $"backend result HDF5: {fullPath}");
         }
 
-        var conductivity = ReadDoubleVector(file.Dataset("/conductivity"));
+        var conductivity = ReadComponents(file.Dataset("/conductivity"), out var imaginaryConductivity);
         if (conductivity.Length == 0)
         {
             throw new InvalidDataException(
                 "PyEIDORS result contract violation: /conductivity is empty.");
         }
 
-        var rawConductivity = TryReadDoubleVector(file, "/conductivity_raw");
+        var rawConductivity = TryReadComponents(file,
+            file.LinkExists("/raw_conductivity") ? "/raw_conductivity" : "/conductivity_raw", out var rawImaginary);
         var nodeCoords = ReadDoubleMatrix(file.Dataset("/node_coords"));
         var cellConnectivity = ReadIntMatrix(file.Dataset("/cell_connectivity"));
         var meshIndexMetadata = ReadMeshIndexMetadata(file);
@@ -61,10 +104,10 @@ public sealed class Hdf5ReconstructionResultReader
             cellConnectivity,
             conductivity.Length,
             requireCanonical: requireCanonicalMeshIndex);
-        var measured = TryReadDoubleVector(file, "/measured");
-        var simulated = TryReadDoubleVector(file, "/simulated");
+        var measured = TryReadComponents(file, "/measured", out var measuredImaginary);
+        var simulated = TryReadComponents(file, "/simulated", out var simulatedImaginary);
         var contactJacobian = TryReadContactJacobian(file);
-        var fitSummary = VoltageFitSummary.From(measured, simulated, conductivity);
+        var fitSummary = VoltageFitSummary.From(measured, simulated, conductivity, measuredImaginary, simulatedImaginary);
         var conditionNumber = TryReadDoubleScalar(
             file,
             "/weighted_system_condition_number",
@@ -112,7 +155,13 @@ public sealed class Hdf5ReconstructionResultReader
             ContactJacobianMeasurementSpace: contactJacobian.MeasurementSpace,
             ContactJacobianStatus: contactJacobian.Status,
             ContactJacobianSource: contactJacobian.Source,
-            MeshIndexMetadata: meshIndexMetadata);
+            MeshIndexMetadata: meshIndexMetadata)
+        {
+            ImaginaryAdmittivity = imaginaryConductivity,
+            RawImaginaryAdmittivity = rawImaginary,
+            MeasuredVoltageFitImaginary208 = measuredImaginary,
+            SimulatedVoltageFitImaginary208 = simulatedImaginary
+        };
     }
 
     private static BackendFailureMetadata? TryReadBackendFailure(IndexedHdf5Group file)
@@ -340,8 +389,9 @@ public sealed class Hdf5ReconstructionResultReader
         return stacked;
     }
 
-    private static double[]? TryReadDoubleVector(IndexedHdf5Group file, string datasetPath)
+    private static double[]? TryReadComponents(IndexedHdf5Group file, string datasetPath, out double[]? imaginary)
     {
+        imaginary = null;
         if (!file.LinkExists(datasetPath))
         {
             return null;
@@ -349,12 +399,40 @@ public sealed class Hdf5ReconstructionResultReader
 
         try
         {
-            return ReadDoubleVector(file.Dataset(datasetPath));
+            return ReadComponents(file.Dataset(datasetPath), out imaginary);
         }
         catch
         {
             return null;
         }
+    }
+
+    private static double[] ReadComponents(IH5Dataset dataset, out double[]? imaginary)
+    {
+        imaginary = null;
+        if (dataset.Type.Class != H5DataTypeClass.Compound)
+            return ReadDoubleVector(dataset);
+
+        var members = dataset.Type.Compound.Members;
+        if (members.Length != 2 ||
+            !members.Any(member => member.Name == "r") || !members.Any(member => member.Name == "i") ||
+            members.Any(member => member.Type.Class != H5DataTypeClass.FloatingPoint ||
+                member.Type.Size != members[0].Type.Size))
+            throw new InvalidDataException("复值 HDF5 向量需要浮点实部 r 和虚部 i。");
+
+        if (members[0].Type.Size == sizeof(float))
+        {
+            var values = dataset.Read<Hdf5Complex64[]>();
+            imaginary = Array.ConvertAll(values, value => (double)value.Imaginary);
+            return Array.ConvertAll(values, value => (double)value.Real);
+        }
+        if (members[0].Type.Size == sizeof(double))
+        {
+            var values = dataset.Read<Hdf5Complex128[]>();
+            imaginary = Array.ConvertAll(values, value => value.Imaginary);
+            return Array.ConvertAll(values, value => value.Real);
+        }
+        throw new InvalidDataException("复值 HDF5 向量的浮点精度不受支持。");
     }
 
     private static double? TryReadDoubleScalar(IndexedHdf5Group file, params string[] datasetPaths)
@@ -453,6 +531,8 @@ public sealed class Hdf5ReconstructionResultReader
     private static double[] ReadDoubleVector(IH5Dataset dataset)
     {
         var dimensions = dataset.Space.Dimensions;
+        if (dataset.Type.Class == H5DataTypeClass.FloatingPoint && dataset.Type.Size == sizeof(float))
+            return Array.ConvertAll(dataset.Read<float[]>(), value => (double)value);
         if (TryRead(() => dataset.Read<double[]>(memoryDims: dimensions), out var doubleVector))
         {
             return doubleVector;
@@ -479,6 +559,8 @@ public sealed class Hdf5ReconstructionResultReader
     private static double[,] ReadDoubleMatrix(IH5Dataset dataset)
     {
         var dimensions = dataset.Space.Dimensions;
+        if (dataset.Type.Class == H5DataTypeClass.FloatingPoint && dataset.Type.Size == sizeof(float))
+            return ConvertToDouble(dataset.Read<float[,]>(memoryDims: dimensions));
         if (TryRead(() => dataset.Read<double[,]>(memoryDims: dimensions), out var doubleMatrix))
         {
             return doubleMatrix;
@@ -664,7 +746,7 @@ public sealed class Hdf5ReconstructionResultReader
         public static VoltageFitSummary? From(
             IReadOnlyList<double>? measured,
             IReadOnlyList<double>? simulated,
-            IReadOnlyList<double> conductivity)
+            IReadOnlyList<double> conductivity, double[]? measuredImaginary, double[]? simulatedImaginary)
         {
             if (measured is null ||
                 simulated is null ||
@@ -681,27 +763,27 @@ public sealed class Hdf5ReconstructionResultReader
             var measuredL1 = 0.0;
             var simulatedSquare = 0.0;
             var dot = 0.0;
-            var measuredMean = measured.Average();
+            var measuredMean = new Complex(measured.Average(), measuredImaginary?.Average() ?? 0.0);
             var measuredCenteredSquare = 0.0;
             for (var index = 0; index < measured.Count; index++)
             {
-                var measuredValue = measured[index];
-                var simulatedValue = simulated[index];
-                if (!double.IsFinite(measuredValue) || !double.IsFinite(simulatedValue))
+                var measuredValue = new Complex(measured[index], measuredImaginary?[index] ?? 0.0);
+                var simulatedValue = new Complex(simulated[index], simulatedImaginary?[index] ?? 0.0);
+                if (!Complex.IsFinite(measuredValue) || !Complex.IsFinite(simulatedValue))
                 {
                     return null;
                 }
 
-                var delta = measuredValue - simulatedValue;
+                var delta = (measuredValue - simulatedValue).Magnitude;
                 residualSquare += delta * delta;
-                residualL1 += Math.Abs(delta);
-                residualLinf = Math.Max(residualLinf, Math.Abs(delta));
-                measuredSquare += measuredValue * measuredValue;
-                measuredL1 += Math.Abs(measuredValue);
-                simulatedSquare += simulatedValue * simulatedValue;
-                dot += measuredValue * simulatedValue;
+                residualL1 += delta;
+                residualLinf = Math.Max(residualLinf, delta);
+                measuredSquare += measuredValue.Magnitude * measuredValue.Magnitude;
+                measuredL1 += measuredValue.Magnitude;
+                simulatedSquare += simulatedValue.Magnitude * simulatedValue.Magnitude;
+                dot += (Complex.Conjugate(measuredValue) * simulatedValue).Real;
                 var centered = measuredValue - measuredMean;
-                measuredCenteredSquare += centered * centered;
+                measuredCenteredSquare += centered.Magnitude * centered.Magnitude;
             }
 
             var residualNorm = Math.Sqrt(residualSquare);

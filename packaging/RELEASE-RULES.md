@@ -7,7 +7,7 @@
 
 ## 程序更新的完成要求
 
-1. 完成当前任务中影响程序或打包的修改；应用版本统一维护在 `src/EitHost.App/EitHost.App.csproj`。程序行为更新至少递增补丁版本。
+1. 完成当前任务中影响程序或打包的修改；应用版本统一维护在 `src/EitHost.App/EitHost.App.csproj`。只有用户明确说“升级打包版本号”时才修改版本号；其他功能开发、程序升级和重新打包均沿用当前版本号。
 2. 运行与改动相关的测试和验证。
 3. 在 Windows 项目根目录执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-eithost.ps1`。双击 `package.cmd` 或无参数调用 `scripts/publish-eithost.ps1` 等价。
 4. 脚本从已保存的当前源码构建 Windows x64 自包含版本，执行 HDF5 包级检查，使用事务更新器替换唯一目录中的程序并验证 `Data` 保留，再核对安装后程序版本和运行库。

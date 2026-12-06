@@ -17,6 +17,11 @@ public sealed partial class ExperimentCatalog
 
     private readonly DataRootLayout layout;
     private readonly string connectionString;
+    private readonly string realtimeConnectionString;
+    private readonly object realtimeConnectionGate = new();
+    private int realtimeWriteSessionCount;
+    private readonly object walCheckpointGate = new();
+    private DateTimeOffset lastWalCheckpointAt;
 
     public ExperimentCatalog(DataRootLayout layout)
     {
@@ -27,6 +32,7 @@ public sealed partial class ExperimentCatalog
             DefaultTimeout = 5,
             Pooling = false
         }.ToString();
+        realtimeConnectionString = new SqliteConnectionStringBuilder(connectionString) { Pooling = true }.ToString();
     }
 
     public void Initialize()
@@ -657,28 +663,65 @@ public sealed partial class ExperimentCatalog
     }
 
     public void RecordReconstructionLaneFrame(ReconstructionLaneFrameCatalogRecord frame) =>
-        RecordReconstructionLaneFrameCore(frame, append: false);
+        RecordReconstructionLaneFrames([frame]);
 
-    public void AppendReconstructionLaneFrame(ReconstructionLaneFrameCatalogRecord frame) =>
-        RecordReconstructionLaneFrameCore(frame, append: true);
-
-    private void RecordReconstructionLaneFrameCore(ReconstructionLaneFrameCatalogRecord frame, bool append)
+    public void RecordReconstructionLaneFrames(IReadOnlyList<ReconstructionLaneFrameCatalogRecord> frames)
     {
-        ArgumentNullException.ThrowIfNull(frame);
-        ValidateReconstructionLaneFrame(frame);
-        if (frame.ArtifactPath is not null)
+        ArgumentNullException.ThrowIfNull(frames);
+        if (frames.Count == 0)
         {
-            ValidateRelativeArtifactPath(frame.ArtifactPath);
+            return;
         }
 
+        var first = frames[0];
         using var connection = OpenConnection();
         using var transaction = connection.BeginTransaction(deferred: false);
-        var revision = GetReconstructionRevision(
-            connection,
-            frame.ExperimentRunId,
-            frame.Lane,
-            frame.RevisionId) ?? throw new KeyNotFoundException(
-                $"Reconstruction revision {frame.Lane}/{frame.RevisionId} does not exist.");
+        var revision = GetReconstructionRevision(connection, first.ExperimentRunId, first.Lane, first.RevisionId)
+            ?? throw new KeyNotFoundException($"Reconstruction revision {first.Lane}/{first.RevisionId} does not exist.");
+        if (revision.IsPublished)
+        {
+            throw new InvalidOperationException("Published reconstruction revision frames are immutable.");
+        }
+
+        foreach (var frame in frames)
+        {
+            ValidateReconstructionLaneFrame(frame);
+            if (frame.ArtifactPath is not null)
+            {
+                ValidateRelativeArtifactPath(frame.ArtifactPath);
+            }
+            if (frame.ExperimentRunId != first.ExperimentRunId ||
+                !string.Equals(frame.Lane, first.Lane, StringComparison.Ordinal) ||
+                !string.Equals(frame.RevisionId, first.RevisionId, StringComparison.Ordinal) ||
+                !string.Equals(frame.AlgorithmFingerprint, revision.AlgorithmFingerprint, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException("Batch frames do not match their reconstruction revision.");
+            }
+
+            UpsertReconstructionLaneFrame(connection, frame);
+        }
+
+        RefreshReconstructionRevisionCounts(connection, first.ExperimentRunId,
+            first.Lane, first.RevisionId, frames[^1].ProcessedAt);
+        transaction.Commit();
+    }
+
+    public void AppendReconstructionLaneFrame(ReconstructionLaneFrameCatalogRecord frame) =>
+        AppendReconstructionLaneFrames([frame]);
+
+    public void AppendReconstructionLaneFrames(IReadOnlyList<ReconstructionLaneFrameCatalogRecord> frames)
+    {
+        ArgumentNullException.ThrowIfNull(frames);
+        if (frames.Count == 0)
+        {
+            return;
+        }
+
+        var first = frames[0];
+        using var connection = OpenConnection();
+        using var transaction = connection.BeginTransaction(deferred: false);
+        var revision = GetReconstructionRevision(connection, first.ExperimentRunId, first.Lane, first.RevisionId)
+            ?? throw new KeyNotFoundException($"Reconstruction revision {first.Lane}/{first.RevisionId} does not exist.");
         if (revision.IsPublished)
         {
             throw new InvalidOperationException("Published reconstruction revision frames are immutable.");
@@ -686,36 +729,137 @@ public sealed partial class ExperimentCatalog
 
         if (!string.Equals(
                 revision.AlgorithmFingerprint,
-                frame.AlgorithmFingerprint,
+                first.AlgorithmFingerprint,
                 StringComparison.Ordinal))
         {
             throw new InvalidDataException("Frame algorithm fingerprint does not match its revision.");
         }
 
-        if (append)
+        var nextSequence = ReadMaxLaneSequence(connection, first.ExperimentRunId, first.Lane, first.RevisionId);
+        var accepted = new List<ReconstructionLaneFrameCatalogRecord>(frames.Count);
+        var seenBlocks = new HashSet<int>();
+        var reconstructed = 0;
+        var neutral = 0;
+        var excluded = 0;
+        foreach (var frame in frames)
         {
-            using var sequence = connection.CreateCommand();
-            sequence.CommandText =
-                """
-                SELECT CASE WHEN EXISTS(
-                    SELECT 1 FROM reconstruction_lane_frames
-                    WHERE experiment_run_id = $run AND lane = $lane AND revision_id = $revision
-                      AND source_block_number = $block)
-                THEN NULL ELSE COALESCE((
-                    SELECT sequence_number FROM reconstruction_lane_frames
-                    WHERE experiment_run_id = $run AND lane = $lane AND revision_id = $revision
-                    ORDER BY sequence_number DESC LIMIT 1), 0) + 1 END;
-                """;
-            sequence.Parameters.AddWithValue("$run", frame.ExperimentRunId.ToString("D"));
-            sequence.Parameters.AddWithValue("$lane", frame.Lane);
-            sequence.Parameters.AddWithValue("$revision", frame.RevisionId);
-            sequence.Parameters.AddWithValue("$block", frame.SourceBlockNumber);
-            var next = sequence.ExecuteScalar();
-            if (next is null or DBNull)
-                return;
-            frame = frame with { SequenceNumber = checked(Convert.ToInt32(next)) };
+            ValidateReconstructionLaneFrame(frame);
+            if (frame.ArtifactPath is not null)
+            {
+                ValidateRelativeArtifactPath(frame.ArtifactPath);
+            }
+
+            if (frame.ExperimentRunId != first.ExperimentRunId ||
+                !string.Equals(frame.Lane, first.Lane, StringComparison.Ordinal) ||
+                !string.Equals(frame.RevisionId, first.RevisionId, StringComparison.Ordinal) ||
+                !string.Equals(frame.AlgorithmFingerprint, first.AlgorithmFingerprint, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException("Batch frames do not match their reconstruction revision.");
+            }
+
+            // The first record for a source block wins; later duplicates keep the
+            // retained presentation and do not consume a sequence or a count.
+            if (!seenBlocks.Add(frame.SourceBlockNumber) ||
+                LaneFrameExists(connection, frame))
+            {
+                continue;
+            }
+
+            checked
+            {
+                nextSequence++;
+            }
+
+            accepted.Add(frame with { SequenceNumber = checked((int)nextSequence) });
+            if (frame.Outcome == ReconstructionFrameOutcome.Reconstructed)
+            {
+                reconstructed++;
+            }
+            else if (frame.Outcome == ReconstructionFrameOutcome.Neutral)
+            {
+                neutral++;
+            }
+            else if (frame.Outcome is ReconstructionFrameOutcome.ExcludedNoReference or
+                ReconstructionFrameOutcome.ExcludedInvalid or ReconstructionFrameOutcome.ExcludedDiscontinuity)
+            {
+                excluded++;
+            }
         }
 
+        if (accepted.Count == 0)
+        {
+            transaction.Commit();
+            return;
+        }
+
+        foreach (var frame in accepted)
+        {
+            UpsertReconstructionLaneFrame(connection, frame);
+        }
+
+        ExecuteNonQuery(connection,
+            """
+            UPDATE reconstruction_revisions
+            SET terminal_outcome_count = terminal_outcome_count + $terminal,
+                reconstructed_count = reconstructed_count + $reconstructed,
+                neutral_count = neutral_count + $neutral,
+                excluded_count = excluded_count + $excluded,
+                updated_at_utc = $updated
+            WHERE experiment_run_id = $run AND lane = $lane AND revision_id = $revision;
+            """,
+            ("$terminal", accepted.Count),
+            ("$reconstructed", reconstructed),
+            ("$neutral", neutral),
+            ("$excluded", excluded),
+            ("$updated", Format(accepted[^1].ProcessedAt)),
+            ("$run", first.ExperimentRunId.ToString("D")),
+            ("$lane", first.Lane),
+            ("$revision", first.RevisionId));
+        transaction.Commit();
+    }
+
+    private static long ReadMaxLaneSequence(
+        SqliteConnection connection,
+        Guid experimentRunId,
+        string lane,
+        string revisionId)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT COALESCE(MAX(sequence_number), 0)
+            FROM reconstruction_lane_frames
+            WHERE experiment_run_id = $run AND lane = $lane AND revision_id = $revision;
+            """;
+        command.Parameters.AddWithValue("$run", experimentRunId.ToString("D"));
+        command.Parameters.AddWithValue("$lane", lane);
+        command.Parameters.AddWithValue("$revision", revisionId);
+        return Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture);
+    }
+
+    private static bool LaneFrameExists(
+        SqliteConnection connection,
+        ReconstructionLaneFrameCatalogRecord frame)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT EXISTS(
+                SELECT 1 FROM reconstruction_lane_frames
+                WHERE experiment_run_id = $run AND lane = $lane AND revision_id = $revision
+                  AND source_block_number = $block);
+            """;
+        command.Parameters.AddWithValue("$run", frame.ExperimentRunId.ToString("D"));
+        command.Parameters.AddWithValue("$lane", frame.Lane);
+        command.Parameters.AddWithValue("$revision", frame.RevisionId);
+        command.Parameters.AddWithValue("$block", frame.SourceBlockNumber);
+        return Convert.ToInt32(command.ExecuteScalar(), CultureInfo.InvariantCulture) != 0;
+    }
+
+    private static void UpsertReconstructionLaneFrame(
+        SqliteConnection connection,
+        ReconstructionLaneFrameCatalogRecord frame)
+    {
         ExecuteNonQuery(
             connection,
             """
@@ -767,31 +911,6 @@ public sealed partial class ExperimentCatalog
             ("$source_start_sample_index", frame.SourceStartSampleIndex),
             ("$source_end_sample_index", frame.SourceEndSampleIndex),
             ("$result_hash", frame.ResultHash));
-        if (append)
-        {
-            ExecuteNonQuery(connection,
-                """
-                UPDATE reconstruction_revisions
-                SET terminal_outcome_count = terminal_outcome_count + 1,
-                    reconstructed_count = reconstructed_count + $reconstructed,
-                    neutral_count = neutral_count + $neutral,
-                    excluded_count = excluded_count + $excluded,
-                    updated_at_utc = $updated
-                WHERE experiment_run_id = $run AND lane = $lane AND revision_id = $revision;
-                """,
-                ("$reconstructed", frame.Outcome == ReconstructionFrameOutcome.Reconstructed ? 1 : 0),
-                ("$neutral", frame.Outcome == ReconstructionFrameOutcome.Neutral ? 1 : 0),
-                ("$excluded", frame.Outcome is ReconstructionFrameOutcome.ExcludedNoReference or
-                    ReconstructionFrameOutcome.ExcludedInvalid or ReconstructionFrameOutcome.ExcludedDiscontinuity ? 1 : 0),
-                ("$updated", Format(frame.ProcessedAt)),
-                ("$run", frame.ExperimentRunId.ToString("D")), ("$lane", frame.Lane), ("$revision", frame.RevisionId));
-        }
-        else
-        {
-            RefreshReconstructionRevisionCounts(connection, frame.ExperimentRunId,
-                frame.Lane, frame.RevisionId, frame.ProcessedAt);
-        }
-        transaction.Commit();
     }
 
     public IReadOnlyList<ReconstructionLaneFrameCatalogRecord> ListReconstructionLaneFrames(
@@ -864,6 +983,32 @@ public sealed partial class ExperimentCatalog
         ArgumentNullException.ThrowIfNull(evidence);
         ValidateRealtimeRoiEvidence(evidence);
         using var connection = OpenConnection();
+        UpsertRealtimeRoiEvidence(connection, evidence);
+    }
+
+    public void RecordRealtimeRoiEvidence(IReadOnlyList<RealtimeRoiEvidenceCatalogRecord> evidences)
+    {
+        ArgumentNullException.ThrowIfNull(evidences);
+        if (evidences.Count == 0)
+        {
+            return;
+        }
+
+        using var connection = OpenConnection();
+        using var transaction = connection.BeginTransaction(deferred: false);
+        foreach (var evidence in evidences)
+        {
+            ValidateRealtimeRoiEvidence(evidence);
+            UpsertRealtimeRoiEvidence(connection, evidence);
+        }
+
+        transaction.Commit();
+    }
+
+    private static void UpsertRealtimeRoiEvidence(
+        SqliteConnection connection,
+        RealtimeRoiEvidenceCatalogRecord evidence)
+    {
         ExecuteNonQuery(
             connection,
             """
@@ -1532,13 +1677,19 @@ public sealed partial class ExperimentCatalog
 
     public void RecordDemodulatedBlock(
         ProcessingBlockCatalogRecord block,
-        DerivedArtifactCatalogRecord? artifact = null)
+        DerivedArtifactCatalogRecord? artifact = null,
+        DerivedArtifactCatalogRecord? diagnostics = null)
     {
         ArgumentNullException.ThrowIfNull(block);
         ValidateProcessingBlock(block);
         if (artifact is not null)
         {
             ValidateDerivedArtifact(block.ExperimentRunId, block.BlockNumber, artifact);
+        }
+
+        if (diagnostics is not null)
+        {
+            ValidateDerivedArtifact(block.ExperimentRunId, block.BlockNumber, diagnostics);
         }
 
         using var connection = OpenConnection();
@@ -1582,6 +1733,11 @@ public sealed partial class ExperimentCatalog
         if (artifact is not null)
         {
             UpsertDerivedArtifact(connection, artifact);
+        }
+
+        if (diagnostics is not null)
+        {
+            UpsertDerivedArtifact(connection, diagnostics);
         }
 
         transaction.Commit();
@@ -1701,6 +1857,45 @@ public sealed partial class ExperimentCatalog
         return blocks;
     }
 
+    public IReadOnlyList<ProcessingBlockCatalogRecord> ListReplayIndexProcessingBlocks(
+        Guid experimentRunId,
+        string lane,
+        string revisionId)
+    {
+        ValidateLaneIdentity(lane, revisionId);
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT experiment_run_id, block_number, source_start_sample_index,
+                   source_end_sample_index, acquired_at_utc, demod_processed_at_utc,
+                   demod_status, failure_message, reconstruction_processed_at_utc,
+                   reconstruction_status, quality_weight, accepted_frames, rejected_frames
+            FROM processing_blocks
+            WHERE experiment_run_id = $experiment_run_id
+              AND block_number IN (
+                  SELECT source_block_number FROM reconstruction_lane_frames
+                  WHERE experiment_run_id = $experiment_run_id
+                    AND lane = $lane AND revision_id = $revision_id
+                  UNION
+                  SELECT source_block_number FROM realtime_roi_evidence
+                  WHERE $lane = 'live' AND experiment_run_id = $experiment_run_id
+                    AND revision_id = $revision_id)
+            ORDER BY source_start_sample_index, block_number;
+            """;
+        command.Parameters.AddWithValue("$experiment_run_id", experimentRunId.ToString("D"));
+        command.Parameters.AddWithValue("$lane", lane);
+        command.Parameters.AddWithValue("$revision_id", revisionId);
+        using var reader = command.ExecuteReader();
+        var blocks = new List<ProcessingBlockCatalogRecord>();
+        while (reader.Read())
+        {
+            blocks.Add(ReadProcessingBlock(reader));
+        }
+
+        return blocks;
+    }
+
     public ProcessingBlockCatalogRecord? GetProcessingBlock(Guid experimentRunId, int blockNumber)
     {
         using var connection = OpenConnection();
@@ -1785,6 +1980,23 @@ public sealed partial class ExperimentCatalog
         }
 
         return (run, block, artifacts);
+    }
+
+    public DerivedArtifactCatalogRecord? FindLatestDerivedArtifact(Guid experimentRunId, string kind)
+    {
+        using var connection = OpenConnection();
+        using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT experiment_run_id, block_number, kind, artifact_path, dataset_path, created_at_utc
+            FROM derived_artifacts
+            WHERE experiment_run_id = $run AND kind = $kind
+            ORDER BY block_number DESC LIMIT 1;
+            """;
+        command.Parameters.AddWithValue("$run", experimentRunId.ToString("D"));
+        command.Parameters.AddWithValue("$kind", kind);
+        using var reader = command.ExecuteReader();
+        return reader.Read() ? ReadDerivedArtifact(reader) : null;
     }
 
     public IReadOnlyList<DerivedArtifactCatalogRecord> ListDerivedArtifacts(Guid experimentRunId)
@@ -2729,18 +2941,126 @@ public sealed partial class ExperimentCatalog
             Parse(reader.GetString(5)));
     }
 
+    /// <summary>
+    /// Keeps WAL attached during a realtime writer's lifetime. Individual operations
+    /// still own their connections and transactions, with the existing durability
+    /// settings. Without this lease every last close checkpoints and deletes WAL.
+    /// The owner must dispose it after its accepted persistence work has drained.
+    /// </summary>
+    public IDisposable OpenRealtimeWriteSession()
+    {
+        lock (realtimeConnectionGate)
+        {
+            realtimeWriteSessionCount++;
+        }
+        SqliteConnection? connection = null;
+        try
+        {
+            connection = OpenConnection();
+            // Open alone does not attach SQLite's pager to WAL. Finish one schema
+            // read, leaving neither a reader nor a transaction open between writes.
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT COUNT(*) FROM sqlite_schema;";
+            _ = command.ExecuteScalar();
+            var session = new RealtimeWriteSession(this, connection);
+            connection = null; // Ownership moves to the session until all accepted writes drain.
+            return session;
+        }
+        catch
+        {
+            ReleaseRealtimeWriteSession(null);
+            throw;
+        }
+        finally
+        {
+            connection?.Dispose();
+        }
+    }
+
+    private void ReleaseRealtimeWriteSession(SqliteConnection? connection)
+    {
+        connection?.Dispose();
+        lock (realtimeConnectionGate)
+        {
+            if (--realtimeWriteSessionCount == 0)
+            {
+                // Release idle native handles and page caches when the last writer drains.
+                // Subsequent ordinary operations use non-pooled connections again.
+                using var poolKey = new SqliteConnection(realtimeConnectionString);
+                SqliteConnection.ClearPool(poolKey);
+            }
+        }
+    }
+
+    private sealed class RealtimeWriteSession(ExperimentCatalog owner, SqliteConnection connection) : IDisposable
+    {
+        private int disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                owner.ReleaseRealtimeWriteSession(connection);
+            }
+        }
+    }
+
     private SqliteConnection OpenConnection()
     {
-        var connection = new SqliteConnection(connectionString);
-        connection.Open();
+        SqliteConnection connection;
+        lock (realtimeConnectionGate)
+        {
+            connection = new SqliteConnection(realtimeWriteSessionCount > 0
+                ? realtimeConnectionString : connectionString);
+            connection.Open();
+        }
         using var command = connection.CreateCommand();
         command.CommandText =
             """
             PRAGMA foreign_keys=ON;
             PRAGMA busy_timeout=5000;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA temp_store=MEMORY;
+            PRAGMA cache_size=-65536;
             """;
         command.ExecuteNonQuery();
         return connection;
+    }
+
+    public void CheckpointWalIfDue(DateTimeOffset now)
+    {
+        lock (walCheckpointGate)
+        {
+            if (now - lastWalCheckpointAt < TimeSpan.FromSeconds(5))
+            {
+                return;
+            }
+
+            lastWalCheckpointAt = now;
+            _ = CheckpointWal();
+        }
+    }
+
+    public WalCheckpointResult CheckpointWal(bool truncate = false)
+    {
+        lock (walCheckpointGate)
+        {
+            using var connection = OpenConnection();
+            using var command = connection.CreateCommand();
+            command.CommandText = truncate
+                ? "PRAGMA wal_checkpoint(TRUNCATE);"
+                : "PRAGMA wal_checkpoint(PASSIVE);";
+            using var reader = command.ExecuteReader();
+            if (!reader.Read())
+            {
+                throw new IOException("Catalog WAL checkpoint returned no result.");
+            }
+    
+            return new WalCheckpointResult(
+                reader.GetInt32(0) != 0,
+                Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture),
+                Convert.ToInt64(reader.GetValue(2), CultureInfo.InvariantCulture));
+        }
     }
 
     private static int ReadUserVersion(SqliteConnection connection)
@@ -2808,6 +3128,11 @@ public sealed partial class ExperimentCatalog
         return DateTimeOffset.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind);
     }
 }
+
+public sealed record WalCheckpointResult(
+    bool Busy,
+    long LogPages,
+    long CheckpointedPages);
 
 public sealed record ExperimentRunRecord(
     Guid ExperimentRunId,

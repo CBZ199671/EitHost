@@ -55,15 +55,23 @@ internal sealed class RealtimePreviewController
 
     internal void RequestFlush() => workspace.RealtimePreviewPump.RequestFlush();
 
-    internal void Clear(string? setLabel = null)
+    internal void PublishPseudo3d(Pseudo3dVisualizationPresentation presentation)
+    {
+        stateStore.PublishPseudo3d(presentation);
+        RequestFlush();
+    }
+
+    internal void Clear(string? setLabel = null, Guid? nextRunId = null)
     {
         stateStore.Clear(
             setLabel,
-            string.IsNullOrWhiteSpace(setLabel) || callbacks.IsDisplayedSet(setLabel));
+            string.IsNullOrWhiteSpace(setLabel) || callbacks.IsDisplayedSet(setLabel),
+            nextRunId);
     }
 
     internal void ResetPresentation()
     {
+        workspace.RealtimePreviewPresenter.ClearRoi();
         workspace.RealtimeRawWaveStats = "等待采集数据";
         workspace.RealtimeRawYAxisTicks = [];
         workspace.RealtimeDemodStats = "等待解调数据";
@@ -191,12 +199,12 @@ internal sealed class RealtimePreviewController
                 : "正式参考";
         var stats =
             $"{referenceKind} e{state.ReferenceEpoch} 已启用 · 中性基线 ΔV=0 · 等待新参考后的首个目标块";
-        QueueNeutralImage(
+        PostNeutralImage(
             setLabel,
             state,
             state.LatestContactResult,
-            stats,
-            $"重构状态：等待参考 e{state.ReferenceEpoch} 后的首个目标");
+            new RealtimeNeutralImagePresentation(stats, $"重构状态：等待参考 e{state.ReferenceEpoch} 后的首个目标",
+                "参考已建立 · 等待目标帧"));
     }
 
     internal void QueueNeutralImage(
@@ -205,6 +213,10 @@ internal sealed class RealtimePreviewController
         ElectrodeContactDiagnosticResult? contactResult,
         string stats,
         string activity)
+        => PostNeutralImage(setLabel, state, contactResult, new RealtimeNeutralImagePresentation(stats, activity));
+
+    private void PostNeutralImage(string setLabel, RealtimeRunState state,
+        ElectrodeContactDiagnosticResult? contactResult, RealtimeNeutralImagePresentation neutral)
     {
         state.ImageRasterCache.ResetColorScale();
         if (state.VisualizationWorker?.TryPost(new RealtimeVisualizationWorkItem(
@@ -219,7 +231,7 @@ internal sealed class RealtimePreviewController
                 RenderImage: true,
                 state.ReferenceEpoch,
                 state.DynamicKalmanGeneration,
-                NeutralPresentation: new RealtimeNeutralImagePresentation(stats, activity),
+                NeutralPresentation: neutral,
                 NonReplaceable: true)) != true)
         {
             callbacks.AddDiagnostic($"{setLabel} neutral visualization request rejected");
@@ -444,7 +456,8 @@ internal sealed class RealtimePreviewController
         var red = result.States.Count(item => item == ElectrodeContactState.Red);
         var darkRed = result.States.Count(item => item == ElectrodeContactState.DarkRed);
         var stats = $"启动电极诊断 · block {blockNumber} · 无 qc_ref/v_ref · 仅诊断、未重构 · 红 {red} · 黄 {yellow} · 深红 {darkRed}";
-        PublishImage(setLabel, new RealtimeImagePreviewSnapshot(image, stats, LowConfidence: false), null);
+        PublishImage(setLabel, new RealtimeImagePreviewSnapshot(image, stats, LowConfidence: false,
+            Notice: "电极诊断 · 正在建立参考"), null);
     }
 
     internal RealtimePreviewUiUpdate CreateDisplayUpdate(string? setLabel)
@@ -511,9 +524,12 @@ internal sealed class RealtimePreviewController
         var imagePolarity = VisualizationRenderer.NormalizeRealtimeImagePolarity(callbacks.ImagePolarity());
         var imageGain = Math.Clamp(callbacks.ImageGain(), 0.1, 5.0);
         VisualizationRenderer.RealtimeRenderedImage? rendered = null;
+        var components = renderNeutral ? null : state.ImageRasterCache.CreateComponentImages(
+            result, imagePolarity, imageGain, item.ContactResult?.States, ImageRenderPixelSize);
+        var selectedComponent = components?.Get(workspace.RealtimeImageComponents.WantsImaginary(components.DefaultImaginary));
         var image = renderNeutral
             ? state.ImageRasterCache.RenderNeutral(item.ContactResult?.States, ImageRenderPixelSize)
-            : (rendered = state.ImageRasterCache.RenderWithPresentation(
+            : selectedComponent?.Bitmap.Value ?? (rendered = state.ImageRasterCache.RenderWithPresentation(
                 result,
                 imagePolarity,
                 imageGain,
@@ -566,7 +582,8 @@ internal sealed class RealtimePreviewController
         else
         {
             var scaleLabel = ReconstructionScale.ToDisplayLabel(result.ReconstructionScaleStatus);
-            stats = $"block {result.BlockNumber} · {config.ReconstructionRoute} · {scaleLabel} {result.MinConductivity:F4} ~ {result.MaxConductivity:F4} · backend {result.BackendElapsed.TotalMilliseconds:F0} ms · render {renderMilliseconds:F0} ms{contactSuffix}";
+            var ranges = RealtimeVisualizationProjection.FormatImageRange(result);
+            stats = $"block {result.BlockNumber} · {config.ReconstructionRoute} · {scaleLabel} {ranges} · backend {result.BackendElapsed.TotalMilliseconds:F0} ms · render {renderMilliseconds:F0} ms{contactSuffix}";
         }
 
         if (config.EnableDynamicKalman && !renderNeutral)
@@ -594,7 +611,8 @@ internal sealed class RealtimePreviewController
             : null;
         _ = PublishImageIfCurrent(
             config.SetLabel,
-            new RealtimeImagePreviewSnapshot(image, stats, lowConfidence, liveCommit),
+            new RealtimeImagePreviewSnapshot(image, stats, lowConfidence, liveCommit, components,
+                renderNeutral ? "中性基线 · 尚未检出可信变化" : null),
             ComposeImagingSummary(config.SetLabel, state),
             state,
             item);
@@ -626,7 +644,7 @@ internal sealed class RealtimePreviewController
                     stateStore.PublishImage(
                         setLabel,
                         displayed,
-                        new RealtimeImagePreviewSnapshot(neutralImage, neutral.Stats, LowConfidence: false),
+                        new RealtimeImagePreviewSnapshot(neutralImage, neutral.Stats, LowConfidence: false, Notice: neutral.Notice),
                         null);
                     stateStore.PublishReconstructionActivity(setLabel, displayed, neutral.Activity);
                 }))

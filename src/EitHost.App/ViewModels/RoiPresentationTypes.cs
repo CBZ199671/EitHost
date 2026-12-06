@@ -48,11 +48,6 @@ internal sealed record ReplayRoiCalculationResult(
     List<RoiCurvePoint> Series,
     IReadOnlyList<FixedRoiTemporalSample> FixedSamples);
 
-internal sealed record FixedRoiTemporalExportSource(
-    string SetLabel,
-    string Source,
-    IReadOnlyList<FixedRoiTemporalAnalysis> Analyses);
-
 internal sealed record RoiSelectionSnapshot(
     int Revision,
     string Mode,

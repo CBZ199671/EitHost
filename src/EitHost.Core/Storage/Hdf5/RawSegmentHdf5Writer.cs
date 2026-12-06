@@ -11,16 +11,16 @@ public sealed class RawSegmentHdf5Writer
     public void Write(string filePath, RawSegmentData segment)
     {
         ArgumentNullException.ThrowIfNull(segment);
-        WriteCore(filePath, segment);
+        WriteCore(filePath, segment, segment.CreateAdcDataset());
     }
 
     public void Write(string filePath, InterleavedRawSegmentData segment)
     {
         ArgumentNullException.ThrowIfNull(segment);
-        WriteCore(filePath, segment);
+        WriteCore(filePath, segment, segment.CreateAdcDataset());
     }
 
-    private static void WriteCore(string filePath, IRawSegmentWriteData segment)
+    private static void WriteCore(string filePath, IRawSegmentMetadata segment, object adcDataset)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
 
@@ -35,7 +35,7 @@ public sealed class RawSegmentHdf5Writer
         {
             ["raw"] = new H5Group
             {
-                ["adc_counts"] = segment.CreateAdcDataset()
+                ["adc_counts"] = adcDataset
             },
             ["metadata"] = CreateMetadataGroup(segment)
         };
@@ -52,7 +52,7 @@ public sealed class RawSegmentHdf5Writer
         }
     }
 
-    internal static H5Group CreateMetadataGroup(IRawSegmentWriteData segment)
+    internal static H5Group CreateMetadataGroup(IRawSegmentMetadata segment)
     {
         var metadata = new H5Group
         {
@@ -77,7 +77,7 @@ public sealed class RawSegmentHdf5Writer
         return metadata;
     }
 
-    private static H5Group CreateRunGroup(IRawSegmentWriteData segment)
+    private static H5Group CreateRunGroup(IRawSegmentMetadata segment)
     {
         return new H5Group
         {
@@ -93,7 +93,7 @@ public sealed class RawSegmentHdf5Writer
         };
     }
 
-    private static H5Group CreateDeviceGroup(IRawSegmentWriteData segment)
+    private static H5Group CreateDeviceGroup(IRawSegmentMetadata segment)
     {
         var device = segment.Device;
         return new H5Group
@@ -115,7 +115,7 @@ public sealed class RawSegmentHdf5Writer
         };
     }
 
-    private static H5Group CreateExcitationGroup(IRawSegmentWriteData segment)
+    private static H5Group CreateExcitationGroup(IRawSegmentMetadata segment)
     {
         var dac = segment.Excitation.Dac;
         var excitation = segment.Excitation.Excitation;
@@ -156,7 +156,7 @@ public sealed class RawSegmentHdf5Writer
         return group;
     }
 
-    private static H5Group CreateAcquisitionGroup(IRawSegmentWriteData segment)
+    private static H5Group CreateAcquisitionGroup(IRawSegmentMetadata segment)
     {
         var acquisition = segment.Acquisition;
         var group = new H5Group
@@ -197,7 +197,7 @@ public sealed class RawSegmentHdf5Writer
     }
 }
 
-internal interface IRawSegmentWriteData
+internal interface IRawSegmentMetadata
 {
     Guid ExperimentRunId { get; }
     Guid SessionId { get; }
@@ -212,10 +212,10 @@ internal interface IRawSegmentWriteData
     IReadOnlyList<RawAcquisitionDiscontinuityEvent> Discontinuities { get; }
     int SampleRows { get; }
     int ChannelCount { get; }
-    object CreateAdcDataset();
+
 }
 
-public sealed record RawSegmentData : IRawSegmentWriteData
+public sealed record RawSegmentData : IRawSegmentMetadata
 {
     public RawSegmentData(
         Guid experimentRunId,
@@ -320,14 +320,14 @@ public sealed record RawSegmentData : IRawSegmentWriteData
 
     public IReadOnlyList<RawAcquisitionDiscontinuityEvent> Discontinuities { get; }
 
-    int IRawSegmentWriteData.SampleRows => AdcCounts.GetLength(0);
+    int IRawSegmentMetadata.SampleRows => AdcCounts.GetLength(0);
 
-    int IRawSegmentWriteData.ChannelCount => AdcCounts.GetLength(1);
+    int IRawSegmentMetadata.ChannelCount => AdcCounts.GetLength(1);
 
-    object IRawSegmentWriteData.CreateAdcDataset() => Hdf5StoragePolicy.Numeric(AdcCounts);
+    internal object CreateAdcDataset() => Hdf5StoragePolicy.Numeric(AdcCounts);
 }
 
-public sealed record InterleavedRawSegmentData : IRawSegmentWriteData
+public sealed record InterleavedRawSegmentData : IRawSegmentMetadata
 {
     public InterleavedRawSegmentData(
         Guid experimentRunId,
@@ -402,7 +402,7 @@ public sealed record InterleavedRawSegmentData : IRawSegmentWriteData
     public RawSegmentDemodulationMetadata? Demodulation { get; }
     public IReadOnlyList<RawAcquisitionDiscontinuityEvent> Discontinuities { get; }
 
-    object IRawSegmentWriteData.CreateAdcDataset() =>
+    internal object CreateAdcDataset() =>
         Hdf5StoragePolicy.Numeric(InterleavedValues, SampleRows, ChannelCount);
 }
 

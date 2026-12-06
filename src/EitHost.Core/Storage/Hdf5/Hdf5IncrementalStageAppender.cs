@@ -109,12 +109,35 @@ internal static class Hdf5IncrementalStageAppender
         string destinationPath,
         H5File stageContent,
         string stage,
+        string blockRoot = "") =>
+        Append(destinationPath, [(stageContent, stage)], blockRoot);
+
+    /// <summary>
+    /// Appends several stage payloads during a single read-write open. Stage order is
+    /// preserved exactly as if <see cref="Append(string, H5File, string, string)"/> had
+    /// been called once per stage: each payload replaces its owned paths, refreshes the
+    /// shared run metadata it carries, and gets its own completion marker. The write
+    /// amplification is reduced by flushing all payloads once before publishing any
+    /// marker and flushing once more after all markers, instead of two flushes per stage.
+    /// </summary>
+    public static void Append(
+        string destinationPath,
+        IReadOnlyList<(H5File StageContent, string Stage)> stages,
         string blockRoot = "")
     {
-        ArgumentNullException.ThrowIfNull(stageContent);
-        if (!StageOwnedPaths.TryGetValue(stage, out var ownedPaths))
+        ArgumentNullException.ThrowIfNull(stages);
+        if (stages.Count == 0)
         {
-            throw new ArgumentOutOfRangeException(nameof(stage), stage, "Unknown derived stage.");
+            throw new ArgumentException("At least one derived stage is required.", nameof(stages));
+        }
+
+        foreach (var (stageContent, stage) in stages)
+        {
+            ArgumentNullException.ThrowIfNull(stageContent);
+            if (!StageOwnedPaths.ContainsKey(stage))
+            {
+                throw new ArgumentOutOfRangeException(nameof(stages), stage, "Unknown derived stage.");
+            }
         }
 
         var destination = OpenFileWithStrongClose(
@@ -122,6 +145,7 @@ internal static class Hdf5IncrementalStageAppender
             $"open derived artifact '{destinationPath}' read-write",
             leaseProbePath: destinationPath,
             leaseProbeAccess: FileAccess.ReadWrite);
+        Interlocked.Increment(ref appendFileOpenCount);
         using var nativeCall = Hdf5NativeCallGate.Enter();
         Exception? primaryException = null;
         try
@@ -132,60 +156,34 @@ internal static class Hdf5IncrementalStageAppender
             EnsureGroup(destination, Prefix(normalizedRoot, "/metadata/run"));
             EnsureGroup(destination, Prefix(normalizedRoot, "/metadata/stages"));
 
-            DeleteIfPresent(destination, Prefix(normalizedRoot, $"/metadata/stages/{stage}"));
-            foreach (var path in ownedPaths)
+            // Shared run metadata has last-present-value semantics. Merge it in memory
+            // instead of deleting/recreating the same eight datasets for every stage.
+            var commonRun = new H5Group();
+            foreach (var (stageContent, stage) in stages)
             {
-                DeleteIfPresent(destination, Prefix(normalizedRoot, path));
-            }
-
-            foreach (var path in ownedPaths.Where(path => !path.StartsWith("/metadata/", StringComparison.Ordinal)))
-            {
-                var name = path[1..];
-                if (stageContent.TryGetValue(name, out var value) && value is H5Group group)
+                WriteStagePayload(destination, normalizedRoot, stageContent, stage);
+                var run = RequireGroup(RequireGroup(stageContent, "metadata"), "run");
+                foreach (var name in CommonRunUpdates)
                 {
-                    var targetGroupPath = Prefix(normalizedRoot, path);
-                    EnsureGroup(destination, targetGroupPath);
-                    WriteGroupChildren(destination, targetGroupPath, group);
+                    if (run.TryGetValue(name, out var value))
+                    {
+                        commonRun[name] = value;
+                    }
                 }
             }
 
-            var metadata = RequireGroup(stageContent, "metadata");
-            var run = RequireGroup(metadata, "run");
-            foreach (var name in CommonRunUpdates)
+            foreach (var (name, value) in commonRun)
             {
-                ReplaceValueIfPresent(
-                    destination,
-                    Prefix(normalizedRoot, "/metadata/run"),
-                    run,
-                    name);
+                ReplaceValue(destination, Prefix(normalizedRoot, $"/metadata/run/{name}"), value);
             }
 
-            if (string.Equals(stage, "reconstruction", StringComparison.Ordinal))
+            Flush(destination, "flush derived stage payloads");
+            foreach (var (_, stage) in stages)
             {
-                foreach (var name in ReconstructionRunUpdates)
-                {
-                    ReplaceValueIfPresent(
-                        destination,
-                        Prefix(normalizedRoot, "/metadata/run"),
-                        run,
-                        name);
-                }
-
-                if (metadata.TryGetValue("reconstruction_json", out var reconstructionJson))
-                {
-                    ReplaceValue(
-                        destination,
-                        Prefix(normalizedRoot, "/metadata/reconstruction_json"),
-                        reconstructionJson);
-                }
+                WriteDataset(destination, Prefix(normalizedRoot, $"/metadata/stages/{stage}/complete"), 1);
             }
 
-            var stages = RequireGroup(metadata, "stages");
-            var stageGroup = RequireGroup(stages, stage);
-            var stagePath = Prefix(normalizedRoot, $"/metadata/stages/{stage}");
-            EnsureGroup(destination, stagePath);
-            WriteGroupChildren(destination, stagePath, stageGroup);
-            PublishCompletionMarker(destination, stage, normalizedRoot);
+            Flush(destination, "flush derived stage completion markers");
         }
         catch (Exception ex)
         {
@@ -196,9 +194,76 @@ internal static class Hdf5IncrementalStageAppender
         {
             CloseFileChecked(
                 destination,
-                $"close derived artifact '{destinationPath}' after stage '{stage}'",
+                $"close derived artifact '{destinationPath}' after {stages.Count} stage(s): " +
+                string.Join(", ", stages.Select(item => item.Stage)),
                 primaryException);
         }
+    }
+
+    internal static long AppendFileOpenCount => Interlocked.Read(ref appendFileOpenCount);
+
+    internal static long AppendFlushCount => Interlocked.Read(ref appendFlushCount);
+
+    private static long appendFileOpenCount;
+    private static long appendFlushCount;
+
+    private static void Flush(long file, string operation)
+    {
+        EnsureSuccess(H5F.flush(file, H5F.scope_t.GLOBAL), operation);
+        Interlocked.Increment(ref appendFlushCount);
+    }
+
+    private static void WriteStagePayload(
+        long file,
+        string normalizedRoot,
+        H5File stageContent,
+        string stage)
+    {
+        var ownedPaths = StageOwnedPaths[stage];
+        DeleteIfPresent(file, Prefix(normalizedRoot, $"/metadata/stages/{stage}"));
+        foreach (var path in ownedPaths)
+        {
+            DeleteIfPresent(file, Prefix(normalizedRoot, path));
+        }
+
+        foreach (var path in ownedPaths.Where(path => !path.StartsWith("/metadata/", StringComparison.Ordinal)))
+        {
+            var name = path[1..];
+            if (stageContent.TryGetValue(name, out var value) && value is H5Group group)
+            {
+                var targetGroupPath = Prefix(normalizedRoot, path);
+                EnsureGroup(file, targetGroupPath);
+                WriteGroupChildren(file, targetGroupPath, group);
+            }
+        }
+
+        var metadata = RequireGroup(stageContent, "metadata");
+        var run = RequireGroup(metadata, "run");
+        if (string.Equals(stage, "reconstruction", StringComparison.Ordinal))
+        {
+            foreach (var name in ReconstructionRunUpdates)
+            {
+                ReplaceValueIfPresent(
+                    file,
+                    Prefix(normalizedRoot, "/metadata/run"),
+                    run,
+                    name);
+            }
+
+            if (metadata.TryGetValue("reconstruction_json", out var reconstructionJson))
+            {
+                ReplaceValue(
+                    file,
+                    Prefix(normalizedRoot, "/metadata/reconstruction_json"),
+                    reconstructionJson);
+            }
+        }
+
+        var stages = RequireGroup(metadata, "stages");
+        var stageGroup = RequireGroup(stages, stage);
+        var stagePath = Prefix(normalizedRoot, $"/metadata/stages/{stage}");
+        EnsureGroup(file, stagePath);
+        WriteGroupChildren(file, stagePath, stageGroup);
     }
 
     private static void PublishCompletionMarker(long file, string stage, string blockRoot = "")
@@ -537,8 +602,6 @@ internal static class Hdf5IncrementalStageAppender
         EnsureValid(dataType, $"copy string-array type for '{path}'");
         var dataspace = -1L;
         var dataset = -1L;
-        var pointers = new IntPtr[values.Length];
-        var pointerHandle = default(GCHandle);
         try
         {
             EnsureSuccess(H5T.set_size(dataType, H5T.VARIABLE), $"set string-array size for '{path}'");
@@ -556,39 +619,10 @@ internal static class Hdf5IncrementalStageAppender
                 H5P.DEFAULT);
             EnsureValid(dataset, $"create string-array dataset '{path}'");
 
-            for (var index = 0; index < values.Length; index++)
-            {
-                var bytes = Encoding.UTF8.GetBytes(values[index] + '\0');
-                pointers[index] = Marshal.AllocHGlobal(bytes.Length);
-                Marshal.Copy(bytes, 0, pointers[index], bytes.Length);
-            }
-
-            pointerHandle = GCHandle.Alloc(pointers, GCHandleType.Pinned);
-            EnsureSuccess(
-                H5D.write(
-                    dataset,
-                    dataType,
-                    H5S.ALL,
-                    H5S.ALL,
-                    H5P.DEFAULT,
-                    pointerHandle.AddrOfPinnedObject()),
-                $"write string-array dataset '{path}'");
+            WriteStringArrayValues(dataset, dataType, H5S.ALL, H5S.ALL, values, path);
         }
         finally
         {
-            if (pointerHandle.IsAllocated)
-            {
-                pointerHandle.Free();
-            }
-
-            foreach (var pointer in pointers)
-            {
-                if (pointer != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(pointer);
-                }
-            }
-
             if (dataset >= 0)
             {
                 H5D.close(dataset);
@@ -600,6 +634,26 @@ internal static class Hdf5IncrementalStageAppender
             }
 
             H5T.close(dataType);
+        }
+    }
+
+    internal static void WriteStringArrayValues(long dataset, long dataType, long memorySpace, long fileSpace,
+        string[] values, string path)
+    {
+        var pointers = new IntPtr[values.Length];
+        var handle = default(GCHandle);
+        try
+        {
+            for (var index = 0; index < values.Length; index++)
+                pointers[index] = Marshal.StringToCoTaskMemUTF8(values[index] ?? string.Empty);
+            handle = GCHandle.Alloc(pointers, GCHandleType.Pinned);
+            EnsureSuccess(H5D.write(dataset, dataType, memorySpace, fileSpace, H5P.DEFAULT, handle.AddrOfPinnedObject()),
+                $"write string-array dataset '{path}'");
+        }
+        finally
+        {
+            if (handle.IsAllocated) handle.Free();
+            foreach (var pointer in pointers) Marshal.FreeCoTaskMem(pointer);
         }
     }
 

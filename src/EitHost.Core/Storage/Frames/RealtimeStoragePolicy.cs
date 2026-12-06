@@ -3,7 +3,8 @@ namespace EitHost.Core.Storage.Frames;
 public enum RealtimeStorageMode
 {
     FullRecord = 0,
-    Preview = 1
+    Preview = 1,
+    RawAndDemod = 2
 }
 
 public sealed record RealtimeStoragePolicy(
@@ -19,9 +20,15 @@ public sealed record RealtimeStoragePolicy(
     public const string ImagingValue = "imaging";
     public const string FullRecordValue = "full_record";
     public const string PreviewValue = "preview";
-    public const string DefaultValue = FullRecordValue;
+    public const string RawAndDemodValue = "raw_demod";
+    public const string DefaultValue = RawAndDemodValue;
 
-    public string Value => Mode == RealtimeStorageMode.Preview ? PreviewValue : FullRecordValue;
+    public string Value => Mode switch
+    {
+        RealtimeStorageMode.Preview => PreviewValue,
+        RealtimeStorageMode.RawAndDemod => RawAndDemodValue,
+        _ => FullRecordValue
+    };
 
     public static RealtimeStoragePolicy From(string? value)
     {
@@ -34,13 +41,13 @@ public sealed record RealtimeStoragePolicy(
                 PersistFullComplex256: false,
                 KeepRawRingBuffer: false,
                 PersistImagingFrames: false),
-            _ => new RealtimeStoragePolicy(
-                RealtimeStorageMode.FullRecord,
+            var mode => new RealtimeStoragePolicy(
+                mode == FullRecordValue ? RealtimeStorageMode.FullRecord : RealtimeStorageMode.RawAndDemod,
                 PersistContinuousRaw: true,
                 PersistAllDemodulatedBlocks: true,
                 PersistFullComplex256: true,
                 KeepRawRingBuffer: false,
-                PersistImagingFrames: true)
+                PersistImagingFrames: mode == FullRecordValue)
         };
     }
 
@@ -49,6 +56,7 @@ public sealed record RealtimeStoragePolicy(
         return value?.Trim().ToLowerInvariant() switch
         {
             PreviewValue => PreviewValue,
+            RawAndDemodValue => RawAndDemodValue,
             FullRecordValue or DebugValue or ImagingValue or ExperimentValue => FullRecordValue,
             _ => DefaultValue
         };

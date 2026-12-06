@@ -105,9 +105,11 @@ internal sealed class HardwareRunCommandController
         RunSelectedAsync("停止激励", StopExcitationForPairingAsync);
 
     internal bool CanConfigureExcitation() =>
-        callbacks.GetSelectedPairing() is { } pairing && !ddsRuns.IsActive(pairing.Title);
+        callbacks.GetSelectedPairing() is { } pairing
+        && !ddsRuns.IsActive(pairing.Title) && !realtimeSessions.IsSetActive(pairing.Title);
 
-    internal bool CanStartExcitation() => CanConfigureExcitation();
+    internal bool CanStartExcitation() =>
+        callbacks.GetSelectedPairing() is { } pairing && !ddsRuns.IsActive(pairing.Title);
 
     internal bool CanStopExcitation() =>
         callbacks.GetSelectedPairing() is { } pairing && ddsRuns.IsActive(pairing.Title);
@@ -198,16 +200,28 @@ internal sealed class HardwareRunCommandController
     internal async Task<DdsCommandResult> SendDdsCommandForPairingAsync(
         PairingSummaryItem pairing,
         string actionName,
-        Func<DdsProtocolClient, Task<DdsCommandResult>> sendCommand)
+        Func<DdsProtocolClient, Task<DdsCommandResult>> sendCommand,
+        bool allowRealtimeExcitationSwitch = false)
     {
         if (pairing.Pairing.DdsSerialCandidate.PortName is not { } portName)
         {
             throw new InvalidOperationException($"{pairing.Title} 没有可用 DDS 串口。");
         }
 
-        using var transport = new DdsSerialPortTransport(portName);
-        var client = new DdsProtocolClient(transport);
-        var result = await sendCommand(client).ConfigureAwait(true);
+        DdsCommandResult result;
+        if (realtimeSessions.TryGetState(pairing.Title, out var realtimeState) && realtimeState.IsActive)
+        {
+            if (!allowRealtimeExcitationSwitch || realtimeState.Config?.TimeDivisionGroup is not null)
+                throw new InvalidOperationException("实时采集中仅允许独立采集设备切换激励；分时模式不能单独切换。");
+            var commands = realtimeState.DdsCommands
+                ?? throw new InvalidOperationException("实时串口尚未准备好或正在停止，请稍后再试。");
+            result = await commands.RunAsync(sendCommand, realtimeState.Cancellation.Token).ConfigureAwait(true);
+        }
+        else
+        {
+            using var transport = new DdsSerialPortTransport(portName);
+            result = await sendCommand(new DdsProtocolClient(transport)).ConfigureAwait(true);
+        }
         var acknowledgement = result.Response is null ? "ACK=-" : $"ACK={result.Response.Hex}";
         var requestedFrequencyHz = callbacks.GetRunParameters(pairing).DdsFrequencyHz;
         var tuningWord = DdsFrequencyPlan.CalculateTuningWord(requestedFrequencyHz);
@@ -217,21 +231,23 @@ internal sealed class HardwareRunCommandController
             : FormattableString.Invariant(
                 $" firmware={result.ExecutionReceipt.FirmwareVersion} requested={result.ExecutionReceipt.RequestedTimeUs}us effective={result.ExecutionReceipt.EffectiveTimeUs:0.###}us ticks={result.ExecutionReceipt.TimerTicks} requestedHz={requestedFrequencyHz} FTW={tuningWord} actualHz={actualFrequencyHz:0.######} cycles={result.ExecutionReceipt.CalculateEffectiveChannelCycles(actualFrequencyHz):0.######}");
         callbacks.AddDdsLog(
-            $"{DateTime.Now:HH:mm:ss} {pairing.Title} {actionName} {result.PacketHex} {acknowledgement}{execution}");
+            $"{DateTime.Now:HH:mm:ss.fff} {pairing.Title} {actionName} {result.PacketHex} {acknowledgement}{execution}");
+        callbacks.AddRealtimeLog($"{DateTime.Now:HH:mm:ss.fff} {pairing.Title} DDS {actionName} {acknowledgement}");
         return result;
     }
 
     internal async Task StartExcitationForPairingAsync(PairingSummaryItem pairing)
     {
         var parameters = callbacks.GetRunParameters(pairing);
+        var settings = realtimeSessions.TryGetState(pairing.Title, out var state) && state.IsActive
+            ? state.Config?.ExcitationSettings ?? throw new InvalidOperationException("实时激励配置尚未准备好。")
+            : new DdsExcitationSettings(parameters.ExcitationMode, parameters.DdsFrequencyHz,
+                parameters.ExcitationChannelCycles, parameters.ExcitationScanTimes);
         var result = await SendDdsCommandForPairingAsync(
             pairing,
             FormattableString.Invariant($"启动激励 {parameters.DdsFrequencyHz}Hz"),
-            client => client.StartExcitationAsync(new DdsExcitationSettings(
-                parameters.ExcitationMode,
-                parameters.DdsFrequencyHz,
-                parameters.ExcitationChannelCycles,
-                parameters.ExcitationScanTimes))).ConfigureAwait(true);
+            client => client.StartExcitationAsync(settings),
+            allowRealtimeExcitationSwitch: true).ConfigureAwait(true);
         var execution = result.ExecutionReceipt ?? throw new DdsProtocolException(
             $"{pairing.Title} DDS firmware v2 ACK did not include an execution receipt.");
         ddsRuns.MarkStarted(pairing.Title, execution);
@@ -259,7 +275,8 @@ internal sealed class HardwareRunCommandController
         await SendDdsCommandForPairingAsync(
             pairing,
             "停止激励",
-            client => client.StopExcitationAsync()).ConfigureAwait(true);
+            client => client.StopExcitationAsync(),
+            allowRealtimeExcitationSwitch: true).ConfigureAwait(true);
         ddsRuns.MarkStopped(pairing.Title);
         pairing.UpdateScanStatus(null);
         callbacks.NotifyRunStateChanged();

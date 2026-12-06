@@ -6,7 +6,7 @@ public sealed class RealtimeRawRingBuffer
     private const int BytesPerValue = sizeof(ushort);
 
     private readonly object gate = new();
-    private readonly Queue<RealtimeRawRingSegment> segments = new();
+    private readonly LinkedList<RealtimeRawRingSegment> segments = new();
     private readonly int channelCount;
     private readonly int maximumValueCount;
     private int valueCount;
@@ -66,28 +66,23 @@ public sealed class RealtimeRawRingBuffer
         Array.Copy(source, alignedCount - retainedCount, copy, 0, retainedCount);
         lock (gate)
         {
-            segments.Enqueue(new RealtimeRawRingSegment(capturedAt, copy));
+            segments.AddLast(new RealtimeRawRingSegment(capturedAt, copy));
             valueCount = checked(valueCount + retainedCount);
             while (valueCount > maximumValueCount && segments.Count > 0)
             {
                 var excess = valueCount - maximumValueCount;
-                var oldest = segments.Dequeue();
+                var oldestNode = segments.First!;
+                var oldest = oldestNode.Value;
                 if (oldest.Values.Length <= excess)
                 {
+                    segments.RemoveFirst();
                     valueCount -= oldest.Values.Length;
                     continue;
                 }
 
                 var retained = new ushort[oldest.Values.Length - excess];
                 Array.Copy(oldest.Values, excess, retained, 0, retained.Length);
-                var newer = segments.ToArray();
-                segments.Clear();
-                segments.Enqueue(new RealtimeRawRingSegment(oldest.CapturedAt, retained));
-                foreach (var segment in newer)
-                {
-                    segments.Enqueue(segment);
-                }
-
+                oldestNode.Value = new RealtimeRawRingSegment(oldest.CapturedAt, retained);
                 valueCount -= excess;
             }
         }

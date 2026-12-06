@@ -2,7 +2,7 @@ using EitHost.Core.Application;
 
 namespace EitHost.App.ViewModels.Workspaces;
 
-public abstract class WorkspaceViewModelBase(string moduleId) : ObservableObject, IWorkspaceViewModel
+public abstract class WorkspaceViewModelBase(string moduleId) : ObservableObject
 {
     private WorkspaceModuleSnapshot snapshot = WorkspaceModuleSnapshot.Idle(moduleId);
 

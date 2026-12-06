@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -18,6 +19,8 @@ namespace EitHost.App.ViewModels.Workspaces;
 internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
 {
     private const int DerivedPersistenceQueueCapacity = 128;
+    private const int MaxCatalogWriteBatch = 32;
+    private static readonly TimeSpan CatalogWriteWindow = TimeSpan.FromMilliseconds(40);
     private const string LiveRevisionId = "live-v1";
     private static readonly JsonSerializerOptions EvidenceJsonOptions = new()
     {
@@ -25,17 +28,26 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
     };
     private readonly DataRootLayout dataLayout;
     private readonly ExperimentCatalog catalog;
+    private readonly Lazy<IDisposable> catalogWriteSession;
     private readonly DerivedArtifactHdf5Writer writer;
     private readonly GlobalReconstructionMeshStore meshStore;
     private readonly ExperimentBackendExchangeArchiver backendExchangeArchiver;
     private readonly Action<string> diagnostic;
     private readonly Action<string> backendArchiveWarning;
     private readonly RealtimePersistenceQueue<DerivedPersistenceWork> derivedPersistenceQueue;
-    private readonly SemaphoreSlim liveCommitGate = new(1, 1);
-    private readonly ConcurrentDictionary<(Guid RunId, int BlockNumber), Task> pendingLiveCommits = new();
-    private readonly RealtimePersistenceQueue<LiveCommitWork> liveIndexQueue;
+    // Only the persistence queue reads or mutates these short-lived batches.
+    private readonly List<LiveCommitWork> liveCommits = [];
+    private readonly List<TrustedNeutralEvidenceWork> trustedNeutralEvidence = [];
     private readonly Action<Guid>? requestStorageStop;
-    private readonly ConcurrentDictionary<(Guid RunId, int BlockNumber), Task> pendingTrustedNeutralEvidence = new();
+    private readonly SemaphoreSlim trustedNeutralAdmission = new(128, 128);
+    private long lastCatalogFlushTimestamp = Stopwatch.GetTimestamp();
+    private Task livePresentationReceipt = Task.CompletedTask;
+    private long lastQueuePressureWarningTimestamp;
+    private long lastPersistenceTimingTimestamp = Stopwatch.GetTimestamp();
+    private readonly Dictionary<string, (long Count, long Ticks, long MaxTicks)> persistenceTimings = [];
+
+    internal bool HasPendingLivePresentation => !livePresentationReceipt.IsCompleted;
+    internal BoundReconstructionMesh? GetWorkerMesh() => meshStore.GetWorkerMesh();
 
     internal RealtimeDerivedPersistenceController(
         DataRootLayout dataLayout,
@@ -48,6 +60,7 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
     {
         this.dataLayout = dataLayout ?? throw new ArgumentNullException(nameof(dataLayout));
         this.catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
+        catalogWriteSession = new Lazy<IDisposable>(this.catalog.OpenRealtimeWriteSession);
         this.writer = writer ?? throw new ArgumentNullException(nameof(writer));
         meshStore = new GlobalReconstructionMeshStore(this.dataLayout, this.writer);
         this.backendExchangeArchiver = backendExchangeArchiver ?? throw new ArgumentNullException(nameof(backendExchangeArchiver));
@@ -56,35 +69,177 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         this.requestStorageStop = requestStorageStop;
         derivedPersistenceQueue = new RealtimePersistenceQueue<DerivedPersistenceWork>(
             DerivedPersistenceQueueCapacity,
-            work => work.Execute(),
-            work => work.OnAbandoned?.Invoke());
-        liveIndexQueue = new RealtimePersistenceQueue<LiveCommitWork>(128, async work =>
+            ProcessPersistenceWorkAsync,
+            work => work.OnFailed?.Invoke(
+                new IOException("Derived persistence queue failed before this write.")));
+    }
+
+    private async Task ProcessPersistenceWorkAsync(DerivedPersistenceWork work)
+    {
+        var started = Stopwatch.GetTimestamp();
+        var executed = false;
+        try
         {
+            _ = catalogWriteSession.Value;
             try
             {
-                await CommitLivePresentationCoreAsync(work.Commit).ConfigureAwait(false);
+                catalog.CheckpointWalIfDue(DateTimeOffset.UtcNow);
+            }
+            catch (Exception ex)
+            {
+                diagnostic($"catalog WAL checkpoint failed: {ex.Message}");
+            }
+
+            await work.Execute().ConfigureAwait(false);
+            executed = true;
+            if (liveCommits.Count + trustedNeutralEvidence.Count >= MaxCatalogWriteBatch ||
+                derivedPersistenceQueue.PendingCount <= 1 ||
+                Stopwatch.GetElapsedTime(lastCatalogFlushTimestamp) >= CatalogWriteWindow)
+            {
+                FlushCatalogWrites();
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!executed)
+            {
+                work.OnFailed?.Invoke(ex);
+            }
+
+            foreach (var pending in liveCommits)
+            {
+                FailLiveCommit(pending, ex);
+            }
+            liveCommits.Clear();
+            foreach (var pending in trustedNeutralEvidence)
+            {
+                FailTrustedNeutralEvidence(pending, ex);
+            }
+            trustedNeutralEvidence.Clear();
+            throw;
+        }
+        finally
+        {
+            var elapsed = Stopwatch.GetTimestamp() - started;
+            persistenceTimings.TryGetValue(work.Operation, out var timing);
+            persistenceTimings[work.Operation] = (timing.Count + 1, timing.Ticks + elapsed, Math.Max(timing.MaxTicks, elapsed));
+            if (Stopwatch.GetElapsedTime(lastPersistenceTimingTimestamp) >= TimeSpan.FromSeconds(5))
+            {
+                if (derivedPersistenceQueue.PendingCount >= DerivedPersistenceQueueCapacity / 2)
+                {
+                    var stages = string.Join("; ", persistenceTimings.Select(pair =>
+                        FormattableString.Invariant($"{pair.Key}:n={pair.Value.Count},total_ms={pair.Value.Ticks * 1000.0 / Stopwatch.Frequency:F1},max_ms={pair.Value.MaxTicks * 1000.0 / Stopwatch.Frequency:F1}")));
+                    diagnostic($"derived writer pressure pending={derivedPersistenceQueue.PendingCount} {stages}");
+                }
+                persistenceTimings.Clear();
+                lastPersistenceTimingTimestamp = Stopwatch.GetTimestamp();
+            }
+        }
+    }
+
+    private void FlushCatalogWrites()
+    {
+        if (trustedNeutralEvidence.Count > 0)
+        {
+            catalog.RecordRealtimeRoiEvidence(
+                trustedNeutralEvidence.Select(work => work.Evidence).ToArray());
+            foreach (var group in trustedNeutralEvidence.GroupBy(work => work.Evidence.ExperimentRunId))
+            {
+                var manifest = catalog.GetPipelineManifest(group.Key);
+                if (manifest is not null)
+                {
+                    EnsureLiveRevision(group.Key, LiveRevisionId, manifest.AlgorithmFingerprint,
+                        group.Min(work => work.Evidence.ProcessedAt));
+                }
+
+                var state = group.First().State;
+                if (Volatile.Read(ref state.DerivedMeshPersisted) == 0 || state.RoiGeometry is null)
+                {
+                    _ = AttachBoundMeshToRun(group.Key, group.First().Evidence.ProcessedAt, state);
+                }
+            }
+
+            trustedNeutralAdmission.Release(trustedNeutralEvidence.Count);
+            trustedNeutralEvidence.Clear();
+        }
+
+        if (liveCommits.Count > 0)
+        {
+            foreach (var group in liveCommits.GroupBy(work =>
+                         (work.Commit.Frame.ExperimentRunId, work.Commit.Frame.RevisionId)))
+            {
+                catalog.AppendReconstructionLaneFrames(
+                    group.Select(work => CreateLaneFrameRecord(work.Commit)).ToArray());
+            }
+
+            foreach (var work in liveCommits)
+            {
                 work.Completion.TrySetResult();
             }
-            catch (Exception ex) { work.Completion.TrySetException(ex); }
-            finally
-            {
-                pendingLiveCommits.TryRemove((work.Commit.Frame.ExperimentRunId, work.Commit.Frame.SourceBlockNumber), out _);
-            }
-        });
+            liveCommits.Clear();
+        }
+
+        lastCatalogFlushTimestamp = Stopwatch.GetTimestamp();
     }
+
+    private void FailLiveCommit(LiveCommitWork work, Exception exception)
+    {
+        work.Completion.TrySetException(exception);
+        diagnostic(
+            $"{work.Commit.Frame.SetLabel} live replay index failed block={work.Commit.Frame.SourceBlockNumber}: {exception.Message}");
+        backendArchiveWarning($"{work.Commit.Frame.SetLabel} 实时回放索引失败：{exception.Message}");
+        requestStorageStop?.Invoke(work.Commit.Frame.ExperimentRunId);
+    }
+
+    private void FailTrustedNeutralEvidence(TrustedNeutralEvidenceWork work, Exception exception)
+    {
+        trustedNeutralAdmission.Release();
+        diagnostic(
+            $"{work.State.SetLabel} trusted-neutral ROI evidence failed block={work.Evidence.SourceBlockNumber}: {exception.Message}");
+        requestStorageStop?.Invoke(work.Evidence.ExperimentRunId);
+    }
+
+    private static ReconstructionLaneFrameCatalogRecord CreateLaneFrameRecord(RealtimeLiveFrameCommit commit) =>
+        new(
+            commit.Frame.ExperimentRunId,
+            ReconstructionLane.Live,
+            commit.Frame.RevisionId,
+            commit.Frame.SourceBlockNumber,
+            1,
+            string.Equals(commit.Presentation.OverlayDisposition, "neutral", StringComparison.Ordinal)
+                ? ReconstructionFrameOutcome.Neutral
+                : ReconstructionFrameOutcome.Reconstructed,
+            commit.Frame.AcquiredAt,
+            DateTimeOffset.UtcNow,
+            commit.Frame.AlgorithmFingerprint,
+            commit.Frame.ArtifactPath,
+            commit.Frame.DatasetPath,
+            commit.Frame.FinalWeightHash,
+            commit.Frame.KalmanSessionId,
+            commit.Frame.KalmanDisposition,
+            JsonSerializer.Serialize(commit.Presentation, EvidenceJsonOptions),
+            SourceStartSampleIndex: commit.Frame.SourceStartSampleIndex,
+            SourceEndSampleIndex: commit.Frame.SourceEndSampleIndex,
+            ResultHash: commit.Frame.ResultHash);
 
     internal async Task PersistDemodulatedBlockAsync(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
-        RealtimeDemodulatedBlock block)
+        RealtimeDemodulatedBlock block,
+        RealtimeFrameDiagnosticPackage? diagnostics = null)
     {
-        if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted)
+        if (!config.PersistAllDemodulatedBlocks || !state.ExperimentCatalogRunStarted)
         {
             return;
         }
 
-        await EnqueuePersistenceAsync(
-            () => PersistDemodulatedBlockCoreAsync(config, state, block)).ConfigureAwait(false);
+        var acquiredAt = CalculateBlockAcquiredAt(config, state, block);
+        var processedAt = DateTimeOffset.UtcNow;
+        await EnqueuePersistenceAsync(() =>
+        {
+            PersistDemodulatedBlock(config, state, block, config.PersistImagingFrames ? diagnostics : null, acquiredAt, processedAt);
+            return Task.CompletedTask;
+        }).ConfigureAwait(false);
     }
 
     internal async Task PersistPseudo3dAsync(Pseudo3dVisualizationPresentation presentation)
@@ -144,7 +299,7 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         }).ConfigureAwait(false);
     }
 
-    internal void QueueTrustedNeutralEvidence(
+    internal async Task QueueTrustedNeutralEvidenceAsync(
         RealtimeDemodulatedBlock block,
         RealtimeRunState state)
     {
@@ -160,126 +315,87 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             return;
         }
 
-        var evidence = new RealtimeRoiEvidenceCatalogRecord(
-            config.ImagingRunId,
-            LiveRevisionId,
-            block.BlockNumber,
-            CalculateBlockAcquiredAt(config, state, block),
-            DateTimeOffset.UtcNow,
-            RealtimeRoiEvidenceValueSource.TrustedNeutral,
-            block.QualityWeight,
-            state.ReferenceEpoch,
-            state.ActiveReferenceLockKind,
-            block.StartSampleIndex,
-            block.EndSampleIndex,
-            ModelRelativeValue: 1.0);
-        var key = (evidence.ExperimentRunId, evidence.SourceBlockNumber);
-        var task = PersistTrustedNeutralEvidenceCoreAsync(config, state, evidence);
-        pendingTrustedNeutralEvidence[key] = task;
-        _ = task.ContinueWith(
-            (_, callbackState) =>
-            {
-                var tuple = ((ConcurrentDictionary<(Guid, int), Task> Dictionary, (Guid, int) Key))callbackState!;
-                tuple.Dictionary.TryRemove(tuple.Key, out Task? _);
-            },
-            (pendingTrustedNeutralEvidence, key),
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-    }
-
-    private async Task PersistTrustedNeutralEvidenceCoreAsync(
-        RealtimeImagingRunConfig config,
-        RealtimeRunState state,
-        RealtimeRoiEvidenceCatalogRecord evidence)
-    {
-        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await trustedNeutralAdmission.WaitAsync(state.Cancellation.Token).ConfigureAwait(false);
         try
         {
+            var evidence = new RealtimeRoiEvidenceCatalogRecord(
+                config.ImagingRunId,
+                LiveRevisionId,
+                block.BlockNumber,
+                CalculateBlockAcquiredAt(config, state, block),
+                DateTimeOffset.UtcNow,
+                RealtimeRoiEvidenceValueSource.TrustedNeutral,
+                block.QualityWeight,
+                state.ReferenceEpoch,
+                state.ActiveReferenceLockKind,
+                block.StartSampleIndex,
+                block.EndSampleIndex,
+                ModelRelativeValue: 1.0);
+            var work = new TrustedNeutralEvidenceWork(state, evidence);
             await EnqueuePersistenceAsync(
                 () =>
                 {
-                    try
-                    {
-                        catalog.RecordRealtimeRoiEvidence(evidence);
-                        var manifest = catalog.GetPipelineManifest(evidence.ExperimentRunId);
-                        if (manifest is not null)
-                        {
-                            EnsureLiveRevision(
-                                evidence.ExperimentRunId,
-                                evidence.RevisionId,
-                                manifest.AlgorithmFingerprint,
-                                evidence.ProcessedAt);
-                        }
-
-                        if (Volatile.Read(ref state.DerivedMeshPersisted) == 0 ||
-                            state.RoiGeometry is null)
-                        {
-                            _ = AttachBoundMeshToRun(
-                                evidence.ExperimentRunId,
-                                evidence.ProcessedAt,
-                                state);
-                        }
-
-                        completion.TrySetResult(true);
-                    }
-                    catch (Exception ex)
-                    {
-                        completion.TrySetException(ex);
-                    }
-
+                    trustedNeutralEvidence.Add(work);
                     return Task.CompletedTask;
                 },
-                () => completion.TrySetCanceled()).ConfigureAwait(false);
-            await completion.Task.ConfigureAwait(false);
+                ex => FailTrustedNeutralEvidence(work, ex)).ConfigureAwait(false);
         }
-        catch (Exception ex)
+        catch
         {
-            diagnostic(
-                $"{config.SetLabel} trusted-neutral ROI evidence failed block={evidence.SourceBlockNumber}: {ex.Message}");
+            // Admission failed: the queue never took ownership of this slot.
+            trustedNeutralAdmission.Release();
+            throw;
         }
     }
 
-    private async Task PersistDemodulatedBlockCoreAsync(
+    private void PersistDemodulatedBlock(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
-        RealtimeDemodulatedBlock block)
+        RealtimeDemodulatedBlock block,
+        RealtimeFrameDiagnosticPackage? diagnostics,
+        DateTimeOffset acquiredAt,
+        DateTimeOffset processedAt)
     {
-        if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted)
-        {
-            return;
-        }
-
-        var acquiredAt = CalculateBlockAcquiredAt(config, state, block);
-        var processedAt = DateTimeOffset.UtcNow;
         var processingRecord = CreateProcessingBlockRecord(config, block, acquiredAt, processedAt, "ready");
         try
         {
             var path = dataLayout.GetDerivedBlockPath(
-                config.ImagingRunId,
-                state.ExperimentStartedAt,
-                block.BlockNumber);
-            await Task.Run(() => writer.WriteDemodulatedBlock(
-                path,
-                new DerivedDemodulatedBlockData(
-                    config.ImagingRunId,
-                    acquiredAt,
-                    processedAt,
-                    block))).ConfigureAwait(false);
+                config.ImagingRunId, state.ExperimentStartedAt, block.BlockNumber);
+            var demod = new DerivedDemodulatedBlockData(
+                config.ImagingRunId, acquiredAt, processedAt, block);
+            if (diagnostics is not null)
+            {
+                writer.WriteDemodulatedBlockWithDiagnostics(
+                    path,
+                    demod,
+                    new DerivedFrameDiagnosticsData(
+                        config.ImagingRunId,
+                        block.StartSampleIndex,
+                        block.EndSampleIndex,
+                        acquiredAt,
+                        processedAt,
+                        diagnostics.Record,
+                        diagnostics.PersistReplayDemodOverride));
+            }
+            else
+            {
+                writer.WriteDemodulatedBlock(path, demod);
+            }
+
+            var artifactPath = dataLayout.ToRelativeArtifactPath(path);
             catalog.RecordDemodulatedBlock(
                 processingRecord,
                 new DerivedArtifactCatalogRecord(
-                    config.ImagingRunId,
-                    block.BlockNumber,
-                    "demod",
-                    dataLayout.ToRelativeArtifactPath(path),
-                    DataRootLayout.GetDerivedDatasetPath(block.BlockNumber, "/demod"),
-                    processedAt));
+                    config.ImagingRunId, block.BlockNumber, "demod", artifactPath,
+                    DataRootLayout.GetDerivedDatasetPath(block.BlockNumber, "/demod"), processedAt),
+                diagnostics is null ? null : new DerivedArtifactCatalogRecord(
+                    config.ImagingRunId, block.BlockNumber, "diagnostics", artifactPath,
+                    DataRootLayout.GetDerivedDatasetPath(block.BlockNumber, "/diagnostics"), processedAt));
             Interlocked.Increment(ref state.DemodPersistedBlocks);
         }
         catch (Exception ex)
         {
-            Interlocked.Increment(ref state.DemodPersistenceFailures);
+            var failures = Interlocked.Increment(ref state.DemodPersistenceFailures);
             try
             {
                 catalog.RecordDemodulatedBlock(
@@ -290,7 +406,12 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
                 diagnostic($"{config.SetLabel} demod failure ledger failed block={block.BlockNumber}: {catalogError.Message}");
             }
 
-            diagnostic($"{config.SetLabel} derived demod persistence failed block={block.BlockNumber}: {ex.Message}");
+            diagnostic($"{config.SetLabel} derived block persistence failed block={block.BlockNumber}: {ex.Message}");
+            if (failures == 1)
+            {
+                backendArchiveWarning($"{config.SetLabel} 解调保存失败，正在停止采集：{ex.Message}");
+                requestStorageStop?.Invoke(config.ImagingRunId);
+            }
         }
     }
 
@@ -305,7 +426,8 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         IReadOnlyList<double> target,
         IReadOnlyList<double> measurementWeights,
         string weightPolicyVersion,
-        RealtimeDynamicKalmanOptions? dynamicKalman)
+        RealtimeDynamicKalmanOptions? dynamicKalman,
+        ReconstructionMeshReference meshReference)
     {
         if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted)
         {
@@ -339,8 +461,9 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
                 referenceEpoch,
                 processedAt,
                 liveEvidence,
-                persistenceReady),
-            () => persistenceReady.TrySetResult(false)).ConfigureAwait(false);
+                persistenceReady,
+                meshReference),
+            _ => persistenceReady.TrySetResult(false)).ConfigureAwait(false);
         return liveEvidence;
     }
 
@@ -371,7 +494,22 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
                 $"{state.CanonicalMeshFingerprint} -> {meshReference.Fingerprint}.");
         }
 
+        if (config.PersistAllDemodulatedBlocks && !config.PersistImagingFrames &&
+            state.ExperimentCatalogRunStarted && Volatile.Read(ref state.DerivedMeshPersisted) == 0)
+        {
+            await RunInPersistenceQueueAsync(() => RegisterRunMesh(config, state, meshReference, observedAt))
+                .ConfigureAwait(false);
+        }
         return meshReference;
+    }
+
+    private void RegisterRunMesh(RealtimeImagingRunConfig config, RealtimeRunState state,
+        ReconstructionMeshReference mesh, DateTimeOffset observedAt)
+    {
+        if (Volatile.Read(ref state.DerivedMeshPersisted) != 0) return;
+        catalog.RegisterDerivedArtifact(new DerivedArtifactCatalogRecord(
+            config.ImagingRunId, -1, "mesh", mesh.ArtifactPath, "/mesh", observedAt));
+        Volatile.Write(ref state.DerivedMeshPersisted, 1);
     }
 
     private ReconstructionMeshSnapshot? AttachBoundMeshToRun(
@@ -427,7 +565,8 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         int referenceEpoch,
         DateTimeOffset processedAt,
         RealtimePersistedLiveFrameEvidence? liveEvidence,
-        TaskCompletionSource<bool> persistenceReady)
+        TaskCompletionSource<bool> persistenceReady,
+        ReconstructionMeshReference meshReference)
     {
         if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted)
         {
@@ -440,41 +579,19 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         try
         {
             _ = dataLayout.EnsureDerivedDirectory(config.ImagingRunId, state.ExperimentStartedAt);
-            var meshReference = await EnsureCanonicalMeshAsync(
-                config,
-                state,
-                result,
-                processedAt).ConfigureAwait(false);
             if (!string.Equals(state.CanonicalMeshFingerprint, meshReference.Fingerprint, StringComparison.Ordinal))
             {
                 throw new InvalidDataException(
                     $"Persisted reconstruction mesh does not match the live run mesh: {state.CanonicalMeshFingerprint} / {meshReference.Fingerprint}.");
             }
 
-            if (Interlocked.CompareExchange(ref state.DerivedMeshPersisted, 1, 0) == 0)
-            {
-                try
-                {
-                    catalog.RegisterDerivedArtifact(new DerivedArtifactCatalogRecord(
-                        config.ImagingRunId,
-                        -1,
-                        "mesh",
-                        meshReference.ArtifactPath,
-                        "/mesh",
-                        processedAt));
-                }
-                catch
-                {
-                    Interlocked.Exchange(ref state.DerivedMeshPersisted, 0);
-                    throw;
-                }
-            }
+            RegisterRunMesh(config, state, meshReference, processedAt);
 
             var path = dataLayout.GetDerivedBlockPath(
                 config.ImagingRunId,
                 state.ExperimentStartedAt,
                 block.BlockNumber);
-            await Task.Run(() => writer.WriteReconstruction(
+            writer.WriteReconstruction(
                 path,
                 new DerivedReconstructionData(
                     config.ImagingRunId,
@@ -508,7 +625,12 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
                     MeshIndexSchema: result.MeshIndexSchema,
                     ParameterEntity: result.ParameterEntity,
                     LogicalMeshFingerprint: result.LogicalMeshFingerprint,
-                    OrderedIndexFingerprint: result.OrderedIndexFingerprint))).ConfigureAwait(false);
+                    OrderedIndexFingerprint: result.OrderedIndexFingerprint,
+                    NeuralRealContrast: result.NeuralRealContrast,
+                    NeuralImaginaryContrast: result.NeuralImaginaryContrast,
+                    NeuralModelProvenance: result.NeuralModelProvenance,
+                    ImaginaryAdmittivity: result.ImaginaryAdmittivity,
+                    RawImaginaryAdmittivity: result.RawImaginaryAdmittivity));
             catalog.RecordReconstructionOutcome(
                 processingRecord,
                 "ready",
@@ -526,7 +648,7 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             }
 
             Interlocked.Increment(ref state.ReconstructionPersistedBlocks);
-            await ArchiveBackendExchangeDiagnosticAsync(config, block, result).ConfigureAwait(false);
+            ArchiveBackendExchangeDiagnostic(config, block, result);
             persistenceReady.TrySetResult(true);
         }
         catch (Exception ex)
@@ -544,20 +666,40 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
     internal Task CommitLivePresentationAsync(RealtimeLiveFrameCommit commit)
     {
         ArgumentNullException.ThrowIfNull(commit);
-        var key = (commit.Frame.ExperimentRunId, commit.Frame.SourceBlockNumber);
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var pending = pendingLiveCommits.GetOrAdd(key, completion.Task);
-        if (!ReferenceEquals(pending, completion.Task)) return pending;
-        if (!liveIndexQueue.TryEnqueue(new LiveCommitWork(commit, completion)))
+        var work = new LiveCommitWork(commit, completion);
+        var item = new DerivedPersistenceWork(
+            async () =>
+            {
+                if (await commit.Frame.PersistenceReady.ConfigureAwait(false))
+                {
+                    liveCommits.Add(work);
+                }
+                else
+                {
+                    diagnostic(
+                        $"{commit.Frame.SetLabel} live replay excluded block={commit.Frame.SourceBlockNumber}: reconstruction artifact was not persisted");
+                    completion.TrySetResult();
+                }
+            },
+            ex => FailLiveCommit(work, ex));
+        livePresentationReceipt = completion.Task;
+        _ = EnqueueLiveCommitAsync();
+
+        async Task EnqueueLiveCommitAsync()
         {
-            pendingLiveCommits.TryRemove(key, out _);
-            var message = $"{commit.Frame.SetLabel} 实时回放索引队列已满；正在停止采集。二维数据已独立保存，此次显示记录未入索引。";
-            backendArchiveWarning(message);
-            requestStorageStop?.Invoke(commit.Frame.ExperimentRunId);
-            completion.TrySetException(new IOException(message));
+            try
+            {
+                // Reconstruction persistence was admitted before its live evidence was published.
+                // Preserve that FIFO ordering and wait for space instead of treating pressure as failure.
+                await EnqueuePersistenceAsync(item.Execute, item.OnFailed).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                FailLiveCommit(work, ex);
+            }
         }
-        // UI posts do not await indexing. Observe failures without creating a task
-        // per frame that waits on the shared SQL gate.
+
         _ = completion.Task.ContinueWith(task => diagnostic(task.Exception!.GetBaseException().Message),
             CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
@@ -566,135 +708,79 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
 
     internal async Task PublishLiveRevisionAsync(Guid experimentRunId, long rawDenominator)
     {
-        var neutralEvidence = pendingTrustedNeutralEvidence
-            .Where(item => item.Key.RunId == experimentRunId)
-            .Select(item => item.Value)
-            .ToArray();
-        var commits = pendingLiveCommits
-            .Where(item => item.Key.RunId == experimentRunId)
-            .Select(item => item.Value)
-            .ToArray();
-        if (neutralEvidence.Length > 0 || commits.Length > 0)
-        {
-            await Task.WhenAll(neutralEvidence.Concat(commits)).ConfigureAwait(false);
-        }
-
-        await liveCommitGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var revision = catalog.GetReconstructionRevision(
-                experimentRunId,
-                ReconstructionLane.Live,
-                LiveRevisionId);
-            if (revision?.IsPublished == true)
+            await RunInPersistenceQueueAsync(() =>
+            {
+                FlushCatalogWrites();
+                PublishLiveRevision(experimentRunId, rawDenominator);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            // The caller has already ended the run and flushed the final UI presentation.
+            // Even a failed queue must checkpoint catalog writes that did succeed.
+            await Task.Run(CheckpointCatalogWalFinal).ConfigureAwait(false);
+        }
+    }
+
+    private void PublishLiveRevision(Guid experimentRunId, long rawDenominator)
+    {
+        var revision = catalog.GetReconstructionRevision(
+            experimentRunId, ReconstructionLane.Live, LiveRevisionId);
+        if (revision?.IsPublished == true)
+        {
+            return;
+        }
+
+        var evidence = catalog.ListRealtimeRoiEvidence(experimentRunId, LiveRevisionId);
+        if (evidence.Count > 0 &&
+            AttachBoundMeshToRun(experimentRunId, evidence.Min(item => item.ProcessedAt)) is null)
+        {
+            diagnostic(
+                $"run {experimentRunId:D} trusted-neutral ROI unavailable: canonical mesh binding missing; evidence retained");
+        }
+
+        if (revision is null)
+        {
+            if (evidence.Count == 0)
             {
                 return;
             }
 
-            var evidence = catalog.ListRealtimeRoiEvidence(experimentRunId, LiveRevisionId);
-            if (evidence.Count > 0 &&
-                AttachBoundMeshToRun(
-                    experimentRunId,
-                    evidence.Min(item => item.ProcessedAt)) is null)
+            var manifest = catalog.GetPipelineManifest(experimentRunId);
+            if (manifest is null)
             {
-                diagnostic(
-                    $"run {experimentRunId:D} trusted-neutral ROI unavailable: canonical mesh binding missing; evidence retained");
-            }
-
-            if (revision is null)
-            {
-                if (evidence.Count == 0)
-                {
-                    return;
-                }
-
-                var manifest = catalog.GetPipelineManifest(experimentRunId);
-                if (manifest is null)
-                {
-                    diagnostic(
-                        $"run {experimentRunId:D} trusted-neutral live replay excluded: pipeline manifest missing");
-                    return;
-                }
-
-                EnsureLiveRevision(
-                    experimentRunId,
-                    LiveRevisionId,
-                    manifest.AlgorithmFingerprint,
-                    evidence.Min(item => item.ProcessedAt));
-                revision = catalog.GetReconstructionRevision(
-                    experimentRunId,
-                    ReconstructionLane.Live,
-                    LiveRevisionId);
-            }
-
-            if (revision?.IsPublished != false)
-            {
+                diagnostic($"run {experimentRunId:D} trusted-neutral live replay excluded: pipeline manifest missing");
                 return;
             }
 
-            var frames = catalog.ListReconstructionLaneFrames(
-                experimentRunId,
-                ReconstructionLane.Live,
-                LiveRevisionId);
+            EnsureLiveRevision(experimentRunId, LiveRevisionId,
+                manifest.AlgorithmFingerprint, evidence.Min(item => item.ProcessedAt));
+            revision = catalog.GetReconstructionRevision(
+                experimentRunId, ReconstructionLane.Live, LiveRevisionId);
+        }
+
+        if (revision?.IsPublished == false)
+        {
             catalog.PublishReconstructionRevision(
                 experimentRunId,
                 ReconstructionLane.Live,
                 LiveRevisionId,
                 Math.Max(0, rawDenominator),
-                frames.Count,
+                revision.TerminalOutcomeCount,
                 DateTimeOffset.UtcNow);
-        }
-        finally
-        {
-            liveCommitGate.Release();
         }
     }
 
-    private async Task CommitLivePresentationCoreAsync(RealtimeLiveFrameCommit commit)
+    private void CheckpointCatalogWalFinal()
     {
-        if (!await commit.Frame.PersistenceReady.ConfigureAwait(ConfigureAwaitOptions.ForceYielding))
+        var checkpoint = catalog.CheckpointWal(truncate: true);
+        if (checkpoint.Busy || checkpoint.CheckpointedPages < checkpoint.LogPages)
         {
-            diagnostic(
-                $"{commit.Frame.SetLabel} live replay excluded block={commit.Frame.SourceBlockNumber}: reconstruction artifact was not persisted");
-            return;
-        }
-
-        await liveCommitGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            catalog.AppendReconstructionLaneFrame(new ReconstructionLaneFrameCatalogRecord(
-                commit.Frame.ExperimentRunId,
-                ReconstructionLane.Live,
-                commit.Frame.RevisionId,
-                commit.Frame.SourceBlockNumber,
-                1,
-                string.Equals(commit.Presentation.OverlayDisposition, "neutral", StringComparison.Ordinal)
-                    ? ReconstructionFrameOutcome.Neutral
-                    : ReconstructionFrameOutcome.Reconstructed,
-                commit.Frame.AcquiredAt,
-                DateTimeOffset.UtcNow,
-                commit.Frame.AlgorithmFingerprint,
-                commit.Frame.ArtifactPath,
-                commit.Frame.DatasetPath,
-                commit.Frame.FinalWeightHash,
-                commit.Frame.KalmanSessionId,
-                commit.Frame.KalmanDisposition,
-                JsonSerializer.Serialize(commit.Presentation, EvidenceJsonOptions),
-                SourceStartSampleIndex: commit.Frame.SourceStartSampleIndex,
-                SourceEndSampleIndex: commit.Frame.SourceEndSampleIndex,
-                ResultHash: commit.Frame.ResultHash));
-        }
-        catch (Exception ex)
-        {
-            diagnostic(
-                $"{commit.Frame.SetLabel} live replay index failed block={commit.Frame.SourceBlockNumber}: {ex.Message}");
-            backendArchiveWarning($"{commit.Frame.SetLabel} 实时回放索引失败：{ex.Message}");
-            requestStorageStop?.Invoke(commit.Frame.ExperimentRunId);
-            throw;
-        }
-        finally
-        {
-            liveCommitGate.Release();
+            throw new IOException(
+                $"Catalog WAL checkpoint incomplete: busy={checkpoint.Busy}, " +
+                $"pages={checkpoint.CheckpointedPages}/{checkpoint.LogPages}.");
         }
     }
 
@@ -820,71 +906,6 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         return "sha256:" + Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
-    internal async Task PersistFrameDiagnosticsAsync(
-        RealtimeImagingRunConfig config,
-        RealtimeRunState state,
-        RealtimeDemodulatedBlock block,
-        ImagingFrameRecord frame,
-        bool persistReplayDemodOverride)
-    {
-        if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted)
-        {
-            return;
-        }
-
-        await EnqueuePersistenceAsync(
-            () => PersistFrameDiagnosticsCoreAsync(
-                config,
-                state,
-                block,
-                frame,
-                persistReplayDemodOverride)).ConfigureAwait(false);
-    }
-
-    private async Task PersistFrameDiagnosticsCoreAsync(
-        RealtimeImagingRunConfig config,
-        RealtimeRunState state,
-        RealtimeDemodulatedBlock block,
-        ImagingFrameRecord frame,
-        bool persistReplayDemodOverride)
-    {
-        if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted)
-        {
-            return;
-        }
-
-        var processedAt = DateTimeOffset.UtcNow;
-        var acquiredAt = CalculateBlockAcquiredAt(config, state, block);
-        try
-        {
-            var path = dataLayout.GetDerivedBlockPath(
-                config.ImagingRunId,
-                state.ExperimentStartedAt,
-                block.BlockNumber);
-            await Task.Run(() => writer.WriteFrameDiagnostics(
-                path,
-                new DerivedFrameDiagnosticsData(
-                    config.ImagingRunId,
-                    block.StartSampleIndex,
-                    block.EndSampleIndex,
-                    acquiredAt,
-                    processedAt,
-                    frame,
-                    persistReplayDemodOverride))).ConfigureAwait(false);
-            catalog.RegisterDerivedArtifact(new DerivedArtifactCatalogRecord(
-                config.ImagingRunId,
-                block.BlockNumber,
-                "diagnostics",
-                dataLayout.ToRelativeArtifactPath(path),
-                DataRootLayout.GetDerivedDatasetPath(block.BlockNumber, "/diagnostics"),
-                processedAt));
-        }
-        catch (Exception ex)
-        {
-            diagnostic($"{config.SetLabel} derived diagnostics persistence failed block={block.BlockNumber}: {ex.Message}");
-        }
-    }
-
     internal Task RecordReconstructionFailureAsync(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
@@ -974,26 +995,42 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         return Task.CompletedTask;
     }
 
-    internal async Task DrainAsync()
+    internal Task DrainAsync() => RunInPersistenceQueueAsync(FlushCatalogWrites);
+
+    private async Task RunInPersistenceQueueAsync(Action action)
     {
-        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await EnqueuePersistenceAsync(
             () =>
             {
-                drained.TrySetResult();
+                action();
+                completion.TrySetResult();
                 return Task.CompletedTask;
             },
-            () => drained.TrySetException(
-                new IOException("Derived persistence queue failed before the drain barrier."))).ConfigureAwait(false);
-        await drained.Task.ConfigureAwait(false);
-        derivedPersistenceQueue.ThrowIfFaulted();
+            ex => completion.TrySetException(ex)).ConfigureAwait(false);
+        await completion.Task.ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
-        await derivedPersistenceQueue.DisposeAsync().ConfigureAwait(false);
-        await liveIndexQueue.DisposeAsync().ConfigureAwait(false);
-        liveCommitGate.Dispose();
+        try
+        {
+            await derivedPersistenceQueue.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            try
+            {
+                await Task.Run(CheckpointCatalogWalFinal).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (catalogWriteSession.IsValueCreated)
+                {
+                    catalogWriteSession.Value.Dispose();
+                }
+            }
+        }
     }
 
     internal void PersistReferenceEpoch(
@@ -1086,12 +1123,12 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             config.AcquisitionSettings.SampleRateHz);
     }
 
-    private async Task ArchiveBackendExchangeDiagnosticAsync(
+    private void ArchiveBackendExchangeDiagnostic(
         RealtimeImagingRunConfig config,
         RealtimeDemodulatedBlock block,
         RealtimeReconstructionResult result)
     {
-        if (!config.PersistReconstructionResults || !result.OutputPersisted)
+        if (!config.RetainBackendExchange || !result.OutputPersisted)
         {
             return;
         }
@@ -1101,13 +1138,12 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             var run = catalog.GetRun(config.ImagingRunId)
                 ?? throw new InvalidOperationException(
                     $"Experiment run {config.ImagingRunId:D} is missing from the canonical catalog.");
-            var archivedPath = await Task.Run(() => backendExchangeArchiver.Archive(
+            var archivedPath = backendExchangeArchiver.Archive(
                     config.ImagingRunId,
                     run.RunDirectory,
                     block.BlockNumber,
                     result.OutputHdf5Path,
-                    result.CompletedAt))
-                .ConfigureAwait(false);
+                    result.CompletedAt);
             diagnostic($"{config.SetLabel} backend diagnostic archived block={block.BlockNumber}: {archivedPath}");
         }
         catch (Exception ex)
@@ -1135,16 +1171,28 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             AcceptedFrameCount: block.AcceptedFrameCount,
             RejectedFrameCount: block.RejectedFrameCount);
 
-    private async Task EnqueuePersistenceAsync(Func<Task> work, Action? onAbandoned = null)
+    private async Task EnqueuePersistenceAsync(Func<Task> work, Action<Exception>? onFailed = null,
+        [CallerMemberName] string operation = "unknown")
     {
-        var item = new DerivedPersistenceWork(work, onAbandoned);
+        var item = new DerivedPersistenceWork(work, onFailed, operation);
         if (!derivedPersistenceQueue.TryEnqueue(item))
         {
-            backendArchiveWarning("保存队列已满，等待磁盘写入；已接收数据继续保存。");
+            // Sustained pressure must not flood the UI and diagnostic writer per block.
+            var now = Stopwatch.GetTimestamp();
+            var previous = Volatile.Read(ref lastQueuePressureWarningTimestamp);
+            if ((previous == 0 || Stopwatch.GetElapsedTime(previous, now) >= TimeSpan.FromSeconds(5)) &&
+                Interlocked.CompareExchange(ref lastQueuePressureWarningTimestamp, now, previous) == previous)
+            {
+                backendArchiveWarning("保存队列已满，等待磁盘写入；已接收数据继续保存。");
+            }
             await derivedPersistenceQueue.EnqueueAsync(item).ConfigureAwait(false);
         }
     }
 
-    private sealed record DerivedPersistenceWork(Func<Task> Execute, Action? OnAbandoned);
+    private sealed record DerivedPersistenceWork(Func<Task> Execute, Action<Exception>? OnFailed, string Operation = "unknown");
     private sealed record LiveCommitWork(RealtimeLiveFrameCommit Commit, TaskCompletionSource Completion);
+    private sealed record TrustedNeutralEvidenceWork(
+        RealtimeRunState State,
+        RealtimeRoiEvidenceCatalogRecord Evidence);
+
 }

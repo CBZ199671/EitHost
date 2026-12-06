@@ -87,7 +87,7 @@ internal sealed class RealtimePreviewPresenter(VisualizationWorkspaceViewModel w
         var lowConfidence = false;
         if (cache.Image is { } image)
         {
-            workspace.RealtimeImageSource = image.Image;
+            ApplyImage(image);
             workspace.RealtimeImageStats = image.Stats;
             lowConfidence = image.LowConfidence;
         }
@@ -155,7 +155,7 @@ internal sealed class RealtimePreviewPresenter(VisualizationWorkspaceViewModel w
         bool? lowConfidence = null;
         if (pending.Image is { } image)
         {
-            workspace.RealtimeImageSource = image.Image;
+            ApplyImage(image);
             workspace.RealtimeImageStats = image.Stats;
             lowConfidence = image.LowConfidence;
         }
@@ -178,7 +178,15 @@ internal sealed class RealtimePreviewPresenter(VisualizationWorkspaceViewModel w
             pending.ReferenceInvalidated,
             lowConfidence,
             pending.LogLines,
-            pending.Image?.LiveFrameCommit);
+            pending.Image?.GetDisplayedCommit(workspace.RealtimeImageComponents.Imaginary),
+            pending.Pseudo3d);
+    }
+
+    private void ApplyImage(RealtimeImagePreviewSnapshot snapshot)
+    {
+        var scalarImage = snapshot.Components is null && snapshot.Notice is null && snapshot.Image is not null;
+        workspace.RealtimeImageSource = workspace.RealtimeImageComponents.SetFrame(snapshot.Components, scalarImage) ?? snapshot.Image;
+        workspace.RealtimeImageNotice = snapshot.Notice ?? string.Empty;
     }
 
     internal void ApplyDemod(RealtimeDemodPreviewSnapshot demod)
@@ -231,7 +239,7 @@ internal sealed class RealtimePreviewPresenter(VisualizationWorkspaceViewModel w
         workspace.RealtimeFixedRoiTemporal = roi.FixedTemporal;
     }
 
-    private void ClearRoi()
+    internal void ClearRoi()
     {
         workspace.RealtimeRoiCurveGeometry = null;
         workspace.RealtimeRoiRawCurveGeometry = null;
@@ -268,4 +276,5 @@ internal sealed record RealtimePreviewUiUpdate(
     bool? ReferenceInvalidated,
     bool? LowConfidenceImage,
     IReadOnlyList<string> LogLines,
-    RealtimeLiveFrameCommit? LiveFrameCommit);
+    RealtimeLiveFrameCommit? LiveFrameCommit,
+    Pseudo3dVisualizationPresentation? Pseudo3d = null);

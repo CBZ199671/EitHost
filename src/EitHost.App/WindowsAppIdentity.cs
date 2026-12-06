@@ -64,6 +64,21 @@ internal static class WindowsAppIdentity
         }
     }
 
+    internal static string? ReadFromWindow(nint windowHandle)
+    {
+        var interfaceId = PropertyStoreInterfaceId;
+        ThrowIfNotOk(SHGetPropertyStoreForWindow(windowHandle, ref interfaceId, out var store),
+            nameof(SHGetPropertyStoreForWindow));
+        try
+        {
+            var key = AppUserModelIdKey;
+            ThrowIfNotOk(store.GetValue(ref key, out var value), "IPropertyStore.GetValue");
+            try { return value.StringValue; }
+            finally { value.Dispose(); }
+        }
+        finally { Marshal.FinalReleaseComObject(store); }
+    }
+
     private static void ThrowIfNotOk(int hResult, string operation)
     {
         if (hResult == 0)
@@ -141,6 +156,10 @@ internal static class WindowsAppIdentity
             pointerValue = Marshal.StringToCoTaskMemUni(value);
             unionTail = 0;
         }
+
+        internal readonly string? StringValue => variantType == (ushort)VarEnum.VT_LPWSTR
+            ? Marshal.PtrToStringUni(pointerValue)
+            : null;
 
         public void Dispose()
         {

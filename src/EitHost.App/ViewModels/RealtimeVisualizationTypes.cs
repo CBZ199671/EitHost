@@ -50,7 +50,26 @@ internal sealed record RealtimeImagePreviewSnapshot(
     ImageSource? Image,
     string Stats,
     bool LowConfidence = false,
-    RealtimeLiveFrameCommit? LiveFrameCommit = null);
+    RealtimeLiveFrameCommit? LiveFrameCommit = null,
+    ReconstructionComponentImages? Components = null,
+    string? Notice = null)
+{
+    internal RealtimeLiveFrameCommit? GetDisplayedCommit(bool imaginary)
+    {
+        if (LiveFrameCommit is null || Components is null) return LiveFrameCommit;
+        var scale = Components.Get(imaginary).Scale;
+        var other = Components.Get(!imaginary).Scale;
+        var presentation = LiveFrameCommit.Presentation with
+        {
+            ImageComponent = imaginary ? "imaginary" : "real",
+            ScaleCenter = scale.Center,
+            ScaleRange = scale.Range,
+            OtherComponentScaleCenter = other.Center,
+            OtherComponentScaleRange = other.Range
+        };
+        return LiveFrameCommit with { Presentation = presentation };
+    }
+}
 
 internal sealed record RealtimePersistedLiveFrameEvidence(
     string SetLabel,
@@ -80,7 +99,10 @@ internal sealed record RealtimeImagePresentationEvidence(
     double? ScaleRange,
     string OverlayDisposition,
     bool LowConfidence,
-    string Stats);
+    string Stats,
+    string? ImageComponent = null,
+    double? OtherComponentScaleCenter = null,
+    double? OtherComponentScaleRange = null);
 
 internal sealed record RealtimeLiveFrameCommit(
     RealtimePersistedLiveFrameEvidence Frame,
@@ -104,10 +126,13 @@ internal sealed record RealtimeVisualizationWorkItem(
     bool NonReplaceable = false,
     RealtimePersistedLiveFrameEvidence? PersistedLiveEvidence = null);
 
-internal sealed record RealtimeNeutralImagePresentation(string Stats, string Activity);
+internal sealed record RealtimeNeutralImagePresentation(string Stats, string Activity,
+    string Notice = "中性基线 · 尚未检出可信变化");
 
 internal sealed class RealtimeDevicePreviewCache
 {
+    internal Guid? ImagingRunId { get; init; }
+
     internal RealtimeRawPreviewSnapshot? Raw { get; set; }
 
     internal RealtimeSignalPreviewSource? SignalSource { get; set; }
@@ -146,6 +171,7 @@ internal sealed class RealtimeDevicePreviewCache
     {
         return new RealtimeDevicePreviewCache
         {
+            ImagingRunId = ImagingRunId,
             Raw = Raw,
             SignalSource = SignalSource,
             BoundaryFit = BoundaryFit,

@@ -230,8 +230,18 @@ public sealed class CanonicalExperimentReplaySource
         return epochs;
     }
 
-    public IReadOnlyList<ImagingReferenceCandidateRecord> ListReferenceCandidates(Guid imagingRunId)
+    public IReadOnlyList<ImagingReferenceCandidateRecord> ListReferenceCandidates(Guid imagingRunId) =>
+        ListReferenceCandidates(imagingRunId, sourceIds: null);
+
+    public IReadOnlyList<ImagingReferenceCandidateRecord> ListReferenceCandidates(
+        Guid imagingRunId,
+        IReadOnlySet<string>? sourceIds)
     {
+        if (sourceIds is { Count: 0 })
+        {
+            return [];
+        }
+
         var candidates = new List<ImagingReferenceCandidateRecord>();
         var artifacts = catalog.ListDerivedArtifacts(imagingRunId)
             .Where(artifact => string.Equals(
@@ -250,16 +260,20 @@ public sealed class CanonicalExperimentReplaySource
                 continue;
             }
 
-            using var file = Hdf5FileAccess.OpenReadWithRetry(path);
+            using var file = new Hdf5OfflineShardReader(path);
             foreach (var artifact in shard.OrderBy(item => item.BlockNumber))
             {
-                var blockRoot = ResolveBlockRoot(file, artifact.BlockNumber);
-                ValidateBlockIdentity(file, imagingRunId, artifact.BlockNumber, blockRoot);
                 var metadata = JsonSerializer.Deserialize<DerivedReferenceCandidateMetadata[]>(
-                        file.Dataset(At(blockRoot, "/candidates/metadata_json")).Read<string>()) ?? [];
-                var voltage = file.Dataset(At(blockRoot, "/candidates/voltage_208")).Read<double[,]>();
-                var real = file.Dataset(At(blockRoot, "/candidates/full_real_256")).Read<double[,]>();
-                var imaginary = file.Dataset(At(blockRoot, "/candidates/full_imaginary_256")).Read<double[,]>();
+                        file.ReadReferenceCandidateMetadata(imagingRunId, artifact.BlockNumber)) ?? [];
+                var selectedRows = Enumerable.Range(0, metadata.Length)
+                    .Where(row => sourceIds is null || sourceIds.Contains(metadata[row].SourceId))
+                    .ToArray();
+                if (selectedRows.Length == 0)
+                {
+                    continue;
+                }
+
+                var (voltage, real, imaginary) = file.ReadReferenceCandidateVectors(artifact.BlockNumber);
                 if (metadata.Length != voltage.GetLength(0) ||
                     metadata.Length != real.GetLength(0) ||
                     metadata.Length != imaginary.GetLength(0))
@@ -267,7 +281,7 @@ public sealed class CanonicalExperimentReplaySource
                     throw new InvalidDataException("Reference candidate metadata/vector row counts differ.");
                 }
 
-                for (var row = 0; row < metadata.Length; row++)
+                foreach (var row in selectedRows)
                 {
                     var item = metadata[row];
                     candidates.Add(new ImagingReferenceCandidateRecord(
@@ -293,8 +307,17 @@ public sealed class CanonicalExperimentReplaySource
         return candidates.OrderBy(candidate => candidate.Sequence).ToArray();
     }
 
-    public ImagingFrameDetail? GetFrame(Guid imagingRunId, int blockNumber)
+    public ImagingFrameDetail? GetFrame(Guid imagingRunId, int blockNumber) =>
+        GetFrame(imagingRunId, blockNumber, null, out _, useCanonicalReconstruction: true);
+
+    internal ImagingFrameDetail? GetFrame(
+        Guid imagingRunId,
+        int blockNumber,
+        ReconstructionLaneFrameCatalogRecord? laneFrame,
+        out DerivedReconstructionMetadata? reconstructionMetadata,
+        bool useCanonicalReconstruction = false)
     {
+        reconstructionMetadata = null;
         var frameCatalog = catalog.GetReplayFrameCatalogData(imagingRunId, blockNumber);
         var run = frameCatalog.Run;
         var block = frameCatalog.Block;
@@ -326,25 +349,29 @@ public sealed class CanonicalExperimentReplaySource
         var rejectedFrames = block.RejectedFrameCount;
         DerivedFrameDiagnosticsMetadata? diagnosticsMetadata = null;
         double[]? measurementWeights = null;
+        double[]? reconstructionWeights = null;
         double[]? electrodeScores = null;
         double[]? faultConfidence = null;
         double[]? conductivity = null;
         double[]? rawConductivity = null;
+        double[]? imaginaryAdmittivity = null;
+        double[]? rawImaginaryAdmittivity = null;
+        double[]? neuralReal = null;
+        double[]? neuralImaginary = null;
         double? imageQuality = null;
+        double? reconstructionImageQuality = null;
         double? conditionNumber = null;
-        DerivedReconstructionMetadata? reconstructionMetadata = null;
         var diagnosticsPath = ResolveArtifactPath(
             run,
             blockNumber,
             "diagnostics",
             $"diagnostics_{blockNumber:D8}.h5",
             artifacts);
-        var reconstructionPath = ResolveArtifactPath(
-            run,
-            blockNumber,
-            "reconstruction",
-            $"recon_{blockNumber:D8}.h5",
-            artifacts);
+        var reconstructionPath = useCanonicalReconstruction
+            ? ResolveArtifactPath(run, blockNumber, "reconstruction", $"recon_{blockNumber:D8}.h5", artifacts)
+            : laneFrame is { ArtifactPath: not null, DatasetPath: not null }
+                ? layout.ResolveArtifactPath(laneFrame.ArtifactPath)
+                : null;
         var sources = new Dictionary<string, BlockArtifactSections>(StringComparer.OrdinalIgnoreCase);
         AddArtifactSection(sources, demodPath, BlockArtifactSections.Demod);
         AddArtifactSection(sources, diagnosticsPath, BlockArtifactSections.Diagnostics);
@@ -353,7 +380,11 @@ public sealed class CanonicalExperimentReplaySource
         {
             using var file = Hdf5FileAccess.OpenReadWithRetry(path);
             var blockRoot = ResolveBlockRoot(file, blockNumber);
-            ValidateBlockIdentity(file, imagingRunId, blockNumber, blockRoot);
+            if (useCanonicalReconstruction ||
+                (sections & (BlockArtifactSections.Demod | BlockArtifactSections.Diagnostics)) != 0)
+            {
+                ValidateBlockIdentity(file, imagingRunId, blockNumber, blockRoot);
+            }
             if ((sections & BlockArtifactSections.Demod) != 0)
             {
                 amplitude = file.Dataset(At(blockRoot, "/demod/mean_amplitude_208")).Read<double[]>();
@@ -395,13 +426,19 @@ public sealed class CanonicalExperimentReplaySource
 
             if ((sections & BlockArtifactSections.Reconstruction) != 0)
             {
-                conductivity = ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/conductivity"));
+                conductivity = laneFrame is null
+                    ? ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/conductivity"))
+                    : ReadRequiredLaneConductivity(file, laneFrame);
                 rawConductivity = ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/raw_conductivity"));
-                imageQuality = ReadFiniteOptional(file, At(blockRoot, "/reconstruction/image_quality_score")) ?? imageQuality;
+                imaginaryAdmittivity = ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/imaginary_admittivity"));
+                rawImaginaryAdmittivity = ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/raw_imaginary_admittivity"));
+                neuralReal = ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/neural_real_contrast"));
+                neuralImaginary = ReadOptional<double[]>(file, At(blockRoot, "/reconstruction/neural_imaginary_contrast"));
+                reconstructionImageQuality = ReadFiniteOptional(file, At(blockRoot, "/reconstruction/image_quality_score"));
                 conditionNumber = ReadFiniteOptional(
                     file,
                     At(blockRoot, "/reconstruction/weighted_system_condition_number"));
-                measurementWeights ??= ReadOptional<double[]>(file, At(blockRoot, "/input/measurement_weight_208"));
+                reconstructionWeights = ReadOptional<double[]>(file, At(blockRoot, "/input/measurement_weight_208"));
                 if (!file.LinkExists(At(blockRoot, "/metadata/reconstruction_json")))
                 {
                     continue;
@@ -412,6 +449,10 @@ public sealed class CanonicalExperimentReplaySource
             }
         }
 
+        measurementWeights = laneFrame is null
+            ? measurementWeights ?? reconstructionWeights
+            : reconstructionWeights ?? (laneFrame.Lane == ReconstructionLane.OfflineComplete ? null : measurementWeights);
+        imageQuality = reconstructionImageQuality ?? imageQuality;
         var referenceEpoch = diagnosticsMetadata?.ReferenceEpoch ?? reconstructionMetadata?.ReferenceEpoch;
         return new ImagingFrameDetail(
             ImagingRunId: imagingRunId,
@@ -478,7 +519,54 @@ public sealed class CanonicalExperimentReplaySource
             CommonScaleNormalizationPolicy: diagnosticsMetadata?.CommonScaleNormalizationPolicy ?? "none",
             CommonScaleNormalizationFactor: diagnosticsMetadata?.CommonScaleNormalizationFactor,
             ReconstructionMeshFingerprint: reconstructionMetadata?.MeshFingerprint,
-            ReconstructionMeshArtifactPath: reconstructionMetadata?.MeshArtifactPath);
+            ReconstructionMeshArtifactPath: reconstructionMetadata?.MeshArtifactPath,
+            ImaginaryAdmittivity: imaginaryAdmittivity,
+            RawImaginaryAdmittivity: rawImaginaryAdmittivity,
+            NeuralRealContrast: neuralReal, NeuralImaginaryContrast: neuralImaginary);
+    }
+
+    private static string ResolveConductivityDatasetPath(string recordedPath, int blockNumber)
+    {
+        var normalized = recordedPath.TrimEnd('/');
+        var historicalGroupPath = DataRootLayout.GetDerivedDatasetPath(blockNumber, "/reconstruction");
+        return string.Equals(normalized, historicalGroupPath, StringComparison.Ordinal)
+            ? DataRootLayout.GetDerivedDatasetPath(blockNumber, "/reconstruction/conductivity")
+            : recordedPath;
+    }
+
+    internal static double[] ReadRequiredLaneConductivity(
+        IH5Group file,
+        ReconstructionLaneFrameCatalogRecord laneFrame)
+    {
+        var blockNumber = laneFrame.SourceBlockNumber;
+        var conductivityPath = ResolveConductivityDatasetPath(laneFrame.DatasetPath!, blockNumber);
+        if (!file.LinkExists(conductivityPath))
+        {
+            throw new InvalidDataException(
+                $"Lane artifact conductivity dataset is missing for block {blockNumber}: {conductivityPath}.");
+        }
+
+        double[] conductivity;
+        try
+        {
+            conductivity = file.Dataset(conductivityPath).Read<double[]>();
+        }
+        catch (Exception ex) when (
+            ex is InvalidCastException ||
+            ex.Message.Contains("cannot be casted to IH5Dataset", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"Lane artifact conductivity path is not a dataset for block {blockNumber}: {conductivityPath}.",
+                ex);
+        }
+
+        if (conductivity.Length == 0 || conductivity.Any(value => !double.IsFinite(value)))
+        {
+            throw new InvalidDataException(
+                $"Lane artifact conductivity dataset is empty or non-finite for block {blockNumber}: {conductivityPath}.");
+        }
+
+        return conductivity;
     }
 
     private string? ResolveArtifactPath(

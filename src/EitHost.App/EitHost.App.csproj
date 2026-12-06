@@ -28,6 +28,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <ApplicationIcon>Assets\EitHost.ico</ApplicationIcon>
     <Version>2.0.25</Version>
     <TargetFramework>net10.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
@@ -36,6 +37,11 @@
     <ServerGarbageCollection>true</ServerGarbageCollection>
     <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Resource Include="$(ApplicationIcon)" />
+    <Resource Include="Assets\Fonts\NotoSansCJKsc-Regular.otf" />
+  </ItemGroup>
 
   <Target Name="KeepHdfPInvokeExternalFromSingleFile"
           BeforeTargets="_ComputeFilesToBundle"

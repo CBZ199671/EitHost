@@ -2,6 +2,7 @@ using System.IO;
 using EitHost.Core.Demodulation;
 using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Reconstruction;
+using EitHost.Core.Reconstruction.Neural;
 
 namespace EitHost.App.ViewModels.Workspaces;
 
@@ -56,12 +57,47 @@ internal sealed class RealtimeReconstructionController
     internal static TimeSpan GetRequestTimeout(
         int completedReconstructionFrames,
         bool backendSessionResetPending,
-        bool backendSessionWarmupPending) =>
+        bool backendSessionWarmupPending,
+        string? reconstructionRoute = null) =>
+        reconstructionRoute == EitHost.Core.Reconstruction.Neural.NeuralRoutes.ResidualUNet ||
         completedReconstructionFrames <= 0 || backendSessionWarmupPending
             ? WarmupTimeout
             : backendSessionResetPending
                 ? BackendResetTimeout
                 : RequestTimeout;
+
+    internal bool TryDeferComplexReconstruction(
+        RealtimeImagingRunConfig config,
+        RealtimeRunState state,
+        bool diagnosticOnly)
+    {
+        if (!config.RequiresBoundaryPhasors) return false;
+
+        var requiresFormalReference = EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute);
+        var waitingForReference = (requiresFormalReference && state.ReferenceIsProvisional) ||
+            state.ReferenceReal208 is null || state.ReferenceImaginary208 is null;
+        if (!waitingForReference && !diagnosticOnly && state.StartupDegradedReference is null)
+            return false;
+
+        // Reference preparation and diagnostic-only blocks are expected acquisition
+        // states, not failed inverse solves. Keep collecting reference candidates.
+        Interlocked.Increment(ref state.SkippedReconstructionBlocks);
+        if (callbacks.ShouldPublishStatus(state))
+        {
+            var generation = state.DynamicKalmanGeneration;
+            var epoch = state.ReferenceEpoch;
+            var reason = waitingForReference
+                ? (requiresFormalReference ? "等待正式复数参考" : "等待复数参考")
+                : "等待合格复数测量";
+            callbacks.PublishReconstructionActivity(config.SetLabel, $"重构状态：{reason}", state, generation, epoch);
+            callbacks.PublishQualityAxes(config.SetLabel, null, null, $"重构质量：{reason}",
+                $"ROI 就绪：否 · {reason}", state, generation, epoch);
+            callbacks.PublishUi(state, generation, epoch, [], waitingForReference
+                ? $"{config.SetLabel} 采集和解调继续，正在{reason}。参考数据备齐后，可点击“建立参考并开始曲线”。"
+                : $"{config.SetLabel} 采集和解调继续，正在等待合格复数测量；信号恢复后自动成像。");
+        }
+        return true;
+    }
 
     internal async Task ExecuteAsync(
         RealtimeImagingRunConfig config,
@@ -81,6 +117,11 @@ internal sealed class RealtimeReconstructionController
         bool publishRoiMeasurement,
         CancellationToken cancellationToken)
     {
+        // A high-quality physics preview already carries both components of its provisional reference.
+        var diagnosticOnly = !block.IsHighQuality || (degradedDemodulation && !state.ReferenceIsProvisional);
+        if (TryDeferComplexReconstruction(config, state, diagnosticOnly))
+            return;
+
         var dynamicGeneration = state.DynamicKalmanGeneration;
         var referenceEpoch = state.ReferenceEpoch;
         var referenceLockKind = state.ActiveReferenceLockKind;
@@ -89,7 +130,7 @@ internal sealed class RealtimeReconstructionController
             config.EnableDynamicKalman &&
             !degradedDemodulation &&
             state.DynamicKalmanResetPending,
-            Volatile.Read(ref state.BackendSessionWarmupPending));
+            Volatile.Read(ref state.BackendSessionWarmupPending), config.ReconstructionRoute);
         var hasAutomaticTimeout = timeout != Timeout.InfiniteTimeSpan;
         var timeoutLabel = hasAutomaticTimeout
             ? FormattableString.Invariant($"{timeout.TotalSeconds:F0}s")
@@ -113,7 +154,8 @@ internal sealed class RealtimeReconstructionController
                     : config.DynamicKalmanMode;
             var holdDynamic = boundaryChangeDecision is not null &&
                 EcdCwrBoundaryChangeReconstructionDisposition.FromDecision(boundaryChangeDecision).HoldDynamicState;
-            var dynamicKalman = config.EnableDynamicKalman && !degradedDemodulation && !holdDynamic
+            var neuralRoute = EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute);
+            var dynamicKalman = config.EnableDynamicKalman && !neuralRoute && !degradedDemodulation && !holdDynamic
                 ? new RealtimeDynamicKalmanOptions(
                     sessionId: $"{config.ImagingRunId:N}:ref{dynamicGeneration}",
                     fingerprint: FormattableString.Invariant(
@@ -139,7 +181,7 @@ internal sealed class RealtimeReconstructionController
                     ?? config.ExcitationSettings.ChannelCycles,
                 config.MeshSize,
                 config.DifferenceLambda,
-                config.PersistReconstructionResults,
+                config.RetainBackendExchange,
                 config.ReconstructionRoute,
                 config.CustomLambdaEnabled,
                 config.DifferenceOrientation,
@@ -149,7 +191,22 @@ internal sealed class RealtimeReconstructionController
                 ReconstructionScale.ModelRelative,
                 state.ReferenceUsesCommonScaleNormalization
                     ? ReconstructionScale.CommonScaleNormalizedRelativeProvenance
-                    : ReconstructionScale.NormalizedModelProvenance);
+                    : ReconstructionScale.NormalizedModelProvenance)
+            {
+                BoundMesh = persistence.GetWorkerMesh()
+            };
+            if (config.RequiresBoundaryPhasors)
+            {
+                request = request with
+                {
+                    ComplexMeasurements = neuralRoute
+                        ? new ComplexBoundaryMeasurements(state.ReferenceReal208!, state.ReferenceImaginary208!,
+                            block.MeanReal208, block.MeanImaginary208,
+                            ApplicationCoordinatorViewModel.NeuralIdentity(config.Pairing))
+                        : BoundaryVoltagePhasors.ForPhysics(state.ReferenceReal208!, state.ReferenceImaginary208!,
+                            block.MeanReal208, block.MeanImaginary208, block.MeanAmplitude208, target, config.PhaseCalibration)
+                };
+            }
             var reconstructionTask = backend.ReconstructAsync(request, requestTimeout.Token);
             var boundedReconstructionTask = hasAutomaticTimeout
                 ? reconstructionTask.WaitAsync(timeout + TimeSpan.FromMilliseconds(250), cancellationToken)
@@ -384,7 +441,7 @@ internal sealed class RealtimeReconstructionController
 
         // Bind and verify the one DataRoot-wide canonical mesh before this result can
         // affect state, rendering, ROI, replay evidence, or persistence.
-        _ = await persistence.EnsureCanonicalMeshAsync(
+        var meshReference = await persistence.EnsureCanonicalMeshAsync(
             config,
             state,
             result,
@@ -422,7 +479,8 @@ internal sealed class RealtimeReconstructionController
             target,
             measurementWeights,
             weightPolicyVersion,
-            dynamicKalman).ConfigureAwait(false);
+            dynamicKalman,
+            meshReference).ConfigureAwait(false);
         if (!state.TryRecordReconstructionSuccess(
                 acceptedDynamicGeneration,
                 referenceEpoch,
@@ -609,6 +667,7 @@ internal sealed class RealtimeReconstructionController
                 result = result with
                 {
                     Conductivity = raw.ToArray(),
+                    ImaginaryAdmittivity = result.RawImaginaryAdmittivity,
                     DynamicKalmanAction = "static_guard_reset",
                     DynamicKalmanFallback = true
                 };

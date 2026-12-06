@@ -322,7 +322,7 @@ internal sealed class RealtimeReferenceLifecycleController
                 }
             }
 
-            if (config.PersistImagingFrames)
+            if (config.PersistAllDemodulatedBlocks)
             {
                 persistedCandidates.Add(new ImagingReferenceCandidateRecord(
                     config.ImagingRunId,
@@ -494,7 +494,7 @@ internal sealed class RealtimeReferenceLifecycleController
         }
 
         callbacks.ClearCompletedCalibrations(config.SetLabel);
-        if (config.PersistImagingFrames)
+        if (config.PersistAllDemodulatedBlocks)
         {
             derivedPersistence.PersistReferenceEpoch(config, state, replacement);
         }

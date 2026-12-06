@@ -136,4 +136,7 @@ public sealed record ReconstructionFramePresentation(
     string[]? ElectrodeStates = null,
     string? ContactSummary = null,
     string? ContactEvidencePolicy = null,
-    string? BoundaryChangeAction = null);
+    string? BoundaryChangeAction = null,
+    string? ImageComponent = null,
+    double? OtherComponentScaleCenter = null,
+    double? OtherComponentScaleRange = null);

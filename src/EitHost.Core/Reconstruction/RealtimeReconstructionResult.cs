@@ -48,6 +48,14 @@ public sealed record RealtimeReconstructionResult(
 {
     public Acquisition.Pseudo3dAcquisitionStamp? TimeDivision { get; init; }
 
+    public double[]? NeuralRealContrast { get; init; }
+    public double[]? ImaginaryAdmittivity { get; init; }
+    public double[]? RawImaginaryAdmittivity { get; init; }
+    public double[]? MeasuredVoltageFitImaginary208 { get; init; }
+    public double[]? SimulatedVoltageFitImaginary208 { get; init; }
+    public double[]? NeuralImaginaryContrast { get; init; }
+    public string? NeuralModelProvenance { get; init; }
+
     private ReconstructionMeshIndexMetadata EffectiveMeshIndexMetadata =>
         MeshIndexMetadata ?? ReconstructionMeshIndexMetadata.LegacyCell;
 

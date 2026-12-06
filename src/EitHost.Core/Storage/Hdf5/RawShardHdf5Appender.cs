@@ -17,12 +17,14 @@ internal sealed record RawShardAppendContext(
     Hdf5ExcitationMetadata Excitation,
     Usb2070AcquisitionMetadata Acquisition,
     RawSegmentDemodulationMetadata Demodulation,
-    IReadOnlyList<RawAcquisitionDiscontinuityEvent> Discontinuities,
+    IReadOnlyList<RawAcquisitionDiscontinuityEvent> PendingEvents,
+    long CommittedEventCount,
     long FrameRows,
     long CapacityRows);
 
 internal sealed class RawShardHdf5Appender
 {
+    internal const string EventCountPath = "/metadata/acquisition/committed_event_count";
     private const int TargetChunkBytes = 128 * 1024;
 
     public void Create(
@@ -83,6 +85,12 @@ internal sealed class RawShardHdf5Appender
         ArgumentNullException.ThrowIfNull(session);
         session.ThrowIfClosed();
         Validate(context, values, valueOffset, valueCount);
+        if (context.PendingEvents.Count > 0)
+        {
+            // Make the timing evidence durable before any of its ADC rows can become visible.
+            AppendPendingEvents(session.FileIdentifier, context);
+            EnsureSuccess(H5F.flush(session.FileIdentifier, H5F.scope_t.GLOBAL), "flush raw event evidence before ADC");
+        }
         return AppendValues(session.FileIdentifier, context, values, valueOffset, valueCount);
     }
 
@@ -130,6 +138,8 @@ internal sealed class RawShardHdf5Appender
                 file,
                 "/metadata",
                 RawSegmentHdf5Writer.CreateMetadataGroup(metadata));
+            Hdf5IncrementalStageAppender.ReplaceContentValue(file, EventCountPath, 0L);
+            AppendPendingEvents(file, context);
             UpdateStorageMetadata(file, context, rows);
             Hdf5IncrementalStageAppender.ReplaceContentValue(file, "/metadata/run/compression_policy", RawCompressionPolicy.Id);
             EnsureSuccess(H5F.flush(file, H5F.scope_t.GLOBAL), "flush new raw shard");
@@ -290,39 +300,134 @@ internal sealed class RawShardHdf5Appender
             file,
             "/metadata/run/sample_rows",
             sampleRows);
-        Hdf5IncrementalStageAppender.ReplaceContentValue(
-            file,
-            "/metadata/acquisition/has_discontinuity",
-            context.Discontinuities.Count > 0);
-        if (context.Discontinuities.Count > 0)
-        {
-            var ranges = new long[context.Discontinuities.Count, 2];
-            var detectedAt = new string[context.Discontinuities.Count];
-            var reasons = new string[context.Discontinuities.Count];
-            for (var index = 0; index < context.Discontinuities.Count; index++)
-            {
-                var item = context.Discontinuities[index];
-                ranges[index, 0] = item.StartSampleIndex;
-                ranges[index, 1] = item.EndSampleIndex;
-                detectedAt[index] = item.DetectedAt.ToUniversalTime().ToString("O");
-                reasons[index] = item.Reason;
-            }
+        UpdateStorageMetadata(file, context, sampleRows);
+    }
 
-            Hdf5IncrementalStageAppender.ReplaceContentValue(
-                file,
-                "/metadata/acquisition/overflow_events",
-                ranges);
-            Hdf5IncrementalStageAppender.ReplaceContentValue(
-                file,
-                "/metadata/acquisition/overflow_event_detected_at_utc",
-                detectedAt);
-            Hdf5IncrementalStageAppender.ReplaceContentValue(
-                file,
-                "/metadata/acquisition/overflow_event_reason",
-                reasons);
+    private static void AppendPendingEvents(long file, RawShardAppendContext context)
+    {
+        var events = context.PendingEvents;
+        if (events.Count == 0) return;
+        var ranges = new long[events.Count, 2];
+        var timestamps = new string[events.Count];
+        var reasons = new string[events.Count];
+        for (var i = 0; i < events.Count; i++)
+        {
+            ranges[i, 0] = events[i].StartSampleIndex;
+            ranges[i, 1] = events[i].EndSampleIndex;
+            timestamps[i] = events[i].DetectedAt.ToUniversalTime().ToString("O");
+            reasons[i] = events[i].Reason;
         }
 
-        UpdateStorageMetadata(file, context, sampleRows);
+        var offset = checked((ulong)context.CommittedEventCount);
+        const string prefix = "/metadata/acquisition/";
+        WriteEventColumn(file, prefix + "overflow_events", H5T.NATIVE_INT64, offset, ranges);
+        var stringType = H5T.copy(H5T.C_S1);
+        EnsureValid(stringType, "copy raw event string type");
+        try
+        {
+            EnsureSuccess(H5T.set_size(stringType, H5T.VARIABLE), "set variable-length raw event strings");
+            EnsureSuccess(H5T.set_cset(stringType, H5T.cset_t.UTF8), "set raw event encoding");
+            WriteEventColumn(file, prefix + "overflow_event_detected_at_utc", stringType, offset, timestamps);
+            WriteEventColumn(file, prefix + "overflow_event_reason", stringType, offset, reasons);
+        }
+        finally { H5T.close(stringType); }
+
+        if (offset == 0)
+            Hdf5IncrementalStageAppender.ReplaceContentValue(file, prefix + "has_discontinuity", true);
+        // Publish the count in place, only after all three columns have been written.
+        var marker = H5D.open(file, EventCountPath);
+        EnsureValid(marker, "open raw event checkpoint");
+        try
+        {
+            var count = new[] { checked(context.CommittedEventCount + events.Count) };
+            var handle = GCHandle.Alloc(count, GCHandleType.Pinned);
+            try
+            {
+                EnsureSuccess(H5D.write(marker, H5T.NATIVE_INT64, H5S.ALL, H5S.ALL, H5P.DEFAULT, handle.AddrOfPinnedObject()),
+                    "commit raw event count");
+            }
+            finally { handle.Free(); }
+        }
+        finally { H5D.close(marker); }
+    }
+
+    // The on-disk paths, shapes and types are unchanged. Use the committed offset so
+    // retrying a partially written checkpoint overwrites its tail instead of duplicating it.
+    private static void WriteEventColumn(long file, string path, long type, ulong offset, Array values)
+    {
+        ulong[] count = values.Rank == 2 ? [(ulong)values.GetLength(0), 2] : [(ulong)values.Length];
+        ulong[] start = new ulong[count.Length];
+        start[0] = offset;
+        var exists = H5L.exists(file, path);
+        EnsureSuccess(exists, $"locate raw event column '{path}'");
+        if (exists == 0 && offset != 0) throw new InvalidDataException($"Missing committed raw event column '{path}'.");
+        var dataset = exists > 0 ? H5D.open(file, path) : CreateEventColumn(file, path, type, count);
+        EnsureValid(dataset, $"open raw event column '{path}'");
+        long currentSpace = -1, fileSpace = -1, memorySpace = -1;
+        try
+        {
+            currentSpace = H5D.get_space(dataset);
+            EnsureValid(currentSpace, "get raw event dimensions");
+            var dimensions = new ulong[count.Length];
+            if (H5S.get_simple_extent_ndims(currentSpace) != count.Length)
+                throw new InvalidDataException($"Unexpected raw event rank for '{path}'.");
+            EnsureSuccess(H5S.get_simple_extent_dims(currentSpace, dimensions, null), "read raw event dimensions");
+            var end = checked(offset + count[0]);
+            if ((dimensions[0] != offset && dimensions[0] != end) || (count.Length == 2 && dimensions[1] != 2))
+                throw new InvalidDataException($"Inconsistent committed raw event count for '{path}'.");
+            dimensions[0] = end;
+            EnsureSuccess(H5D.set_extent(dataset, dimensions), "extend raw event column");
+            fileSpace = H5D.get_space(dataset);
+            EnsureValid(fileSpace, "get extended raw event dimensions");
+            EnsureSuccess(H5S.select_hyperslab(fileSpace, H5S.seloper_t.SET, start, null, count, null),
+                "select pending raw events");
+            memorySpace = H5S.create_simple(count.Length, count, null);
+            EnsureValid(memorySpace, "create raw event memory space");
+            if (values is string[] text)
+                Hdf5IncrementalStageAppender.WriteStringArrayValues(dataset, type, memorySpace, fileSpace, text, path);
+            else
+            {
+                var handle = GCHandle.Alloc(values, GCHandleType.Pinned);
+                try
+                {
+                    EnsureSuccess(H5D.write(dataset, type, memorySpace, fileSpace, H5P.DEFAULT, handle.AddrOfPinnedObject()),
+                        "write raw event ranges");
+                }
+                finally { handle.Free(); }
+            }
+        }
+        finally
+        {
+            if (memorySpace >= 0) H5S.close(memorySpace);
+            if (fileSpace >= 0) H5S.close(fileSpace);
+            if (currentSpace >= 0) H5S.close(currentSpace);
+            H5D.close(dataset);
+        }
+    }
+
+    private static long CreateEventColumn(long file, string path, long type, ulong[] shape)
+    {
+        var dimensions = (ulong[])shape.Clone();
+        var maximum = (ulong[])shape.Clone();
+        var chunks = (ulong[])shape.Clone();
+        dimensions[0] = 0;
+        maximum[0] = H5S.UNLIMITED;
+        chunks[0] = 64;
+        var space = H5S.create_simple(shape.Length, dimensions, maximum);
+        EnsureValid(space, "create extendable raw event dimensions");
+        var properties = -1L;
+        try
+        {
+            properties = H5P.create(H5P.DATASET_CREATE);
+            EnsureValid(properties, "create raw event properties");
+            EnsureSuccess(H5P.set_chunk(properties, chunks.Length, chunks), "configure raw event chunks");
+            return H5D.create(file, path, type, space, H5P.DEFAULT, properties, H5P.DEFAULT);
+        }
+        finally
+        {
+            if (properties >= 0) H5P.close(properties);
+            H5S.close(space);
+        }
     }
 
     private static void UpdateStorageMetadata(
@@ -436,7 +541,7 @@ internal sealed class RawShardHdf5Appender
 
     private sealed class RawShardMetadataView(
         RawShardAppendContext context,
-        int sampleRows) : IRawSegmentWriteData
+        int sampleRows) : IRawSegmentMetadata
     {
         public Guid ExperimentRunId => context.ExperimentRunId;
         public Guid SessionId => context.SessionId;
@@ -448,10 +553,11 @@ internal sealed class RawShardHdf5Appender
         public Hdf5ExcitationMetadata Excitation => context.Excitation;
         public Usb2070AcquisitionMetadata Acquisition => context.Acquisition;
         public RawSegmentDemodulationMetadata Demodulation => context.Demodulation;
-        public IReadOnlyList<RawAcquisitionDiscontinuityEvent> Discontinuities => context.Discontinuities;
+        // The appendable event columns are created separately after the static metadata.
+        public IReadOnlyList<RawAcquisitionDiscontinuityEvent> Discontinuities => [];
         public int SampleRows => sampleRows;
         public int ChannelCount => context.Device.MeasurementChannelCount;
-        public object CreateAdcDataset() => throw new NotSupportedException();
+
     }
 }
 

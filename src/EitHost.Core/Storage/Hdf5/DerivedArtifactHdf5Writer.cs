@@ -44,30 +44,7 @@ public sealed class DerivedArtifactHdf5Writer
                 block.StartSampleIndex,
                 block.EndSampleIndex),
             new StageTiming("demod", data.AcquiredAt, data.ProcessedAt),
-            snapshot =>
-            {
-                var demod = new H5Group
-                {
-                    ["mean_amplitude_208"] = block.MeanAmplitude208,
-                    ["mean_real_208"] = block.MeanReal208,
-                    ["mean_imaginary_208"] = block.MeanImaginary208,
-                    ["mean_full_amplitude_256"] = block.MeanFullAmplitude256,
-                    ["mean_full_real_256"] = block.MeanFullReal256,
-                    ["mean_full_imaginary_256"] = block.MeanFullImaginary256
-                };
-                if (block.TimeDivision is { } stamp)
-                    demod["time_division_json"] = JsonSerializer.Serialize(stamp);
-                snapshot.Content["demod"] = demod;
-                snapshot.Content["quality"] = new H5Group
-                {
-                    ["weight"] = block.QualityWeight,
-                    ["is_high_quality"] = block.IsHighQuality,
-                    ["accepted_frames"] = block.AcceptedFrameCount,
-                    ["rejected_frames"] = block.RejectedFrameCount,
-                    ["uniform_integration_stable"] = block.UniformIntegrationStable,
-                    ["uniform_integration_instability"] = block.UniformIntegrationInstability
-                };
-            });
+            BuildDemodStage(block));
     }
 
     public void WriteReconstruction(string filePath, DerivedReconstructionData data)
@@ -87,6 +64,22 @@ public sealed class DerivedArtifactHdf5Writer
         if (data.RawConductivity is { Length: > 0 } rawConductivity)
         {
             reconstruction["raw_conductivity"] = rawConductivity;
+        }
+        if (data.ImaginaryAdmittivity is { } imaginary)
+        {
+            if (imaginary.Length != data.Conductivity.Length)
+                throw new InvalidDataException("复导纳率的实部与虚部长度不一致。");
+            reconstruction["imaginary_admittivity"] = imaginary;
+        }
+        if (data.RawImaginaryAdmittivity is { } rawImaginary)
+            reconstruction["raw_imaginary_admittivity"] = rawImaginary;
+        if (data.NeuralRealContrast is { } neuralReal && data.NeuralImaginaryContrast is { } neuralImaginary)
+        {
+            if (neuralReal.Length != data.Conductivity.Length || neuralImaginary.Length != neuralReal.Length)
+                throw new InvalidDataException("Neural complex output length mismatch.");
+            reconstruction["neural_real_contrast"] = neuralReal;
+            reconstruction["neural_imaginary_contrast"] = neuralImaginary;
+            reconstruction["neural_model_provenance"] = data.NeuralModelProvenance ?? string.Empty;
         }
 
         var input = new H5Group();
@@ -136,28 +129,6 @@ public sealed class DerivedArtifactHdf5Writer
     {
         ArgumentNullException.ThrowIfNull(data);
         var frame = data.Frame;
-        var diagnostics = new H5Group
-        {
-            ["metadata_json"] = JsonSerializer.Serialize(DerivedFrameDiagnosticsMetadata.From(frame))
-        };
-        AddOptional(diagnostics, "measurement_weight_208", frame.MeasurementWeight208);
-        AddOptional(diagnostics, "electrode_scores", frame.ElectrodeScores);
-        AddOptional(diagnostics, "fault_confidence", frame.FaultConfidence);
-
-        H5Group? replayOverride = null;
-        if (data.PersistReplayDemodOverride)
-        {
-            replayOverride = new H5Group
-            {
-                ["mean_amplitude_208"] = frame.MeanAmplitude208,
-                ["mean_real_208"] = frame.MeanReal208,
-                ["mean_imaginary_208"] = frame.MeanImaginary208,
-                ["mean_full_amplitude_256"] = frame.MeanFullAmplitude256 ?? [],
-                ["mean_full_real_256"] = frame.MeanFullReal256 ?? [],
-                ["mean_full_imaginary_256"] = frame.MeanFullImaginary256 ?? []
-            };
-        }
-
         WriteBlockStage(
             filePath,
             new BlockIdentity(
@@ -166,14 +137,7 @@ public sealed class DerivedArtifactHdf5Writer
                 data.SourceStartSampleIndex,
                 data.SourceEndSampleIndex),
             new StageTiming("diagnostics", data.AcquiredAt, data.ProcessedAt),
-            snapshot =>
-            {
-                snapshot.Content["diagnostics"] = diagnostics;
-                if (replayOverride is not null)
-                {
-                    snapshot.Content["replay_demod_override"] = replayOverride;
-                }
-            });
+            BuildDiagnosticsStage(data));
     }
 
     public void WriteReferenceEpoch(string filePath, ImagingReferenceEpochRecord epoch)
@@ -276,14 +240,120 @@ public sealed class DerivedArtifactHdf5Writer
         WriteAtomicIfMissing(filePath, file);
     }
 
+    /// <summary>
+    /// Writes the demod and frame-diagnostics stages of one block during a single
+    /// derived-artifact pass: one existence check, one identity/stage validation, one
+    /// read-write open, and two flushes for both stages instead of the same cost per
+    /// stage. Stage order and completion markers match calling
+    /// <see cref="WriteDemodulatedBlock"/> then <see cref="WriteFrameDiagnostics"/>;
+    /// both entry points stay idempotent and safe to mix.
+    /// </summary>
+    public void WriteDemodulatedBlockWithDiagnostics(
+        string filePath,
+        DerivedDemodulatedBlockData demod,
+        DerivedFrameDiagnosticsData diagnostics)
+    {
+        ArgumentNullException.ThrowIfNull(demod);
+        ArgumentNullException.ThrowIfNull(diagnostics);
+        var block = demod.Block;
+        if (diagnostics.Frame.ImagingRunId != demod.ExperimentRunId ||
+            diagnostics.Frame.BlockNumber != block.BlockNumber ||
+            diagnostics.SourceStartSampleIndex != block.StartSampleIndex ||
+            diagnostics.SourceEndSampleIndex != block.EndSampleIndex)
+        {
+            throw new InvalidDataException(
+                "Demod and frame-diagnostics identity does not match the block being merged.");
+        }
+
+        WriteBlockStages(
+            filePath,
+            new BlockIdentity(
+                demod.ExperimentRunId,
+                block.BlockNumber,
+                block.StartSampleIndex,
+                block.EndSampleIndex),
+            [
+                (
+                    new StageTiming("demod", demod.AcquiredAt, demod.ProcessedAt),
+                    BuildDemodStage(block)),
+                (
+                    new StageTiming("diagnostics", diagnostics.AcquiredAt, diagnostics.ProcessedAt),
+                    BuildDiagnosticsStage(diagnostics))
+            ]);
+    }
+
+    private static Action<BlockArtifactSnapshot> BuildDemodStage(RealtimeDemodulatedBlock block) =>
+        snapshot =>
+        {
+            var demod = new H5Group
+            {
+                ["mean_amplitude_208"] = block.MeanAmplitude208,
+                ["mean_real_208"] = block.MeanReal208,
+                ["mean_imaginary_208"] = block.MeanImaginary208,
+                ["mean_full_amplitude_256"] = block.MeanFullAmplitude256,
+                ["mean_full_real_256"] = block.MeanFullReal256,
+                ["mean_full_imaginary_256"] = block.MeanFullImaginary256
+            };
+            if (block.TimeDivision is { } stamp)
+                demod["time_division_json"] = JsonSerializer.Serialize(stamp);
+            snapshot.Content["demod"] = demod;
+            snapshot.Content["quality"] = new H5Group
+            {
+                ["weight"] = block.QualityWeight,
+                ["is_high_quality"] = block.IsHighQuality,
+                ["accepted_frames"] = block.AcceptedFrameCount,
+                ["rejected_frames"] = block.RejectedFrameCount,
+                ["uniform_integration_stable"] = block.UniformIntegrationStable,
+                ["uniform_integration_instability"] = block.UniformIntegrationInstability
+            };
+        };
+
+    private static Action<BlockArtifactSnapshot> BuildDiagnosticsStage(DerivedFrameDiagnosticsData data) =>
+        snapshot =>
+        {
+            var frame = data.Frame;
+            var diagnostics = new H5Group
+            {
+                ["metadata_json"] = JsonSerializer.Serialize(DerivedFrameDiagnosticsMetadata.From(frame))
+            };
+            AddOptional(diagnostics, "measurement_weight_208", frame.MeasurementWeight208);
+            AddOptional(diagnostics, "electrode_scores", frame.ElectrodeScores);
+            AddOptional(diagnostics, "fault_confidence", frame.FaultConfidence);
+
+            snapshot.Content["diagnostics"] = diagnostics;
+            if (data.PersistReplayDemodOverride)
+            {
+                snapshot.Content["replay_demod_override"] = new H5Group
+                {
+                    ["mean_amplitude_208"] = frame.MeanAmplitude208,
+                    ["mean_real_208"] = frame.MeanReal208,
+                    ["mean_imaginary_208"] = frame.MeanImaginary208,
+                    ["mean_full_amplitude_256"] = frame.MeanFullAmplitude256 ?? [],
+                    ["mean_full_real_256"] = frame.MeanFullReal256 ?? [],
+                    ["mean_full_imaginary_256"] = frame.MeanFullImaginary256 ?? []
+                };
+            }
+        };
+
     private static void WriteBlockStage(
         string filePath,
         BlockIdentity identity,
         StageTiming timing,
-        Action<BlockArtifactSnapshot> applyStage)
+        Action<BlockArtifactSnapshot> applyStage) =>
+        WriteBlockStages(filePath, identity, [(timing, applyStage)]);
+
+    private static void WriteBlockStages(
+        string filePath,
+        BlockIdentity identity,
+        IReadOnlyList<(StageTiming Timing, Action<BlockArtifactSnapshot> Apply)> stageWrites)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        ArgumentNullException.ThrowIfNull(applyStage);
+        ArgumentNullException.ThrowIfNull(stageWrites);
+        if (stageWrites.Count == 0)
+        {
+            throw new ArgumentException("At least one derived stage is required.", nameof(stageWrites));
+        }
+
         var fullPath = Path.GetFullPath(filePath);
         var blockRoot = DataRootLayout.IsCanonicalDerivedShardPath(fullPath) ||
                         DataRootLayout.IsCanonicalOfflineDerivedShardPath(fullPath)
@@ -297,44 +367,32 @@ public sealed class DerivedArtifactHdf5Writer
             {
                 var firstStage = CreateStageArtifact(
                     identity,
-                    timing,
-                    timing.Stage,
+                    stageWrites[0].Timing,
+                    stageWrites[0].Timing.Stage,
                     includeCompletionMarker: false,
-                    applyStage);
-                WriteNativeAtomic(fullPath, firstStage.Content, timing.Stage, blockRoot);
+                    stageWrites[0].Apply);
+                WriteNativeAtomic(fullPath, firstStage.Content, stageWrites[0].Timing.Stage, blockRoot);
+                if (stageWrites.Count == 1)
+                {
+                    return;
+                }
+
+                // The freshly created artifact already carries the first stage marker;
+                // append the remaining stages in one open so their metadata behaves
+                // exactly like sequential single-stage writes ("combined" run stage).
+                AppendStagesAtomic(fullPath, identity, stageWrites, 1, hasCommittedStage: true, blockRoot);
                 return;
             }
 
-            bool hasCommittedStage;
-            bool requiresLegacyMigration;
-            using (var file = Hdf5FileAccess.OpenReadWithRetry(fullPath))
-            {
-                if (blockRoot.Length > 0 && file.LinkExists("/metadata/run/block_number"))
-                {
-                    blockRoot = string.Empty;
-                }
-
-                var blockExists = blockRoot.Length == 0 || file.LinkExists(blockRoot);
-                if (!blockExists)
-                {
-                    hasCommittedStage = false;
-                    requiresLegacyMigration = false;
-                }
-                else
-                {
-                    ValidateBlockIdentity(file, identity, blockRoot);
-                    if (IsStageCommitted(file, timing.Stage, blockRoot))
-                    {
-                        return;
-                    }
-
-                    hasCommittedStage = HasAnyCommittedStage(file, blockRoot);
-                    requiresLegacyMigration = blockRoot.Length == 0 && !string.Equals(
-                        ReadOptionalString(file, "/metadata/run/artifact_format"),
-                        "derived_block_v2",
-                        StringComparison.Ordinal);
-                }
-            }
+            var inspected = Hdf5BlockStageInspector.Inspect(fullPath, blockRoot,
+                identity.ExperimentRunId, identity.BlockNumber,
+                identity.SourceStartSampleIndex, identity.SourceEndSampleIndex,
+                stageWrites.Select(write => write.Timing.Stage).ToArray());
+            blockRoot = inspected.BlockRoot;
+            var hasCommittedStage = inspected.HasCommittedStage;
+            var requiresLegacyMigration = inspected.RequiresLegacyMigration;
+            var stagesCommitted = inspected.StagesCommitted;
+            if (stagesCommitted.All(committed => committed)) return;
 
             if (requiresLegacyMigration)
             {
@@ -343,18 +401,54 @@ public sealed class DerivedArtifactHdf5Writer
                 hasCommittedStage = legacy.Stages.Count > 0;
             }
 
+            AppendStagesAtomic(
+                fullPath,
+                identity,
+                stageWrites,
+                0,
+                hasCommittedStage,
+                blockRoot,
+                stagesCommitted);
+        }
+    }
+
+    private static void AppendStagesAtomic(
+        string fullPath,
+        BlockIdentity identity,
+        IReadOnlyList<(StageTiming Timing, Action<BlockArtifactSnapshot> Apply)> stageWrites,
+        int firstIndex,
+        bool hasCommittedStage,
+        string blockRoot,
+        IReadOnlyList<bool>? stagesCommitted = null)
+    {
+        var appendedStages = new List<(H5File Content, string Stage)>();
+        var anyCommittedStage = hasCommittedStage;
+        for (var index = firstIndex; index < stageWrites.Count; index++)
+        {
+            if (stagesCommitted?[index] == true)
+            {
+                continue;
+            }
+
+            var timing = stageWrites[index].Timing;
             var appendedStage = CreateStageArtifact(
                 identity,
                 timing,
-                hasCommittedStage ? "combined" : timing.Stage,
+                anyCommittedStage ? "combined" : timing.Stage,
                 includeCompletionMarker: false,
-                applyStage);
-            Hdf5IncrementalStageAppender.Append(
-                fullPath,
-                appendedStage.Content,
-                timing.Stage,
-                blockRoot);
+                stageWrites[index].Apply);
+            appendedStages.Add((appendedStage.Content, timing.Stage));
+            anyCommittedStage = true;
         }
+
+        if (appendedStages.Count == 0)
+        {
+            return;
+        }
+
+        // The appender applies stages in order inside one open, so shared run metadata
+        // ends with the last appended stage exactly as sequential writes would leave it.
+        Hdf5IncrementalStageAppender.Append(fullPath, appendedStages, blockRoot);
     }
 
     private static BlockArtifactSnapshot CreateStageArtifact(
@@ -375,35 +469,6 @@ public sealed class DerivedArtifactHdf5Writer
             includeCompletionMarker);
         return snapshot;
     }
-
-    private static bool IsStageCommitted(IH5Group file, string stage, string blockRoot = "")
-    {
-        var completionPath = Prefix(blockRoot, $"/metadata/stages/{stage}/complete");
-        if (file.LinkExists(completionPath))
-        {
-            return file.Dataset(completionPath).Read<int>() == 1;
-        }
-
-        var artifactFormat = ReadOptionalString(
-            file,
-            Prefix(blockRoot, "/metadata/run/artifact_format"));
-        return !string.Equals(artifactFormat, "derived_block_v2", StringComparison.Ordinal) &&
-               StagePayloadExists(file, stage, blockRoot);
-    }
-
-    private static bool HasAnyCommittedStage(IH5Group file, string blockRoot = "") =>
-        new[] { "demod", "diagnostics", "reconstruction", "reference_candidates" }
-            .Any(stage => IsStageCommitted(file, stage, blockRoot));
-
-    private static bool StagePayloadExists(IH5Group file, string stage, string blockRoot = "") =>
-        stage switch
-        {
-            "demod" => file.LinkExists(Prefix(blockRoot, "/demod")),
-            "diagnostics" => file.LinkExists(Prefix(blockRoot, "/diagnostics")),
-            "reconstruction" => file.LinkExists(Prefix(blockRoot, "/reconstruction")),
-            "reference_candidates" => file.LinkExists(Prefix(blockRoot, "/candidates")),
-            _ => false
-        };
 
     private static BlockArtifactSnapshot ReadLegacyBlockArtifact(
         string filePath,
@@ -496,6 +561,12 @@ public sealed class DerivedArtifactHdf5Writer
                 reconstruction,
                 "/reconstruction/raw_conductivity",
                 "raw_conductivity");
+            CopyOptionalLegacyDoubleArray(file, reconstruction, "/reconstruction/imaginary_admittivity", "imaginary_admittivity");
+            CopyOptionalLegacyDoubleArray(file, reconstruction, "/reconstruction/raw_imaginary_admittivity", "raw_imaginary_admittivity");
+            CopyOptionalLegacyDoubleArray(file, reconstruction, "/reconstruction/neural_real_contrast", "neural_real_contrast");
+            CopyOptionalLegacyDoubleArray(file, reconstruction, "/reconstruction/neural_imaginary_contrast", "neural_imaginary_contrast");
+            if (ReadOptionalString(file, "/reconstruction/neural_model_provenance") is { } provenance)
+                reconstruction["neural_model_provenance"] = provenance;
             snapshot.Content["reconstruction"] = reconstruction;
             var input = new H5Group();
             CopyOptionalLegacyDoubleArray(file, input, "/input/reference_voltage_208", "reference_voltage_208");
@@ -631,6 +702,11 @@ public sealed class DerivedArtifactHdf5Writer
             "/replay_demod_override/mean_full_imaginary_256",
             "/reconstruction/conductivity",
             "/reconstruction/raw_conductivity",
+            "/reconstruction/imaginary_admittivity",
+            "/reconstruction/raw_imaginary_admittivity",
+            "/reconstruction/neural_real_contrast",
+            "/reconstruction/neural_imaginary_contrast",
+            "/reconstruction/neural_model_provenance",
             "/reconstruction/image_quality_score",
             "/reconstruction/weighted_system_condition_number",
             "/input/reference_voltage_208",
@@ -979,7 +1055,12 @@ public sealed record DerivedReconstructionData(
     string? MeshIndexSchema = null,
     string? ParameterEntity = null,
     string? LogicalMeshFingerprint = null,
-    string? OrderedIndexFingerprint = null);
+    string? OrderedIndexFingerprint = null,
+    double[]? NeuralRealContrast = null,
+    double[]? NeuralImaginaryContrast = null,
+    string? NeuralModelProvenance = null,
+    double[]? ImaginaryAdmittivity = null,
+    double[]? RawImaginaryAdmittivity = null);
 
 public sealed record DerivedMeshData(
     Guid ExperimentRunId,

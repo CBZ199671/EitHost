@@ -1,9 +1,10 @@
-namespace EitHost.Core.Storage.Catalog;
+namespace EitHost.Core.Application.Experiments;
 
 public enum ExperimentCatchUpPhase
 {
     Demodulating = 0,
-    Reconstructing = 1
+    Reconstructing = 1,
+    Preparing = 2
 }
 
 /// <summary>

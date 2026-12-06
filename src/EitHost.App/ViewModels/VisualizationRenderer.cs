@@ -1,9 +1,11 @@
 using System.Globalization;
+using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Reconstruction;
+using EitHost.Core.Storage.Catalog;
 
 namespace EitHost.App.ViewModels;
 
@@ -522,10 +524,51 @@ internal static class VisualizationRenderer
         private readonly object renderGate = new();
         private int colorScaleResetPending;
         private readonly RealtimeImageColorScaleTracker colorScale = new();
+        private readonly RealtimeImageColorScaleTracker imaginaryColorScale = new();
 
         public int RasterBuildCount { get; private set; }
 
         public int Parallelism { get; } = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
+
+        internal ReconstructionComponentImages? CreateComponentImages(
+            RealtimeReconstructionResult result, string polarity, double gain,
+            IReadOnlyList<ElectrodeContactState>? electrodes, int edge,
+            bool replay = false, ReconstructionFramePresentation? presentation = null)
+        {
+            var imaginary = result.ImaginaryAdmittivity ?? result.NeuralImaginaryContrast;
+            if (imaginary is null) return null;
+            var real = result.NeuralRealContrast ?? result.Conductivity;
+            if (imaginary.Length != result.Conductivity.Length || real.Length != imaginary.Length || real.Length == 0)
+                throw new InvalidDataException("重构图像的实部与虚部长度不一致。");
+            var defaultImaginary = presentation?.ImageComponent switch
+            {
+                "imaginary" => true,
+                "real" => false,
+                _ => result.NeuralRealContrast is not null && (ReferenceEquals(result.Conductivity, imaginary) ||
+                    result.ReconstructionScaleProvenance.EndsWith(";component=imaginary", StringComparison.Ordinal) ||
+                    (replay && !result.Conductivity.AsSpan().SequenceEqual(real) && result.Conductivity.AsSpan().SequenceEqual(imaginary)))
+            };
+            lock (renderGate)
+            {
+                ApplyPendingColorScaleReset();
+                return new(Create(real, false, colorScale), Create(imaginary, true, imaginaryColorScale), defaultImaginary);
+            }
+
+            ReconstructionComponentImage Create(double[] values, bool isImaginary, RealtimeImageColorScaleTracker tracker)
+            {
+                var recorded = isImaginary == defaultImaginary;
+                var center = recorded ? presentation?.ScaleCenter : presentation?.OtherComponentScaleCenter;
+                var range = recorded ? presentation?.ScaleRange : presentation?.OtherComponentScaleRange;
+                // Older recordings may have a scale only for the primary channel.
+                // Derive the second from this frame so a replay seek is deterministic.
+                var scale = center is double c && double.IsFinite(c) && range is double v && double.IsFinite(v) && v > 0
+                    ? new RealtimeImageColorScaleSnapshot(c, v, v, true)
+                    : (replay ? new RealtimeImageColorScaleTracker() : tracker).Update(values);
+                var component = result with { Conductivity = values };
+                return new(new Lazy<ImageSource>(() => RenderWithPersistedPresentation(
+                    component, polarity, gain, scale.Center, scale.Range, electrodes, edge)), scale);
+            }
+        }
 
         public ImageSource Render(
             RealtimeReconstructionResult result,
@@ -737,6 +780,7 @@ internal static class VisualizationRenderer
             if (Interlocked.Exchange(ref colorScaleResetPending, 0) != 0)
             {
                 colorScale.Reset();
+                imaginaryColorScale.Reset();
             }
         }
 

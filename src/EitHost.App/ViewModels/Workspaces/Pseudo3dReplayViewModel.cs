@@ -172,7 +172,9 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
                 UpperCurve = upperVoltage;
                 LowerLabel = DescribeLayer(frame.Lower, "下层");
                 UpperLabel = DescribeLayer(frame.Upper, "上层");
-                ColorScale = frame.Volume?.Metadata.ColorScale ?? "本轮无三维色标";
+                ColorScale = frame.Volume is { } savedVolume
+                    ? DescribeColorScale(savedVolume.Metadata.ColorScale, savedVolume.Metadata.ScaleStatus)
+                    : "本轮无三维色标";
                 Status = $"轮次 {request.Index + 1}/{request.Source.Rounds.Count} · round {frame.Round} · {frame.Status}";
                 IsLoading = false;
                 committedIndex = request.Index;
@@ -220,6 +222,14 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
             double.TryParse(group.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : double.NaN).ToArray();
         var range = Math.Max(Math.Abs(values[1] - values[0]), Math.Abs(values[2] - values[1]));
         return values.All(double.IsFinite) && range > 0 ? (values[1], range) : null;
+    }
+
+    internal static string DescribeColorScale(string savedLabel, string scaleStatus)
+    {
+        if (ReadScale(savedLabel) is null) return savedLabel;
+        var separator = savedLabel.IndexOf(" · ", StringComparison.Ordinal);
+        var numericRange = separator < 0 ? savedLabel : savedLabel[..separator];
+        return $"{numericRange} · {ReconstructionScale.ToDisplayLabel(scaleStatus)} · 会话锁定色标";
     }
 
     private static Geometry VoltageCurve(double[]? values)

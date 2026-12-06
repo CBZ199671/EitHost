@@ -9,7 +9,7 @@ internal sealed record RealtimeTemporalAnalysisCallbacks(
     Action<string> Diagnostic,
     Action<RealtimeImagingRunConfig, RealtimeRunState, string> InvalidateProvisionalReference,
     Action<string, RealtimeReferenceUiChange> NotifyReferenceUi,
-    Action<string, RealtimeDemodulatedBlock, RealtimeRunState> PublishNeutralRoiMeasurement,
+    Func<string, RealtimeDemodulatedBlock, RealtimeRunState, Task> PublishNeutralRoiMeasurement,
     Action<string, RealtimeRunState, ElectrodeContactDiagnosticResult?, string, string> QueueNeutralImage,
     Action<string, string> PublishReconstructionActivity,
     Action<string> QueueLog,
@@ -154,7 +154,7 @@ internal sealed class RealtimeTemporalAnalysisController
         state.UnloggedUsbOverflowCount = 0;
     }
 
-    internal void HandleNoChange(
+    internal async Task HandleNoChangeAsync(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
         RealtimeTemporalSelection selection,
@@ -169,7 +169,8 @@ internal sealed class RealtimeTemporalAnalysisController
         }
 
         state.DynamicKalmanResetPending = true;
-        callbacks.PublishNeutralRoiMeasurement(config.SetLabel, selection.Block, state);
+        await callbacks.PublishNeutralRoiMeasurement(config.SetLabel, selection.Block, state)
+            .ConfigureAwait(false);
         if (enteringNoChange)
         {
             callbacks.Diagnostic(

@@ -35,8 +35,8 @@ public static class ReconstructionScale
     public static string ToDisplayLabel(string? status)
     {
         return NormalizeStatus(status) == PhysicalCalibrated
-            ? "物理标定电导率 S/m"
-            : "模型相对值（未标定 S/m）";
+            ? "物理标定电导率（S/m）"
+            : "模型相对值（非 S/m 物理单位）";
     }
 
     private static void ValidatePhysicalCalibrationProvenance(string? provenance)

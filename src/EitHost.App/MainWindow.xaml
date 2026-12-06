@@ -8,28 +8,66 @@
         xmlns:local="clr-namespace:EitHost.App"
         mc:Ignorable="d"
         Title="{Binding ApplicationTitle}"
+        Icon="/EitHost.App;component/Assets/EitHost.ico"
         MinHeight="640"
         MinWidth="1024"
         Height="820"
         Width="1280"
         WindowStartupLocation="Manual"
         Background="{StaticResource CanvasBrush}"
-        FontFamily="{StaticResource SansFont}"
+        FontFamily="{DynamicResource SansFont}"
         TextOptions.TextFormattingMode="Display"
         UseLayoutRounding="True"
         WindowStyle="None"
         ResizeMode="CanResizeWithGrip">
     <Window.Resources>
         <local:OperatorMessageConverter x:Key="OperatorMessage" />
+        <Style x:Key="ImageComponentButton" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{StaticResource Text2Brush}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Surface" Background="Transparent" BorderBrush="Transparent" BorderThickness="1"
+                                Padding="8,0" CornerRadius="4">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{StaticResource AccentTintBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{StaticResource AccentBrush}" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="{StaticResource Text1Brush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <DataTemplate x:Key="ImageComponents">
+            <Border Visibility="{Binding Visible, Converter={StaticResource BoolToVis}}"
+                    Background="{StaticResource SunkenBrush}" BorderBrush="{StaticResource DividerBrush}"
+                    BorderThickness="1" CornerRadius="5" MaxHeight="26"
+                    ToolTip="切换当前帧的图像分量。ROI 曲线沿用采集设置。">
+                <StackPanel Orientation="Horizontal">
+                    <RadioButton Content="实部" IsChecked="{Binding Real, Mode=TwoWay}" Style="{StaticResource ImageComponentButton}" />
+                    <RadioButton Content="虚部" IsChecked="{Binding Imaginary, Mode=TwoWay}" Style="{StaticResource ImageComponentButton}" />
+                </StackPanel>
+            </Border>
+        </DataTemplate>
         <Style x:Key="ReadablePlotAxis" TargetType="ItemsControl">
-            <Setter Property="Width" Value="80" />
+            <Setter Property="HorizontalAlignment" Value="Stretch" />
             <Setter Property="ItemsPanel"><Setter.Value><ItemsPanelTemplate><views:PlotTickPanel /></ItemsPanelTemplate></Setter.Value></Setter>
             <Setter Property="ItemContainerStyle"><Setter.Value><Style TargetType="ContentPresenter">
                 <Setter Property="views:PlotTickPanel.Coordinate" Value="{Binding Top}" />
             </Style></Setter.Value></Setter>
             <Setter Property="ItemTemplate"><Setter.Value><DataTemplate>
-                <TextBlock Text="{Binding Label}" FontFamily="Times New Roman" FontSize="14" Height="18"
-                           TextAlignment="Right" Margin="0,0,6,0" Foreground="{StaticResource Text1Brush}" />
+                <TextBlock Text="{Binding Label}" FontFamily="{DynamicResource FigureFont}" FontSize="14" Height="18"
+                           TextAlignment="Left" Margin="0,0,4,0" Foreground="{StaticResource Text1Brush}" />
             </DataTemplate></Setter.Value></Setter>
         </Style>
     </Window.Resources>
@@ -54,11 +92,9 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
-                    <Border Width="18" Height="18" CornerRadius="9" BorderBrush="{StaticResource AccentBrush}"
-                            BorderThickness="1.4" Background="{StaticResource AccentTintBrush}">
-                        <Ellipse Width="5" Height="5" Fill="{StaticResource AccentBrush}"
-                                 HorizontalAlignment="Center" VerticalAlignment="Center" />
-                    </Border>
+                    <Image Width="24" Height="24"
+                           Source="{Binding Icon, RelativeSource={RelativeSource AncestorType=Window}}"
+                           RenderOptions.BitmapScalingMode="HighQuality" />
                     <TextBlock Text="EIT 工作站" FontSize="12" FontWeight="Bold"
                                Foreground="{StaticResource Text1Brush}" Margin="8,0,0,0"
                                VerticalAlignment="Center" />
@@ -82,6 +118,7 @@
                         <MenuItem Header="系统日志" Click="ShowLogMenu_Click" />
                     </MenuItem>
                     <MenuItem Header="工具(T)">
+                        <MenuItem Header="设备相位标定与水桶测试…" Click="BucketPhase_Click" />
                         <MenuItem Header="扫描新增设备" Command="{Binding DetectNewDevicesCommand}" />
                         <MenuItem Header="生成硬件报告" Command="{Binding GenerateHardwareSmokeReportCommand}" />
                         <MenuItem Header="安装/修复驱动" Command="{Binding InstallUsb2070DriverCommand}" />
@@ -229,19 +266,19 @@
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                     <StackPanel Margin="18,0,0,0">
                                         <TextBlock Text="已绑定" Style="{StaticResource HintText}" />
-                                        <TextBlock Text="{Binding BoundPairings.Count}" FontFamily="{StaticResource MonoFont}"
+                                        <TextBlock Text="{Binding BoundPairings.Count}" FontFamily="{DynamicResource MonoFont}"
                                                    FontSize="24" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" />
                                     </StackPanel>
                                     <Border Width="1" Background="{StaticResource DividerBrush}" Margin="18,4,0,4" />
                                     <StackPanel Margin="18,0,0,0">
                                         <TextBlock Text="待配对 USB2070" Style="{StaticResource HintText}" />
-                                        <TextBlock Text="{Binding PendingUsb2070Candidates.Count}" FontFamily="{StaticResource MonoFont}"
+                                        <TextBlock Text="{Binding PendingUsb2070Candidates.Count}" FontFamily="{DynamicResource MonoFont}"
                                                    FontSize="24" FontWeight="Bold" Foreground="{StaticResource Text1Brush}" />
                                     </StackPanel>
                                     <Border Width="1" Background="{StaticResource DividerBrush}" Margin="18,4,0,4" />
                                     <StackPanel Margin="18,0,0,0">
                                         <TextBlock Text="catalog runs" Style="{StaticResource HintText}" />
-                                        <TextBlock Text="{Binding ExperimentRuns.Count}" FontFamily="{StaticResource MonoFont}"
+                                        <TextBlock Text="{Binding ExperimentRuns.Count}" FontFamily="{DynamicResource MonoFont}"
                                                    FontSize="24" FontWeight="Bold" Foreground="{StaticResource Text1Brush}" />
                                     </StackPanel>
                                 </StackPanel>
@@ -273,7 +310,7 @@
                                                     <DockPanel LastChildFill="False">
                                                         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
                                                             <Ellipse Style="{StaticResource StatusDot}" />
-                                                            <TextBlock Text="{Binding Title}" FontFamily="{StaticResource MonoFont}"
+                                                            <TextBlock Text="{Binding Title}" FontFamily="{DynamicResource MonoFont}"
                                                                        FontSize="15" FontWeight="Bold"
                                                                        Foreground="{StaticResource Text1Brush}" Margin="8,0,0,0" />
                                                         </StackPanel>
@@ -457,7 +494,7 @@
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
                                             <StackPanel>
-                                                <TextBlock Text="{Binding Title}" FontFamily="{StaticResource MonoFont}"
+                                                <TextBlock Text="{Binding Title}" FontFamily="{DynamicResource MonoFont}"
                                                            FontWeight="Bold" FontSize="14" Foreground="{StaticResource Text1Brush}" />
                                                 <TextBlock Text="{Binding Usb2070Line}" Foreground="{StaticResource Text2Brush}"
                                                            FontSize="12" Margin="0,6,0,0" />
@@ -500,7 +537,7 @@
                                           VerticalAlignment="Center">
                                     <ComboBox.ItemTemplate>
                                         <DataTemplate>
-                                            <TextBlock Text="{Binding Title}" FontFamily="{StaticResource MonoFont}" />
+                                            <TextBlock Text="{Binding Title}" FontFamily="{DynamicResource MonoFont}" />
                                         </DataTemplate>
                                     </ComboBox.ItemTemplate>
                                 </ComboBox>
@@ -913,89 +950,10 @@
                                                         </StackPanel>
                                                     </Grid>
 
-                                                    <TextBlock Text="手动绑定设备" Style="{StaticResource GuideSectionTitle}" Margin="0,12,0,0" />
-                                                    <TextBlock Text="打开软件后先记录基线；每插入一套硬件，扫描新增候选后绑定标签与 USB2070 编号。"
-                                                               Style="{StaticResource HintText}" Margin="0,4,0,8" />
-                                                    <WrapPanel>
-                                                        <Button Content="记录基线" Command="{Binding InitializeBaselineCommand}"
-                                                                Style="{StaticResource PrimaryButton}" MinWidth="86" Height="32"
-                                                                Margin="0,0,8,8" />
-                                                        <Button Content="扫描新增" Command="{Binding DetectNewDevicesCommand}"
-                                                                MinWidth="86" Height="32" Margin="0,0,8,8" />
-                                                        <Button Content="扫描 SDK" Command="{Binding ScanUsb2070NumbersCommand}"
-                                                                MinWidth="86" Height="32" Margin="0,0,0,8" />
-                                                    </WrapPanel>
-
-                                                    <Grid Margin="0,4,0,0">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="8" />
-                                                            <ColumnDefinition Width="*" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0">
-                                                            <TextBlock Text="新增 USB2070" Style="{StaticResource FieldLabel}" />
-                                                            <ListBox ItemsSource="{Binding PendingUsb2070Candidates}"
-                                                                     SelectedItem="{Binding SelectedUsb2070Candidate}"
-                                                                     Height="104">
-                                                                <ListBox.ItemTemplate>
-                                                                    <DataTemplate>
-                                                                        <StackPanel>
-                                                                            <TextBlock Text="{Binding Title}" Foreground="{StaticResource Text1Brush}"
-                                                                                       FontWeight="SemiBold" FontSize="12" />
-                                                                            <TextBlock Text="{Binding Details}" Style="{StaticResource MonoText}"
-                                                                                       FontSize="10" Margin="0,2,0,0" />
-                                                                        </StackPanel>
-                                                                    </DataTemplate>
-                                                                </ListBox.ItemTemplate>
-                                                            </ListBox>
-                                                        </StackPanel>
-                                                        <StackPanel Grid.Column="2">
-                                                            <TextBlock Text="新增 DDS" Style="{StaticResource FieldLabel}" />
-                                                            <ListBox ItemsSource="{Binding PendingDdsCandidates}"
-                                                                     SelectedItem="{Binding SelectedDdsCandidate}"
-                                                                     Height="104">
-                                                                <ListBox.ItemTemplate>
-                                                                    <DataTemplate>
-                                                                        <StackPanel>
-                                                                            <TextBlock Text="{Binding Title}" Foreground="{StaticResource Text1Brush}"
-                                                                                       FontWeight="SemiBold" FontSize="12" />
-                                                                            <TextBlock Text="{Binding Details}" Style="{StaticResource MonoText}"
-                                                                                       FontSize="10" Margin="0,2,0,0" />
-                                                                        </StackPanel>
-                                                                    </DataTemplate>
-                                                                </ListBox.ItemTemplate>
-                                                            </ListBox>
-                                                        </StackPanel>
-                                                    </Grid>
-
-                                                    <Grid Margin="0,10,0,0">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="*" />
-                                                            <ColumnDefinition Width="8" />
-                                                            <ColumnDefinition Width="86" />
-                                                            <ColumnDefinition Width="8" />
-                                                            <ColumnDefinition Width="72" />
-                                                        </Grid.ColumnDefinitions>
-                                                        <StackPanel Grid.Column="0">
-                                                            <TextBlock Text="标签" Style="{StaticResource FieldLabel}" />
-                                                            <TextBox Text="{Binding PairingLabel, UpdateSourceTrigger=PropertyChanged}" />
-                                                        </StackPanel>
-                                                        <StackPanel Grid.Column="2">
-                                                            <TextBlock Text="USB号" Style="{StaticResource FieldLabel}" />
-                                                            <TextBox>
-                                                                <TextBox.Text>
-                                                                    <Binding Path="PairingUsb2070DeviceNumber" UpdateSourceTrigger="LostFocus">
-                                                                        <Binding.ValidationRules>
-                                                                            <StaticResource ResourceKey="NonNegativeIntegerRule" />
-                                                                        </Binding.ValidationRules>
-                                                                    </Binding>
-                                                                </TextBox.Text>
-                                                            </TextBox>
-                                                        </StackPanel>
-                                                        <Button Grid.Column="4" Content="绑定" Command="{Binding BindSelectedDevicesCommand}"
-                                                                Style="{StaticResource PrimaryButton}" VerticalAlignment="Bottom" />
-                                                    </Grid>
-
+                                                    <Button Content="打开设备配对" Click="ShowPairingMenu_Click"
+                                                            HorizontalAlignment="Left" Margin="0,12,0,8" />
+                                                    <TextBlock Text="在设备配对页完成基线、扫描和绑定，然后返回实时采集。"
+                                                               Style="{StaticResource HintText}" Margin="0,0,0,8" />
                                                     <TextBlock Text="{Binding RealtimeRawWaveStats}" TextWrapping="Wrap" />
 <TextBlock Text="{Binding RealtimeDemodStats}" TextWrapping="Wrap" />
 <TextBlock Text="{Binding RealtimeBoundaryStats}" TextWrapping="Wrap" />
@@ -1307,7 +1265,13 @@
                                                             </TextBox>
                                                         </StackPanel>
                                                         <StackPanel Grid.Row="4" Grid.ColumnSpan="3">
-                                                            <TextBlock Text="后端路线" Style="{StaticResource FieldLabel}" />
+                                                            <TextBlock Text="求解方法类别" Style="{StaticResource FieldLabel}" />
+                                                            <ComboBox ItemsSource="{Binding RealtimeSolverFamilyOptions}"
+                                                                      DisplayMemberPath="Label" SelectedValuePath="Value"
+                                                                      SelectedValue="{Binding RealtimeSolverFamily}"
+                                                                      IsEnabled="{Binding CanEditRealtimeBackendSettings}" />
+                                                            <Button Content="神经网络权重与设备适配…" Click="NeuralAdaptation_Click" Margin="0,6,0,8" />
+                                                            <TextBlock Text="物理运行环境（规范网格）" Style="{StaticResource FieldLabel}" />
                                                             <ComboBox ItemsSource="{Binding RealtimeBackendProfileOptions}"
                                                                       DisplayMemberPath="Label" SelectedValuePath="Value"
                                                                       TextSearch.TextPath="Label"
@@ -1454,7 +1418,7 @@
                                                                   SelectedValuePath="Value"
                                                                   SelectedValue="{Binding RealtimeStorageMode, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
                                                                   IsEnabled="{Binding CanEditRealtimeRunSettings}"
-                                                                  ToolTip="完整记录会保存连续原始采集、解调状态与重构结果；不需要任何持久化时请选择“仅预览”。"
+                                                                  ToolTip="采集记录保存原始 AD 和解调，可离线重构。完整记录还会保存实时重构结果。"
                                                                   Margin="0,4,0,4" />
                                                         <TextBlock Text="{Binding RealtimeStorageModeSummary}"
                                                                    Style="{StaticResource HintText}"
@@ -1713,7 +1677,7 @@
                             </StackPanel>
                         </Border>
 
-                        <Grid x:Name="RealtimePlotGrid" Margin="10,0,10,10">
+                        <Grid x:Name="RealtimePlotGrid" Margin="10,0,10,10" Grid.IsSharedSizeScope="True">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="3*" />
                                 <ColumnDefinition Width="8" />
@@ -1726,7 +1690,7 @@
                             </Grid.RowDefinitions>
 
                             <Border Grid.Row="0" Grid.Column="2" Visibility="{Binding RealtimeAuxiliaryVisibility}" Style="{StaticResource PanelCard}">
-                                <DockPanel Style="{StaticResource PlotCardBody}">
+                                <DockPanel Style="{StaticResource PlotCardBody}" Margin="6,8,6,8">
                                     <StackPanel DockPanel.Dock="Top">
                                         <Grid Style="{StaticResource PlotCardTitleBar}">
                                             <TextBlock Text="原始边界电压 CH1" ToolTip="原始边界电压 CH1" Style="{StaticResource H3Text}"
@@ -1734,9 +1698,9 @@
                                         </Grid>
 
                                     </StackPanel>
-                                    <Border x:Name="RealtimeRawPlotSurface" Style="{StaticResource PlotSurface}">
+                                    <Border x:Name="RealtimeRawPlotSurface" Style="{StaticResource PlotSurface}" Padding="3,4,3,4">
     <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="80" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="RealtimeYAxis" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
         <ItemsControl x:Name="RealtimeRawYAxisTicksControl" ItemsSource="{Binding VisualizationWorkspace.RealtimeRawYAxisTicks}" Style="{StaticResource ReadablePlotAxis}" />
         <Grid Grid.Column="1">
             <views:PlotTrace Data="M14,55 L506,55 M14,110 L506,110 M14,165 L506,165" Stroke="{StaticResource DividerBrush}" StrokeThickness="1" />
@@ -1748,7 +1712,7 @@
                             </Border>
 
                             <Border Grid.Row="1" Grid.Column="2" Visibility="{Binding RealtimeAuxiliaryVisibility}" Margin="0,6,0,0" Style="{StaticResource PanelCard}">
-                                <DockPanel Style="{StaticResource PlotCardBody}">
+                                <DockPanel Style="{StaticResource PlotCardBody}" Margin="6,8,6,8">
                                     <StackPanel DockPanel.Dock="Top">
                                         <Grid Style="{StaticResource PlotCardTitleBar}">
                                             <TextBlock Text="{Binding RealtimeSignalViewTitle}"
@@ -1761,9 +1725,9 @@
                                                    ToolTip="{Binding RealtimeDemodLegend}"
                                                    Style="{StaticResource PlotSecondaryText}" />
                                     </StackPanel>
-                                    <Border x:Name="RealtimeDemodPlotSurface" Style="{StaticResource PlotSurface}">
+                                    <Border x:Name="RealtimeDemodPlotSurface" Style="{StaticResource PlotSurface}" Padding="3,4,3,4">
     <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="80" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="RealtimeYAxis" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
         <ItemsControl x:Name="RealtimeDemodYAxisTicksControl" ItemsSource="{Binding RealtimeDemodYAxisTicks}" Style="{StaticResource ReadablePlotAxis}" />
         <Grid x:Name="RealtimeDemodPlotCanvas" Grid.Column="1">
             <views:PlotTrace Data="{Binding RealtimeDemodGridGeometry}" Stroke="{StaticResource DividerBrush}" StrokeThickness="1" />
@@ -1777,7 +1741,7 @@
                             </Border>
 
                             <Border Grid.Row="2" Grid.Column="2" Visibility="{Binding RealtimeAuxiliaryVisibility}" Margin="0,6,0,0" Style="{StaticResource PanelCard}">
-                                <DockPanel Style="{StaticResource PlotCardBody}">
+                                <DockPanel Style="{StaticResource PlotCardBody}" Margin="6,8,6,8">
                                     <StackPanel DockPanel.Dock="Top">
                                         <Grid Style="{StaticResource PlotCardTitleBar}">
                                             <TextBlock Text="边界电压拟合" ToolTip="边界电压拟合" Style="{StaticResource H3Text}"
@@ -1785,16 +1749,16 @@
                                         </Grid>
 
                                     </StackPanel>
-                                    <Border x:Name="RealtimeBoundaryPlotSurface" Style="{StaticResource PlotSurface}">
+                                    <Border x:Name="RealtimeBoundaryPlotSurface" Style="{StaticResource PlotSurface}" Padding="3,4,3,4">
     <Grid>
-        <Grid.ColumnDefinitions><ColumnDefinition Width="80" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-        <views:PlotTickPanel x:Name="RealtimeBoundaryYAxisTicksControl" Width="80">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" SharedSizeGroup="RealtimeYAxis" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+        <views:PlotTickPanel x:Name="RealtimeBoundaryYAxisTicksControl">
             <TextBlock Text="{Binding RealtimeBoundaryYAxisTop}" views:PlotTickPanel.Coordinate="14"
-                       FontFamily="Times New Roman" FontSize="14" Height="18" TextAlignment="Right" Margin="0,0,6,0" />
+                       FontFamily="{DynamicResource FigureFont}" FontSize="14" Height="18" TextAlignment="Left" Margin="0,0,4,0" />
             <TextBlock Text="{Binding RealtimeBoundaryYAxisMiddle}" views:PlotTickPanel.Coordinate="110"
-                       FontFamily="Times New Roman" FontSize="14" Height="18" TextAlignment="Right" Margin="0,0,6,0" />
+                       FontFamily="{DynamicResource FigureFont}" FontSize="14" Height="18" TextAlignment="Left" Margin="0,0,4,0" />
             <TextBlock Text="{Binding RealtimeBoundaryYAxisBottom}" views:PlotTickPanel.Coordinate="206"
-                       FontFamily="Times New Roman" FontSize="14" Height="18" TextAlignment="Right" Margin="0,0,6,0" />
+                       FontFamily="{DynamicResource FigureFont}" FontSize="14" Height="18" TextAlignment="Left" Margin="0,0,4,0" />
         </views:PlotTickPanel>
         <Grid Grid.Column="1">
             <views:PlotTrace Data="M14,55 L506,55 M14,110 L506,110 M14,165 L506,165" Stroke="{StaticResource DividerBrush}" StrokeThickness="1" />
@@ -1810,8 +1774,20 @@
                             <Border x:Name="RealtimeReconstructionCard" Grid.Row="0" Grid.RowSpan="3" Grid.Column="0" Style="{StaticResource PanelCard}">
                                 <DockPanel Style="{StaticResource PlotCardBody}">
                                     <Grid DockPanel.Dock="Top" Style="{StaticResource PlotCardTitleBar}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
                                         <TextBlock Text="重构图像" ToolTip="重构图像" Style="{StaticResource H3Text}"
                                                    VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1" Margin="10,0,4,0" VerticalAlignment="Center"
+                                                   Foreground="{StaticResource Text2Brush}" TextTrimming="CharacterEllipsis"
+                                                   Visibility="{Binding Realtime2dImageVisibility}"
+                                                   Text="{Binding VisualizationWorkspace.RealtimeImageNotice}"
+                                                   ToolTip="{Binding RealtimeImageStats}" />
+                                        <ContentControl x:Name="RealtimeImageComponentPicker" Grid.Column="2"
+                                                        Visibility="{Binding Realtime2dImageVisibility}"
+                                                        Content="{Binding VisualizationWorkspace.RealtimeImageComponents}"
+                                                        ContentTemplate="{StaticResource ImageComponents}" />
                                     </Grid>
                                     <Grid Margin="0,6,0,0">
                                         <!-- The square conductivity image is what operators read here, and it is
@@ -1946,14 +1922,14 @@
                                                        Stretch="Uniform"
                                                        SnapsToDevicePixels="True" />
                                                 <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Background="#CCF8FAFC" Margin="6">
-                                                    <TextBlock Text="{Binding Pseudo3dUpperLabel}" FontSize="12" FontFamily="Times New Roman" TextAlignment="Center" />
+                                                    <TextBlock Text="{Binding Pseudo3dUpperLabel}" FontSize="12" FontFamily="{DynamicResource FigureFont}" TextAlignment="Center" />
                                                     <Image Source="{Binding Pseudo3dUpperImage}" Width="100" Height="100" Stretch="Uniform" />
-                                                    <TextBlock Text="{Binding Pseudo3dLowerLabel}" FontSize="12" FontFamily="Times New Roman" TextAlignment="Center" />
+                                                    <TextBlock Text="{Binding Pseudo3dLowerLabel}" FontSize="12" FontFamily="{DynamicResource FigureFont}" TextAlignment="Center" />
                                                     <Image Source="{Binding Pseudo3dLowerImage}" Width="100" Height="100" Stretch="Uniform" />
                                                 </StackPanel>
                                                 <StackPanel VerticalAlignment="Bottom" Background="#DCF8FAFC" Margin="6">
                                                     <Border Height="8" Margin="6,0"><Border.Background><LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5"><GradientStop Color="#2563EB" Offset="0"/><GradientStop Color="#F8FAFC" Offset="0.5"/><GradientStop Color="#DC2626" Offset="1"/></LinearGradientBrush></Border.Background></Border>
-                                                    <TextBlock Text="{Binding RealtimePseudo3dColorScale}" FontFamily="Times New Roman" FontSize="12" TextAlignment="Center" TextWrapping="Wrap" />
+                                                    <TextBlock Text="{Binding RealtimePseudo3dColorScale}" FontFamily="{DynamicResource FigureFont}" FontSize="12" TextAlignment="Center" TextWrapping="Wrap" />
                                                 </StackPanel>
                                                 <Border Visibility="{Binding RealtimePseudo3dWarningVisibility}" Background="#B8000000" Padding="16">
                                                     <TextBlock Text="{Binding RealtimePseudo3dWarning, Converter={StaticResource OperatorMessage}}" Foreground="White" FontSize="21" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" />
@@ -2139,7 +2115,7 @@
                                                         </ItemsControl>
                                                     </Canvas>
                                                 </Viewbox>
-                                                <Grid Grid.Row="1" Margin="0,3,0,0" TextElement.FontFamily="Times New Roman">
+                                                <Grid Grid.Row="1" Margin="0,3,0,0" TextElement.FontFamily="{DynamicResource FigureFont}">
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                                     <TextBlock Grid.Column="0" Text="{Binding RealtimeFixedRoiTemporal.AxisStart}" FontSize="10" />
                                                     <TextBlock Grid.Column="1" Text="{Binding RealtimeFixedRoiTemporal.AxisMiddle}" FontSize="10" HorizontalAlignment="Center" />
@@ -2158,12 +2134,12 @@
                                                 <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="24" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                                    <Grid Grid.Column="0"><TextBlock Text="R5" FontFamily="Times New Roman" FontSize="10" VerticalAlignment="Top" /><TextBlock Text="R1" FontFamily="Times New Roman" FontSize="10" VerticalAlignment="Bottom" /></Grid>
+                                                    <Grid Grid.Column="0"><TextBlock Text="R5" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Top" /><TextBlock Text="R1" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Bottom" /></Grid>
                                                     <Border Grid.Column="1" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1">
                                                         <Image Source="{Binding RealtimeFixedRoiTemporal.RadialHeatmap}" Stretch="Fill" RenderOptions.BitmapScalingMode="NearestNeighbor" />
                                                     </Border>
                                                 </Grid>
-                                                <Grid Grid.Row="1" Grid.ColumnSpan="2" Margin="24,4,0,0" TextElement.FontFamily="Times New Roman">
+                                                <Grid Grid.Row="1" Grid.ColumnSpan="2" Margin="24,4,0,0" TextElement.FontFamily="{DynamicResource FigureFont}">
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                                     <TextBlock Grid.Column="0" Text="{Binding RealtimeFixedRoiTemporal.AxisStart}" FontSize="10" />
                                                     <TextBlock Grid.Column="1" Text="z: -5 … 0 … +5" FontSize="10" HorizontalAlignment="Center" />
@@ -2443,7 +2419,7 @@
                                     <ListBox.ItemTemplate>
                                         <DataTemplate>
                                             <StackPanel>
-                                                <TextBlock Text="{Binding Title}" FontFamily="{StaticResource MonoFont}"
+                                                <TextBlock Text="{Binding Title}" FontFamily="{DynamicResource MonoFont}"
                                                            FontWeight="Bold" FontSize="13" Foreground="{StaticResource Text1Brush}" />
                                                 <TextBlock Text="{Binding OperatorSummary}" Style="{StaticResource MonoText}"
                                                            Foreground="{StaticResource Text2Brush}" FontSize="12" Margin="0,4,0,0" />
@@ -2571,8 +2547,18 @@
                                                 <RowDefinition Height="Auto" />
                                                 <RowDefinition Height="Auto" />
                                             </Grid.RowDefinitions>
-                                        <TextBlock Grid.Row="0" Text="{Binding ReplayRunSummary, Converter={StaticResource OperatorMessage}, ConverterParameter=Run}" Style="{StaticResource MonoText}"
-                                                   Foreground="{StaticResource Text2Brush}" FontSize="12" />
+                                        <DockPanel Grid.Row="0">
+                                            <ContentControl x:Name="ReplayImageComponentPicker" DockPanel.Dock="Right"
+                                                            VerticalAlignment="Center" Margin="8,0,0,0"
+                                                            Content="{Binding ReplayImageComponents}"
+                                                            ContentTemplate="{StaticResource ImageComponents}" />
+                                            <StackPanel>
+                                                <TextBlock Text="{Binding ReplayRunSummary, Converter={StaticResource OperatorMessage}, ConverterParameter=Run}" Style="{StaticResource MonoText}"
+                                                           Foreground="{StaticResource Text2Brush}" FontSize="12" />
+                                                <TextBlock Text="{Binding ReplayFrameAcquiredAtText}" FontFamily="{DynamicResource FigureFont}" FontSize="16" FontWeight="SemiBold"
+                                                           Foreground="#0b78c8" Margin="0,5,0,0" />
+                                            </StackPanel>
+                                        </DockPanel>
                                         <Grid Grid.Row="1" Margin="0,10,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
@@ -2668,11 +2654,23 @@
                                                 </Viewbox>
                                             </Border>
                                         </Grid>
-                                        <Slider Grid.Row="2" Margin="0,12,0,0" Minimum="0"
-                                                Maximum="{Binding ReplayMaxFrameIndex, Mode=OneWay}"
-                                                Value="{Binding ReplayFrameIndex}"
-                                                IsSnapToTickEnabled="True" TickFrequency="1"
-                                                IsEnabled="{Binding HasReplayFrames}" />
+                                        <StackPanel Grid.Row="2" Margin="0,12,0,0">
+                                            <Slider Minimum="0"
+                                                    Maximum="{Binding ReplayMaxFrameIndex, Mode=OneWay}"
+                                                    Value="{Binding ReplayFrameIndex}"
+                                                    IsSnapToTickEnabled="True" TickFrequency="1"
+                                                    IsEnabled="{Binding HasReplayFrames}" />
+                                            <StackPanel Orientation="Horizontal" Margin="0,8,0,0" VerticalAlignment="Center">
+                                                <TextBlock Text="跳转到采集时间" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                                <TextBox Width="204" FontFamily="{DynamicResource FigureFont}"
+                                                         Text="{Binding ReplayJumpTimeText, UpdateSourceTrigger=PropertyChanged}"
+                                                         ToolTip="本地时间：yyyy-MM-dd HH:mm:ss.fff；同一天可只输入 HH:mm:ss.fff" />
+                                                <Button Content="定位最近帧" Command="{Binding JumpReplayTimeCommand}"
+                                                        Margin="8,0,0,0" MinWidth="88" />
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding ReplayTimeNavigationMessage}" Style="{StaticResource MonoText}"
+                                                       FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                        </StackPanel>
                                         <Grid Grid.Row="3" Margin="0,10,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
@@ -2738,16 +2736,21 @@
                                                     BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1"
                                                     CornerRadius="8" Padding="8">
                                                 <Grid>
-                                                    <Grid.RowDefinitions>
-                                                        <RowDefinition Height="Auto" />
-                                                        <RowDefinition Height="*" />
-                                                        <RowDefinition Height="Auto" />
-                                                    </Grid.RowDefinitions>
+                                                        <Grid.RowDefinitions>
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="*" />
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="Auto" />
+                                                        </Grid.RowDefinitions>
                                                     <TextBlock Grid.Row="0" Text="{Binding ReplayRoiSummary, Converter={StaticResource OperatorMessage}}"
                                                                Style="{StaticResource MonoText}" FontSize="11"
                                                                TextWrapping="Wrap" />
                                                     <Viewbox Grid.Row="1" Stretch="Fill" Margin="0,6,0,0" Height="98">
-                                                        <Canvas Width="520" Height="220">
+                                                        <Canvas Width="520" Height="220"
+                                                                MouseMove="ReplayRoiCurve_MouseMove"
+                                                                MouseLeave="ReplayRoiCurve_MouseLeave"
+                                                                MouseLeftButtonDown="ReplayRoiCurve_MouseLeftButtonDown"
+                                                                ToolTip="{Binding ReplayRoiHoverText}" Cursor="Hand">
                                                             <Line X1="0" X2="520" Y1="55" Y2="55" Stroke="{StaticResource DividerBrush}" />
                                                             <Line X1="0" X2="520" Y1="110" Y2="110" Stroke="{StaticResource DividerBrush}" />
                                                             <Line X1="0" X2="520" Y1="165" Y2="165" Stroke="{StaticResource DividerBrush}" />
@@ -2774,6 +2777,10 @@
                                                                     </DataTemplate>
                                                                 </ItemsControl.ItemTemplate>
                                                             </ItemsControl>
+                                                            <Line X1="{Binding ReplayRoiCursorX}" X2="{Binding ReplayRoiCursorX}"
+                                                                  Y1="10" Y2="210" Stroke="#f4c430" StrokeThickness="2"
+                                                                  Visibility="{Binding ReplayRoiCursorVisibility}" IsHitTestVisible="False" />
+                                                            <Rectangle Width="520" Height="220" Fill="Transparent" />
                                                         </Canvas>
                                                     </Viewbox>
                                                     <Grid Grid.Row="2" Margin="0,4,0,0">
@@ -2786,6 +2793,9 @@
                                                         <TextBlock Grid.Column="1" Text="{Binding ReplayRoiAxisMiddle}" Style="{StaticResource MonoText}" FontSize="10" HorizontalAlignment="Center" />
                                                         <TextBlock Grid.Column="2" Text="{Binding ReplayRoiAxisEnd}" Style="{StaticResource MonoText}" FontSize="10" HorizontalAlignment="Right" />
                                                     </Grid>
+                                                    <TextBlock Grid.Row="3" Text="{Binding ReplayRoiHoverText}" Style="{StaticResource MonoText}"
+                                                               FontSize="10" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                                               ToolTip="{Binding ReplayRoiHoverText}" Margin="0,3,0,0" />
                                                 </Grid>
                                             </Border>
                                             <TabControl Grid.Column="2" Visibility="{Binding RoiFixedGridVisibility}" Height="208">
@@ -2807,7 +2817,7 @@
                                                                 </ItemsControl>
                                                             </Canvas>
                                                         </Viewbox>
-                                                        <Grid Grid.Row="1" Margin="0,3,0,0" TextElement.FontFamily="Times New Roman">
+                                                        <Grid Grid.Row="1" Margin="0,3,0,0" TextElement.FontFamily="{DynamicResource FigureFont}">
                                                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                                             <TextBlock Grid.Column="0" Text="{Binding ReplayFixedRoiTemporal.AxisStart}" FontSize="10" />
                                                             <TextBlock Grid.Column="1" Text="{Binding ReplayFixedRoiTemporal.AxisMiddle}" FontSize="10" HorizontalAlignment="Center" />
@@ -2824,12 +2834,12 @@
                                                         <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                                         <Grid>
                                                             <Grid.ColumnDefinitions><ColumnDefinition Width="28" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                                            <Grid Grid.Column="0"><TextBlock Text="R5" FontFamily="Times New Roman" FontSize="10" VerticalAlignment="Top" /><TextBlock Text="R1" FontFamily="Times New Roman" FontSize="10" VerticalAlignment="Bottom" /></Grid>
+                                                            <Grid Grid.Column="0"><TextBlock Text="R5" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Top" /><TextBlock Text="R1" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Bottom" /></Grid>
                                                             <Border Grid.Column="1" BorderBrush="{StaticResource DividerBrush}" BorderThickness="1">
                                                                 <Image Source="{Binding ReplayFixedRoiTemporal.RadialHeatmap}" Stretch="Fill" RenderOptions.BitmapScalingMode="NearestNeighbor" />
                                                             </Border>
                                                         </Grid>
-                                                        <Grid Grid.Row="1" Margin="28,4,0,0" TextElement.FontFamily="Times New Roman">
+                                                        <Grid Grid.Row="1" Margin="28,4,0,0" TextElement.FontFamily="{DynamicResource FigureFont}">
                                                             <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                                             <TextBlock Grid.Column="0" Text="{Binding ReplayFixedRoiTemporal.AxisStart}" FontSize="10" />
                                                             <TextBlock Grid.Column="1" Text="z: -5 … 0 … +5" FontSize="10" HorizontalAlignment="Center" />

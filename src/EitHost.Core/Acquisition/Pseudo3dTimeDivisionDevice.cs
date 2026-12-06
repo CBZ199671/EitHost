@@ -9,6 +9,10 @@ namespace EitHost.Core.Acquisition;
 /// <summary>Owns a finite, ADC-before-DDS slot. Never joins samples across slots.</summary>
 public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
 {
+    private const int Channels = 16;
+    private const int ReadRows = 1024;
+    private readonly ushort[] readBuffer = new ushort[ReadRows * Channels];
+    private ushort[] prefixBuffer = [];
     private readonly IUsb2070NativeApi nativeApi;
     private readonly Usb2070Device device;
     private readonly IDdsSerialTransport transport;
@@ -87,10 +91,7 @@ public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
         timeout.CancelAfter(Pseudo3dAcquisitionProfile.SlotTimeout);
         var token = timeout.Token;
         await QuiesceAsync(token).ConfigureAwait(false);
-        var chunks = new List<ushort[]>();
         var rowsRead = 0;
-        const int channels = 16;
-        const int readRows = 1024;
         DdsExecutionReceipt execution;
         DdsScanStatus completed;
         Pseudo3dFiniteScanWindow startWindow;
@@ -116,7 +117,7 @@ public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
                 captureStart = beforeInitUtc + initElapsed / 2;
             }
             finally { await configureDac.ConfigureAwait(false); }
-            ReadChunk(); // Confirm a functioning ADC before enabling the electrode scan.
+            AppendPrefix(); // Confirm a functioning ADC before enabling the electrode scan.
             var beforeStart = timeProvider.GetTimestamp();
             var start = await dds.StartExcitationAsync(Pseudo3dAcquisitionProfile.ExcitationSettings, token).ConfigureAwait(false);
             var afterStart = timeProvider.GetTimestamp();
@@ -124,15 +125,17 @@ public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
             var settings = Pseudo3dAcquisitionProfile.CreateDemodulationSettings(execution);
             var startAcknowledgementMs = timeProvider.GetElapsedTime(beforeStart, afterStart).TotalMilliseconds;
             uncertaintyMs = initElapsed.TotalMilliseconds / 2 + startAcknowledgementMs;
-            if (uncertaintyMs > Pseudo3dTimingUncertaintyException.MaximumMilliseconds)
-                throw new Pseudo3dTimingUncertaintyException(SetLabel, initElapsed.TotalMilliseconds, startAcknowledgementMs);
-            startWindow = new(readRows, checked((int)Math.Ceiling(
+            // A late, valid ACK affects the absolute timestamp. Finish the normal finite
+            // scan and confirm its count so the raw burst and electrode cadence survive.
+            startWindow = new(ReadRows, checked((int)Math.Ceiling(
                 timeProvider.GetElapsedTime(beforeInit, afterStart).TotalSeconds * Pseudo3dAcquisitionProfile.SampleRateHz)));
+            var search = new Pseudo3dFiniteScanDemodulator.StartSearch(
+                prefixBuffer.AsSpan(0, rowsRead * Channels), settings, startWindow);
             int onset;
             do
             {
-                ReadChunk();
-                onset = Pseudo3dFiniteScanDemodulator.FindStartRow(Materialize(), settings, startWindow);
+                AppendPrefix();
+                onset = search.FindThrough(prefixBuffer.AsSpan(0, rowsRead * Channels));
                 if (onset < 0 && rowsRead > startWindow.MaximumStartRow + settings.NominalWindowSamples)
                     throw new InvalidDataException("分时槽未检测到激励启动，已停止整组。");
             } while (onset < 0);
@@ -140,9 +143,12 @@ public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
             // onset removes the USB initialization latency from the row budget.
             var captureRows = checked((int)Math.Ceiling(onset + settings.NominalFrameSamples *
                 Pseudo3dAcquisitionProfile.ScanFrames + settings.NominalWindowSamples));
-            while (rowsRead < captureRows) ReadChunk();
-            raw = Materialize();
-            analysisTask = Task.Run(() => Pseudo3dFiniteScanDemodulator.Demodulate(raw, settings, startWindow), CancellationToken.None);
+            var totalRows = Math.Max(rowsRead, checked((captureRows + ReadRows - 1) / ReadRows * ReadRows));
+            raw = new ushort[totalRows, Channels];
+            Buffer.BlockCopy(prefixBuffer, 0, raw, 0, checked(rowsRead * Channels * sizeof(ushort)));
+            while (rowsRead < totalRows) ReadInto(raw);
+            startWindow = startWindow with { MaximumStartRow = Math.Min(startWindow.MaximumStartRow, rowsRead - 1) };
+            analysisTask = Task.Run(() => Pseudo3dFiniteScanDemodulator.DemodulateFromOnset(raw, settings, startWindow, onset), CancellationToken.None);
             _ = analysisTask.ContinueWith(failed => { _ = failed.Exception; }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             do
@@ -171,7 +177,7 @@ public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
         }
 
         var analysis = await analysisTask!.ConfigureAwait(false);
-        token.ThrowIfCancellationRequested();
+        // Hardware confirmed this complete burst. A stop now applies to the next slot.
         var block = analysis.Block;
         var midpoint = captureStart + TimeSpan.FromSeconds(
             (block.StartSampleIndex + block.PeakLocations[0] + block.EndSampleIndex) / 2.0 / Pseudo3dAcquisitionProfile.SampleRateHz);
@@ -180,31 +186,27 @@ public sealed class Pseudo3dTimeDivisionDevice : IPseudo3dTimeDivisionDevice
             BlockNumber = checked((int)round),
             TimeDivision = new Pseudo3dAcquisitionStamp(sessionId, round, slot, Pseudo3dAcquisitionProfile.Version,
                 Pseudo3dAcquisitionProfile.FrequencyTuningWord, captureStart, midpoint, uncertaintyMs,
-                block.IsHighQuality && block.AcceptedFrameCount == Pseudo3dAcquisitionProfile.FramesPerBlock)
+                block.IsHighQuality && block.AcceptedFrameCount == Pseudo3dAcquisitionProfile.FramesPerBlock &&
+                uncertaintyMs <= Pseudo3dTimingUncertaintyException.MaximumMilliseconds)
         };
         return new Pseudo3dSlotCapture(SetLabel, raw, analysis.AnalysisStartRow, analysis.AnalysisEndRow,
             captureStart, capabilities, execution, completed, block) { FiniteScan = startWindow };
 
-        ushort[,] Materialize()
+        void AppendPrefix()
         {
-            var values = new ushort[rowsRead, channels];
-            var offsetBytes = 0;
-            foreach (var chunk in chunks)
-            {
-                Buffer.BlockCopy(chunk, 0, values, offsetBytes, chunk.Length * sizeof(ushort));
-                offsetBytes += chunk.Length * sizeof(ushort);
-            }
-            return values;
+            var required = checked((rowsRead + ReadRows) * Channels);
+            if (required > prefixBuffer.Length)
+                Array.Resize(ref prefixBuffer, Math.Max(required, checked(prefixBuffer.Length * 2)));
+            ReadInto(prefixBuffer);
         }
 
-        void ReadChunk()
+        void ReadInto(Array destination)
         {
             token.ThrowIfCancellationRequested();
-            var chunk = new ushort[readRows * channels];
-            if (adc.Read(chunk, (uint)chunk.Length) != chunk.Length || adc.LastReadBufferOverflow)
+            if (adc.Read(readBuffer, (uint)readBuffer.Length) != readBuffer.Length || adc.LastReadBufferOverflow)
                 throw new InvalidDataException($"{SetLabel} 分时采集出现短读或 USB 溢出，已停止整组。");
-            chunks.Add(chunk);
-            rowsRead += readRows;
+            Buffer.BlockCopy(readBuffer, 0, destination, checked(rowsRead * Channels * sizeof(ushort)), readBuffer.Length * sizeof(ushort));
+            rowsRead += ReadRows;
         }
     }
 

@@ -2,6 +2,7 @@ using System.IO;
 using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Reconstruction;
 using EitHost.Core.Storage.Catalog;
+using EitHost.Core.Storage.Frames;
 using EitHost.Core.Storage.Hdf5;
 
 namespace EitHost.App.ViewModels.Workspaces;
@@ -111,8 +112,8 @@ internal static class ReconstructionPipelineManifestFactory
                 EcdCwrCenteredTemporalDespiker.CenterIndex,
                 EcdCwrCenteredTemporalDespiker.CreatePolicyVersion(temporalOptions),
                 "diagnostic+centered5+boundary-noise-precision-v1",
-                PersistPreTemporalWeights: true,
-                PersistFinalWeights: true,
+                PersistPreTemporalWeights: config.PersistImagingFrames,
+                PersistFinalWeights: config.PersistImagingFrames,
                 AllowAllOneFallback: false),
             new ReconstructionInversePolicy(
                 config.ReconstructionRoute,
@@ -125,7 +126,11 @@ internal static class ReconstructionPipelineManifestFactory
                 runConfig.ReconstructionScaleStatus,
                 runConfig.ReconstructionScaleProvenance,
                 "circular-16-electrode-2d",
-                "pyeidors-model-mesh-v1"),
+                "pyeidors-model-mesh-v1")
+            {
+                ComplexPrecision = config.PhysicsComplexPrecision,
+                PhaseCalibration = config.PhaseCalibration
+            },
             new ReconstructionDynamicKalmanPolicy(
                 config.EnableDynamicKalman,
                 dynamicMode,
@@ -145,7 +150,7 @@ internal static class ReconstructionPipelineManifestFactory
                 "robust-quantile-adaptive-v1",
                 "per-frame-persisted",
                 "boundary-change-neutral-overlay-v1",
-                PersistPerFramePresentation: true),
+                PersistPerFramePresentation: config.PersistImagingFrames),
             new ReconstructionResetPolicy(
                 "reset-at-reference-epoch",
                 "reset-and-exclude-gap-boundary",
@@ -188,6 +193,23 @@ internal static class ReconstructionPipelineManifestFactory
         var firstReferenceBlock = references.Length == 0
             ? int.MaxValue
             : references.Min(item => item.LockedBlockNumber);
+        var weightedBlocks = new HashSet<int>();
+        foreach (var shard in artifactLookup.Values.Where(item =>
+                     item.Kind == "diagnostics" && item.BlockNumber > firstReferenceBlock)
+                     .GroupBy(item => item.ArtifactPath))
+        {
+            try
+            {
+                using var file = Hdf5FileAccess.OpenReadWithRetry(layout.ResolveArtifactPath(shard.Key));
+                foreach (var item in shard)
+                    if (file.LinkExists(DataRootLayout.GetDerivedDatasetPath(item.BlockNumber, "/diagnostics/measurement_weight_208")))
+                        weightedBlocks.Add(item.BlockNumber);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                // Unreadable weights are reported as missing in the inventory.
+            }
+        }
         var demodBlocks = catalog.ListProcessingBlocks(experimentRunId)
             .Where(item => string.Equals(item.DemodStatus, "ready", StringComparison.Ordinal))
             .OrderBy(item => item.SourceStartSampleIndex)
@@ -196,13 +218,7 @@ internal static class ReconstructionPipelineManifestFactory
                 artifactLookup.TryGetValue((item.BlockNumber, "demod"), out var demod);
                 artifactLookup.TryGetValue((item.BlockNumber, "diagnostics"), out var diagnostics);
                 var requiresWeights = item.BlockNumber > firstReferenceBlock;
-                var hasWeights = !requiresWeights ||
-                                 (diagnostics is not null && HasDataset(
-                                     layout,
-                                     diagnostics.ArtifactPath,
-                                     DataRootLayout.GetDerivedDatasetPath(
-                                         item.BlockNumber,
-                                         "/diagnostics/measurement_weight_208")));
+                var hasWeights = !requiresWeights || weightedBlocks.Contains(item.BlockNumber);
                 return new ReconstructionDemodInputIdentity(
                     item.BlockNumber,
                     item.SourceStartSampleIndex,
@@ -228,7 +244,10 @@ internal static class ReconstructionPipelineManifestFactory
             rawSegments,
             demodBlocks,
             references,
-            mesh?.ArtifactPath);
+            mesh?.ArtifactPath)
+        {
+            BindMeshOffline = mesh is null && catalog.GetRun(experimentRunId)?.StorageMode == RealtimeStoragePolicy.RawAndDemodValue
+        };
     }
 
     private static ReconstructionPipelineManifestPayload DeserializeRecording(

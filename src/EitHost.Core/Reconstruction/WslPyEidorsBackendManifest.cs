@@ -13,6 +13,7 @@ public sealed record WslPyEidorsBackendProfile(
     bool RequiresAmgx)
 {
     public bool RequiresCanonicalMeshIndex { get; init; }
+    public string? ComplexPrecision { get; init; }
 }
 
 public sealed record WslPyEidorsBackendManifestSnapshot(
@@ -541,6 +542,19 @@ public static class WslPyEidorsBackendManifest
             return false;
         }
 
+        var scalar = ReadString(profileElement, "scalar");
+        var precision = ReadString(profileElement, "precision");
+        var complexPrecision = scalar switch
+        {
+            "real" => null,
+            "complex" => precision,
+            null when precision is "complex64" or "complex128" => precision,
+            null => LegacyComplexPrecision(profileName),
+            _ => null
+        };
+        if (scalar == "complex" && complexPrecision is not ("complex64" or "complex128"))
+            return false;
+
         profile = new WslPyEidorsBackendProfile(
             profileName,
             ReadString(profileElement, "displayName") ?? profileName,
@@ -549,9 +563,19 @@ public static class WslPyEidorsBackendManifest
             workerLaunchCommand,
             doctorCommand,
             ReadBoolean(profileElement, "requiresGpu"),
-            ReadBoolean(profileElement, "requiresAmgx"));
+            ReadBoolean(profileElement, "requiresAmgx"))
+        {
+            ComplexPrecision = complexPrecision
+        };
         return true;
     }
+
+    private static string? LegacyComplexPrecision(string profileName) => profileName switch
+    {
+        "complex64" or "complex64-cuda" or "complex64-cuda-sm61" => "complex64",
+        "complex" or "complex-cuda" or "complex-cuda-amgx" => "complex128",
+        _ => null
+    };
 
     private static string ResolveManifestPath(string distroName, string backendRepositoryPath)
     {
@@ -635,6 +659,7 @@ public static class WslPyEidorsBackendManifest
             BackendRequiresGpu = profile.RequiresGpu,
             BackendRequiresAmgx = profile.RequiresAmgx,
             BackendRequiresCanonicalMeshIndex = profile.RequiresCanonicalMeshIndex,
+            ComplexPrecision = profile.ComplexPrecision,
             UseNixDevelop = false,
             WorkerLaunchCommand = profile.WorkerLaunchCommand,
             DoctorCommand = profile.DoctorCommand
@@ -660,6 +685,7 @@ public static class WslPyEidorsBackendManifest
                 BackendRequiresGpu = false,
                 BackendRequiresAmgx = false,
                 BackendRequiresCanonicalMeshIndex = false,
+                ComplexPrecision = null,
                 WorkerLaunchCommand = null,
                 DoctorCommand = null
             }

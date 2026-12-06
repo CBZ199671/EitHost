@@ -26,8 +26,7 @@ public sealed record RealtimeRawPersistenceResult(
     TimeSpan WriteElapsed,
     TimeSpan DurabilityCheckpointElapsed,
     bool DurabilityCheckpointed,
-    bool CatalogCheckpointed,
-    ExperimentRunCatalogSummary? CanonicalSummary);
+    bool CatalogCheckpointed);
 
 public sealed record RealtimeRawRecoveryResult(
     int RecoveredShardCount,
@@ -39,7 +38,6 @@ public sealed class RealtimeRawPersistenceService : IDisposable
     public static readonly TimeSpan DurabilityCheckpointInterval = TimeSpan.FromSeconds(2);
     public static readonly TimeSpan CatalogCheckpointInterval = TimeSpan.FromSeconds(5);
     private const long MetadataAllowanceBytes = 1024L * 1024L;
-    private const int MaximumReusableValueBufferCount = 2;
     private readonly DataRootLayout layout;
     private readonly ExperimentCatalog catalog;
     private readonly IDataRootStorageService storageService;
@@ -48,7 +46,6 @@ public sealed class RealtimeRawPersistenceService : IDisposable
     private readonly RawShardHdf5Appender shardAppender = new();
     private readonly Dictionary<Guid, RawShardState> activeShards = [];
     private readonly Dictionary<Guid, int> nextShardSequences = [];
-    private readonly Dictionary<int, ushort[]> reusableValueBuffers = [];
     private readonly SemaphoreSlim persistenceGate = new(1, 1);
     private readonly object disposalSync = new();
     private int admittedOperations;
@@ -85,10 +82,7 @@ public sealed class RealtimeRawPersistenceService : IDisposable
             ValidateIdentity(batch, metadata);
             await persistenceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             enteredGate = true;
-            return await Task.Run(
-                    () => Persist(batch, metadata),
-                    cancellationToken)
-                .ConfigureAwait(false);
+            return Persist(batch, metadata);
         }
         finally
         {
@@ -266,164 +260,157 @@ public sealed class RealtimeRawPersistenceService : IDisposable
         var sampleRows = batch.ValueCount / channelCount;
         var frameRows = CalculateFrameRows(metadata);
         var capacityRows = checked(frameRows * FramesPerRawShard);
-        var values = RentValueBuffer(batch.ValueCount);
-        try
+        var values = batch.Buffer;
+        var rawDirectory = layout.EnsureRawDirectory(metadata.ExperimentRunId, metadata.RunStartedAt);
+        var consumedRows = 0;
+        string? lastPath = null;
+        var durabilityCheckpointed = false;
+        var catalogCheckpointed = false;
+        while (consumedRows < sampleRows)
         {
-            batch.CopyValuesTo(values);
-            var rawDirectory = layout.EnsureRawDirectory(metadata.ExperimentRunId, metadata.RunStartedAt);
-            var consumedRows = 0;
-            string? lastPath = null;
-            var durabilityCheckpointed = false;
-            var catalogCheckpointed = false;
-            while (consumedRows < sampleRows)
+            var checkpointAt = timeProvider.GetUtcNow();
+            var absoluteStart = checked(batch.StartSampleIndex + consumedRows);
+            if (activeShards.TryGetValue(metadata.ExperimentRunId, out var currentShard) &&
+                (currentShard.EndSampleIndex != absoluteStart ||
+                 currentShard.SampleRows >= currentShard.CapacityRows))
             {
-                var checkpointAt = timeProvider.GetUtcNow();
-                var absoluteStart = checked(batch.StartSampleIndex + consumedRows);
-                if (activeShards.TryGetValue(metadata.ExperimentRunId, out var currentShard) &&
-                    (currentShard.EndSampleIndex != absoluteStart ||
-                     currentShard.SampleRows >= currentShard.CapacityRows))
-                {
-                    CheckpointAndCloseShard(currentShard, durabilityStopwatch);
-                    RegisterShard(currentShard, metadata.ExperimentRunId, channelCount, "ready");
-                    durabilityCheckpointed = true;
-                    catalogCheckpointed = true;
-                    activeShards.Remove(metadata.ExperimentRunId);
-                }
+                CheckpointAndCloseShard(currentShard, durabilityStopwatch);
+                RegisterShard(currentShard, metadata.ExperimentRunId, channelCount, "ready");
+                durabilityCheckpointed = true;
+                catalogCheckpointed = true;
+                activeShards.Remove(metadata.ExperimentRunId);
+            }
 
-                if (!activeShards.TryGetValue(metadata.ExperimentRunId, out var shard))
-                {
-                    shard = CreateShardState(
-                        metadata,
-                        rawDirectory,
-                        absoluteStart,
-                        batch.CapturedAt + TimeSpan.FromSeconds(
-                            consumedRows / (double)metadata.Acquisition.SampleRateHz),
-                        frameRows,
-                        capacityRows);
-                    activeShards[metadata.ExperimentRunId] = shard;
-                }
+            if (!activeShards.TryGetValue(metadata.ExperimentRunId, out var shard))
+            {
+                shard = CreateShardState(
+                    metadata,
+                    rawDirectory,
+                    absoluteStart,
+                    batch.CapturedAt + TimeSpan.FromSeconds(
+                        consumedRows / (double)metadata.Acquisition.SampleRateHz),
+                    frameRows,
+                    capacityRows);
+                activeShards[metadata.ExperimentRunId] = shard;
+            }
 
-                var rowsToWrite = checked((int)Math.Min(
-                    sampleRows - consumedRows,
-                    shard.CapacityRows - shard.SampleRows));
-                var chunkEnd = checked(absoluteStart + rowsToWrite);
-                var chunkDiscontinuities = batch.Discontinuities
-                    .Where(item => item.EndSampleIndex > absoluteStart &&
-                                   item.StartSampleIndex < chunkEnd)
-                    .Select(item => item with
-                    {
-                        StartSampleIndex = Math.Max(item.StartSampleIndex, absoluteStart),
-                        EndSampleIndex = Math.Min(item.EndSampleIndex, chunkEnd)
-                    })
-                    .ToArray();
-                shard.Discontinuities.AddRange(chunkDiscontinuities);
-                var context = new RawShardAppendContext(
-                    metadata.ExperimentRunId,
-                    metadata.SessionId,
-                    shard.SegmentSequence,
-                    shard.StartSampleIndex,
-                    chunkEnd,
-                    shard.CapturedAt,
-                    metadata.Device,
-                    metadata.Excitation,
-                    metadata.Acquisition,
-                    metadata.Demodulation,
-                    shard.Discontinuities.ToArray(),
-                    shard.FrameRows,
-                    shard.CapacityRows);
-                var valueOffset = checked(consumedRows * channelCount);
-                var valueCount = checked(rowsToWrite * channelCount);
-                if (shard.SampleRows == 0)
+            var rowsToWrite = checked((int)Math.Min(
+                sampleRows - consumedRows,
+                shard.CapacityRows - shard.SampleRows));
+            var chunkEnd = checked(absoluteStart + rowsToWrite);
+            var chunkDiscontinuities = batch.Discontinuities
+                .Where(item => item.EndSampleIndex > absoluteStart &&
+                               item.StartSampleIndex < chunkEnd)
+                .Select(item => item with
                 {
-                    durabilityStopwatch.Start();
-                    shardAppender.Create(
-                        shard.Hdf5Path,
-                        context,
-                        values,
-                        valueOffset,
-                        valueCount);
-                    durabilityStopwatch.Stop();
-                    shard.Session = shardAppender.Open(shard.Hdf5Path);
-                }
-                else
-                {
-                    shardAppender.Append(
-                        shard.Session ?? throw new InvalidOperationException("Active raw shard session is missing."),
-                        context,
-                        values,
-                        valueOffset,
-                        valueCount);
-                }
+                    StartSampleIndex = Math.Max(item.StartSampleIndex, absoluteStart),
+                    EndSampleIndex = Math.Min(item.EndSampleIndex, chunkEnd)
+                })
+                .ToArray();
+            shard.PendingDiscontinuities.AddRange(chunkDiscontinuities);
+            var context = new RawShardAppendContext(
+                metadata.ExperimentRunId,
+                metadata.SessionId,
+                shard.SegmentSequence,
+                shard.StartSampleIndex,
+                chunkEnd,
+                shard.CapturedAt,
+                metadata.Device,
+                metadata.Excitation,
+                metadata.Acquisition,
+                metadata.Demodulation,
+                shard.PendingDiscontinuities,
+                shard.CommittedEventCount,
+                shard.FrameRows,
+                shard.CapacityRows);
+            var valueOffset = checked(consumedRows * channelCount);
+            var valueCount = checked(rowsToWrite * channelCount);
+            if (shard.SampleRows == 0)
+            {
+                durabilityStopwatch.Start();
+                shardAppender.Create(
+                    shard.Hdf5Path,
+                    context,
+                    values,
+                    valueOffset,
+                    valueCount);
+                durabilityStopwatch.Stop();
+                shard.Session = shardAppender.Open(shard.Hdf5Path);
+            }
+            else
+            {
+                shardAppender.Append(
+                    shard.Session ?? throw new InvalidOperationException("Active raw shard session is missing."),
+                    context,
+                    values,
+                    valueOffset,
+                    valueCount);
+            }
 
-                shard.SampleRows = checked(shard.SampleRows + rowsToWrite);
-                shard.EndSampleIndex = chunkEnd;
-                if (shard.CheckpointedRows == 0)
-                {
-                    shard.CheckpointedRows = shard.SampleRows;
-                    shard.LastDurabilityCheckpointAt = checkpointAt;
-                    durabilityCheckpointed = true;
-                }
+            shard.SampleRows = checked(shard.SampleRows + rowsToWrite);
+            shard.EndSampleIndex = chunkEnd;
+            if (shard.CheckpointedRows == 0)
+            {
+                shard.CheckpointedRows = shard.SampleRows;
+                shard.CommitPendingEvents();
+                shard.LastDurabilityCheckpointAt = checkpointAt;
+                durabilityCheckpointed = true;
+            }
 
-                var forceCheckpoint = chunkDiscontinuities.Length > 0 ||
-                                      shard.SampleRows == shard.CapacityRows;
-                if (forceCheckpoint ||
-                    checkpointAt - shard.LastDurabilityCheckpointAt >= DurabilityCheckpointInterval)
+            var forceCheckpoint = chunkDiscontinuities.Length > 0 ||
+                                  shard.SampleRows == shard.CapacityRows;
+            if (forceCheckpoint ||
+                checkpointAt - shard.LastDurabilityCheckpointAt >= DurabilityCheckpointInterval)
+            {
+                CheckpointShard(shard, durabilityStopwatch, checkpointAt);
+                durabilityCheckpointed = true;
+            }
+
+            if (shard.LastCatalogCheckpointAt == default ||
+                checkpointAt - shard.LastCatalogCheckpointAt >= CatalogCheckpointInterval ||
+                shard.SampleRows == shard.CapacityRows)
+            {
+                if (shard.CheckpointedRows != shard.SampleRows)
                 {
                     CheckpointShard(shard, durabilityStopwatch, checkpointAt);
                     durabilityCheckpointed = true;
                 }
 
-                if (shard.LastCatalogCheckpointAt == default ||
-                    checkpointAt - shard.LastCatalogCheckpointAt >= CatalogCheckpointInterval ||
-                    shard.SampleRows == shard.CapacityRows)
-                {
-                    if (shard.CheckpointedRows != shard.SampleRows)
-                    {
-                        CheckpointShard(shard, durabilityStopwatch, checkpointAt);
-                        durabilityCheckpointed = true;
-                    }
-
-                    RegisterShard(
-                        shard,
-                        metadata.ExperimentRunId,
-                        channelCount,
-                        shard.SampleRows == shard.CapacityRows ? "ready" : "writing");
-                    shard.LastCatalogCheckpointAt = checkpointAt;
-                    catalogCheckpointed = true;
-                }
-
-                lastPath = shard.Hdf5Path;
-                consumedRows += rowsToWrite;
-                if (shard.SampleRows == shard.CapacityRows)
-                {
-                    shard.Session?.Dispose();
-                    shard.Session = null;
-                    activeShards.Remove(metadata.ExperimentRunId);
-                }
+                RegisterShard(
+                    shard,
+                    metadata.ExperimentRunId,
+                    channelCount,
+                    shard.SampleRows == shard.CapacityRows ? "ready" : "writing");
+                shard.LastCatalogCheckpointAt = checkpointAt;
+                catalogCheckpointed = true;
+                CheckpointCatalogWalPassive(checkpointAt);
             }
 
-            var summary = catalogCheckpointed
-                ? catalog.GetRunSummary(metadata.ExperimentRunId)
-                : null;
-            stopwatch.Stop();
-            return new RealtimeRawPersistenceResult(
-                lastPath ?? throw new InvalidOperationException("Raw shard persistence produced no artifact."),
-                sampleRows,
-                channelCount,
-                stopwatch.Elapsed,
-                durabilityStopwatch.Elapsed,
-                durabilityCheckpointed,
-                catalogCheckpointed,
-                summary);
+            lastPath = shard.Hdf5Path;
+            consumedRows += rowsToWrite;
+            if (shard.SampleRows == shard.CapacityRows)
+            {
+                shard.Session?.Dispose();
+                shard.Session = null;
+                activeShards.Remove(metadata.ExperimentRunId);
+            }
         }
-        finally
-        {
-            ReturnValueBuffer(values);
-        }
+
+        stopwatch.Stop();
+        return new RealtimeRawPersistenceResult(
+            lastPath ?? throw new InvalidOperationException("Raw shard persistence produced no artifact."),
+            sampleRows,
+            channelCount,
+            stopwatch.Elapsed,
+            durabilityStopwatch.Elapsed,
+            durabilityCheckpointed,
+            catalogCheckpointed);
     }
 
     private ExperimentRunCatalogSummary? CompleteRun(Guid experimentRunId, bool publishReady)
     {
+        // The sequence cache belongs to an active run; a later reopen reads the catalog.
+        nextShardSequences.Remove(experimentRunId);
         if (activeShards.Remove(experimentRunId, out var shard))
         {
             if (publishReady)
@@ -444,6 +431,18 @@ public sealed class RealtimeRawPersistenceService : IDisposable
         }
 
         return publishReady ? catalog.GetRunSummary(experimentRunId) : null;
+    }
+
+    private void CheckpointCatalogWalPassive(DateTimeOffset checkpointAt)
+    {
+        try
+        {
+            catalog.CheckpointWalIfDue(checkpointAt);
+        }
+        catch (Exception ex)
+        {
+            PublishOperatorDiagnostic($"实时目录 WAL 检查点失败：{ex.Message}");
+        }
     }
 
     private void CheckpointShard(
@@ -470,6 +469,7 @@ public sealed class RealtimeRawPersistenceService : IDisposable
         }
 
         shard.CheckpointedRows = shard.SampleRows;
+        shard.CommitPendingEvents();
         shard.LastDurabilityCheckpointAt = checkpointAt;
     }
 
@@ -496,7 +496,8 @@ public sealed class RealtimeRawPersistenceService : IDisposable
             shard.Metadata.Excitation,
             shard.Metadata.Acquisition,
             shard.Metadata.Demodulation,
-            shard.Discontinuities.ToArray(),
+            shard.PendingDiscontinuities,
+            shard.CommittedEventCount,
             shard.FrameRows,
             shard.CapacityRows);
 
@@ -559,7 +560,7 @@ public sealed class RealtimeRawPersistenceService : IDisposable
             channelCount,
             shard.CapturedAt,
             status,
-            shard.Discontinuities.Count > 0));
+            shard.CommittedEventCount > 0));
     }
 
     private void DisposeResources()
@@ -582,7 +583,6 @@ public sealed class RealtimeRawPersistenceService : IDisposable
 
         activeShards.Clear();
         nextShardSequences.Clear();
-        reusableValueBuffers.Clear();
     }
 
     internal void PublishOperatorDiagnostic(string message)
@@ -596,26 +596,6 @@ public sealed class RealtimeRawPersistenceService : IDisposable
         {
             Trace.TraceError(
                 $"Failed to publish raw persistence operator diagnostic: {diagnosticError}");
-        }
-    }
-
-    private ushort[] RentValueBuffer(int length)
-    {
-        if (reusableValueBuffers.Remove(length, out var buffer))
-        {
-            return buffer;
-        }
-
-        return new ushort[length];
-    }
-
-    private void ReturnValueBuffer(ushort[] buffer)
-    {
-        if (!disposed &&
-            reusableValueBuffers.Count < MaximumReusableValueBufferCount &&
-            !reusableValueBuffers.ContainsKey(buffer.Length))
-        {
-            reusableValueBuffers.Add(buffer.Length, buffer);
         }
     }
 
@@ -667,7 +647,13 @@ public sealed class RealtimeRawPersistenceService : IDisposable
         public DateTimeOffset CapturedAt { get; } = capturedAt;
         public long FrameRows { get; } = frameRows;
         public long CapacityRows { get; } = capacityRows;
-        public List<RawAcquisitionDiscontinuityEvent> Discontinuities { get; } = [];
+        public List<RawAcquisitionDiscontinuityEvent> PendingDiscontinuities { get; } = [];
+        public long CommittedEventCount { get; private set; }
+        public void CommitPendingEvents()
+        {
+            CommittedEventCount += PendingDiscontinuities.Count;
+            PendingDiscontinuities.Clear();
+        }
         public RawShardHdf5WriteSession? Session { get; set; }
         public long EndSampleIndex { get; set; } = startSampleIndex;
         public long SampleRows { get; set; }

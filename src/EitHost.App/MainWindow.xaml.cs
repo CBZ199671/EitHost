@@ -11,11 +11,18 @@ namespace EitHost.App;
 
 public partial class MainWindow : Window
 {
+    private void BucketPhase_Click(object sender, RoutedEventArgs e) => viewModel.OpenBucketPhase(this);
+
+    private void NeuralAdaptation_Click(object sender, RoutedEventArgs e)
+    {
+        try { viewModel.OpenNeuralAdaptation(this); }
+        catch (Exception ex) { MessageBox.Show(this, ex.Message, "神经网络与设备适配", MessageBoxButton.OK, MessageBoxImage.Information); }
+    }
     private const int DwmWindowAttributeBorderColor = 34;
     private const int DwmWindowAttributeWindowCornerPreference = 33;
     private const int DwmWindowCornerPreferenceRound = 2;
     private const int DwmColorNone = unchecked((int)0xFFFFFFFE);
-    private static readonly TimeSpan MainWindowShutdownWait = TimeSpan.FromMilliseconds(1000);
+    private static readonly TimeSpan MainWindowShutdownWait = ApplicationCoordinatorViewModel.ShutdownDrainTimeout;
 
     // A 1080p laptop at 125-150% scaling arranges the shell at roughly 1536x824 or
     // 1280x672 DIP. Below this height the 实测 workbench trades prose rows and chrome
@@ -37,6 +44,7 @@ public partial class MainWindow : Window
     private Canvas? roiCapturedCanvas;
     private bool closeAfterShutdown;
     private bool shutdownStarted;
+    private readonly TaskCompletionSource fontLayoutFailed = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public MainWindow()
         : this(new MainWindowViewModel())
@@ -202,36 +210,114 @@ public partial class MainWindow : Window
         }
 
         e.Cancel = true;
+        BeginShutdown();
+        await Task.CompletedTask.ConfigureAwait(true);
+    }
+
+    internal void StopAfterFontFailure()
+    {
+        fontLayoutFailed.TrySetResult();
+        BeginShutdown();
+    }
+
+    private void BeginShutdown()
+    {
         if (shutdownStarted)
         {
             return;
         }
 
         shutdownStarted = true;
-        IsEnabled = false;
-        windowIdentityRegistration?.Dispose();
-        windowIdentityRegistration = null;
-        Hide();
-        _ = Task.Run(ShutdownAndExitProcessAsync);
-        await Task.CompletedTask.ConfigureAwait(true);
+        try
+        {
+            IsEnabled = false;
+            Hide();
+        }
+        finally
+        {
+            _ = ShutdownAndExitProcessAsync();
+        }
     }
 
     private async Task ShutdownAndExitProcessAsync()
     {
+        var exitCode = 0;
+        Task<MessageBoxResult>? nativeWaitPrompt = null;
         try
         {
-            await viewModel.ShutdownAsync(MainWindowShutdownWait)
-                .WaitAsync(MainWindowShutdownWait + TimeSpan.FromMilliseconds(250))
-                .ConfigureAwait(false);
+            var drain = viewModel.DisposeResourcesAsync();
+            try
+            {
+                await drain.WaitAsync(MainWindowShutdownWait);
+            }
+            catch (TimeoutException) when (!drain.IsCompleted)
+            {
+                if (!fontLayoutFailed.Task.IsCompleted)
+                {
+                    var warning = new ShutdownFailureWindow(this,
+                        "采集正在收尾，写入完成后将自动退出。立即退出可能丢失尚未写入的数据。", waitingForWrites: true);
+                    var forceExit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    warning.Closed += (_, _) => forceExit.TrySetResult();
+                    try
+                    {
+                        warning.Show();
+                        if (await Task.WhenAny(drain, forceExit.Task, fontLayoutFailed.Task) == forceExit.Task && !drain.IsCompleted)
+                        {
+                            exitCode = 1;
+                            return;
+                        }
+                    }
+                    finally
+                    {
+                        warning.FinishWaiting();
+                    }
+                }
+
+                if (fontLayoutFailed.Task.IsCompleted && !drain.IsCompleted)
+                {
+                    // A native prompt on a separate thread cannot stall the UI dispatcher or the writers.
+                    nativeWaitPrompt = Task.Run(() => MessageBox.Show(
+                        UiLanguageContext.Localize("字体显示失败，采集正在收尾。是否立即退出并放弃尚未写入的数据？"),
+                        "EitHost", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No));
+                    if (await Task.WhenAny(drain, nativeWaitPrompt) == nativeWaitPrompt &&
+                        await nativeWaitPrompt == MessageBoxResult.Yes && !drain.IsCompleted)
+                    {
+                        exitCode = 1;
+                        return;
+                    }
+                }
+                await drain;
+            }
+            if (fontLayoutFailed.Task.IsCompleted)
+            {
+                GlobalExceptionDiagnostics.RecordRealtimeMessage("Font recovery shutdown: acquisition and pending writes drained.");
+                if (nativeWaitPrompt is null || nativeWaitPrompt.IsCompleted)
+                    MessageBox.Show(UiLanguageContext.Localize("字体显示仍不可用。采集已停止，待写数据已完成收尾，可以重新打开工作站。"),
+                        "EitHost", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
         }
-        catch
+        catch (Exception ex)
         {
-            viewModel.Dispose();
+            exitCode = 1;
+            GlobalExceptionDiagnostics.Record("shutdown", ex);
+            var message = $"关闭时发生错误：{ex.GetBaseException().Message}\n请核查本次采集的保存状态。";
+            if (fontLayoutFailed.Task.IsCompleted)
+                MessageBox.Show(UiLanguageContext.Localize(message), "EitHost", MessageBoxButton.OK, MessageBoxImage.Error);
+            else
+                new ShutdownFailureWindow(this, message).ShowDialog();
         }
         finally
         {
-            closeAfterShutdown = true;
-            Environment.Exit(0);
+            try
+            {
+                windowIdentityRegistration?.Dispose();
+                windowIdentityRegistration = null;
+            }
+            finally
+            {
+                closeAfterShutdown = true;
+                Environment.Exit(exitCode);
+            }
         }
     }
 
@@ -299,6 +385,26 @@ public partial class MainWindow : Window
         var dpi = System.Windows.Media.VisualTreeHelper.GetDpi(surface);
         viewModel.UpdatePseudo3dRenderSize((int)Math.Ceiling(
             Math.Min(surface.ActualWidth, surface.ActualHeight) * dpi.DpiScaleX));
+    }
+
+    private void ReplayRoiCurve_MouseMove(object sender, MouseEventArgs e)
+    {
+        if (sender is Canvas canvas)
+        {
+            viewModel.VisualizationWorkspace.PreviewReplayRoiPoint(e.GetPosition(canvas).X);
+        }
+    }
+
+    private void ReplayRoiCurve_MouseLeave(object sender, MouseEventArgs e) =>
+        viewModel.VisualizationWorkspace.LeaveReplayRoiCurve();
+
+    private void ReplayRoiCurve_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is Canvas canvas)
+        {
+            viewModel.VisualizationWorkspace.SelectReplayRoiPoint(e.GetPosition(canvas).X);
+            e.Handled = true;
+        }
     }
 
     private void RoiCanvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)

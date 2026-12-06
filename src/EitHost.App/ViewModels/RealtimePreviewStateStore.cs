@@ -1,4 +1,5 @@
 using EitHost.Core.Analysis;
+using EitHost.App.ViewModels.Workspaces;
 
 namespace EitHost.App.ViewModels;
 
@@ -11,6 +12,7 @@ internal sealed class RealtimePreviewStateStore
     private RealtimeBoundaryFitPreviewSnapshot? pendingBoundaryFit;
     private RealtimeImagePreviewSnapshot? pendingImage;
     private RealtimeRoiPreviewSnapshot? pendingRoi;
+    private Pseudo3dVisualizationPresentation? pendingPseudo3d;
     private RealtimeSignalPreviewSource? latestSignalSource;
     private string? pendingSummary;
     private string? pendingImageStats;
@@ -56,13 +58,20 @@ internal sealed class RealtimePreviewStateStore
         return cache;
     }
 
-    internal void Clear(string? setLabel, bool clearsDisplayedSet)
+    internal void Clear(string? setLabel, bool clearsDisplayedSet, Guid? nextRunId = null)
     {
         lock (Gate)
         {
             if (!string.IsNullOrWhiteSpace(setLabel))
             {
-                previewBySet.Remove(setLabel);
+                if (nextRunId is { } runId)
+                {
+                    previewBySet[setLabel] = new RealtimeDevicePreviewCache { ImagingRunId = runId };
+                }
+                else
+                {
+                    previewBySet.Remove(setLabel);
+                }
                 RoiSeriesBySet.Remove(setLabel);
                 FixedRoiSamplesBySet.Remove(setLabel);
                 FixedRoiPinnedFramesBySet.Remove(setLabel);
@@ -79,6 +88,19 @@ internal sealed class RealtimePreviewStateStore
                 ClearPendingUnsafe(clearLogs: true);
                 latestSignalSource = null;
             }
+
+            if (string.IsNullOrWhiteSpace(setLabel))
+            {
+                pendingPseudo3d = null;
+            }
+        }
+    }
+
+    internal void PublishPseudo3d(Pseudo3dVisualizationPresentation presentation)
+    {
+        lock (Gate)
+        {
+            pendingPseudo3d = presentation;
         }
     }
 
@@ -368,7 +390,9 @@ internal sealed class RealtimePreviewStateStore
                 pendingReconstructionQualityStatus,
                 pendingRoiReadinessStatus,
                 pendingReferenceInvalidated,
-                pendingLogLines.Count == 0 ? [] : [.. pendingLogLines]);
+                pendingLogLines.Count == 0 ? [] : [.. pendingLogLines],
+                pendingPseudo3d);
+            pendingPseudo3d = null;
             ClearPendingUnsafe(clearLogs: true);
             return batch;
         }
@@ -434,4 +458,5 @@ internal sealed record RealtimePreviewPendingBatch(
     string? ReconstructionQualityStatus,
     string? RoiReadinessStatus,
     bool? ReferenceInvalidated,
-    IReadOnlyList<string> LogLines);
+    IReadOnlyList<string> LogLines,
+    Pseudo3dVisualizationPresentation? Pseudo3d = null);

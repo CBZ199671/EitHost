@@ -32,13 +32,28 @@ public sealed class Pseudo3dTimeDivisionCoordinator
 
     public Guid SessionId { get; }
 
-    public async Task RunAsync(
+    public Task RunAsync(
         Func<Pseudo3dSlotCapture, Pseudo3dSlotCapture, CancellationToken, Task> publishRound,
         CancellationToken cancellationToken,
         int? maximumRounds = null,
         Action<string>? reportTimingRetry = null)
     {
         ArgumentNullException.ThrowIfNull(publishRound);
+        return RunCoreAsync(publishRound, null, cancellationToken, maximumRounds, reportTimingRetry);
+    }
+
+    public Task RunSlotsAsync(Func<Pseudo3dSlotCapture, Task> acceptSlot,
+        CancellationToken cancellationToken, Action<string>? reportTimingRetry = null)
+    {
+        ArgumentNullException.ThrowIfNull(acceptSlot);
+        return RunCoreAsync(null, acceptSlot, cancellationToken, null, reportTimingRetry);
+    }
+
+    private async Task RunCoreAsync(
+        Func<Pseudo3dSlotCapture, Pseudo3dSlotCapture, CancellationToken, Task>? publishRound,
+        Func<Pseudo3dSlotCapture, Task>? acceptSlot,
+        CancellationToken cancellationToken, int? maximumRounds, Action<string>? reportTimingRetry)
+    {
         if (maximumRounds is <= 0) throw new ArgumentOutOfRangeException(nameof(maximumRounds));
         if (Interlocked.Exchange(ref started, 1) != 0) throw new InvalidOperationException("A time-division session cannot be restarted.");
         Exception? failure = null;
@@ -61,7 +76,10 @@ public sealed class Pseudo3dTimeDivisionCoordinator
                         cancellationToken.ThrowIfCancellationRequested();
                         await devices[1 - slot].QuiesceAsync(cancellationToken).ConfigureAwait(false);
                         captures[slot] = await devices[slot].CaptureAsync(SessionId, round, slot, cancellationToken).ConfigureAwait(false);
-                        await devices[slot].QuiesceAsync(cancellationToken).ConfigureAwait(false);
+                        // Finish the off confirmation and hand off an already completed burst,
+                        // even if the operator presses stop between capture and admission.
+                        using (var offTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
+                            await devices[slot].QuiesceAsync(offTimeout.Token).ConfigureAwait(false);
                         var completed = captures[slot].CompletedStatus;
                         var stamp = captures[slot].Block.TimeDivision;
                         if (captures[slot].SetLabel != devices[slot].SetLabel || stamp is null ||
@@ -72,6 +90,8 @@ public sealed class Pseudo3dTimeDivisionCoordinator
                             completed.CurrentStep != 15 || completed.TargetCycles != Pseudo3dAcquisitionProfile.ScanFrames ||
                             completed.CompletedCycles != completed.TargetCycles)
                             throw new InvalidDataException("分时扫描没有确认精确完成，禁止切换至另一套设备。");
+                        if (acceptSlot is not null)
+                            await acceptSlot(captures[slot]).ConfigureAwait(false);
                     }
                 }
                 catch (Pseudo3dTimingUncertaintyException exception) when (
@@ -83,20 +103,27 @@ public sealed class Pseudo3dTimeDivisionCoordinator
                     foreach (var device in devices) await device.QuiesceAsync(cancellationToken).ConfigureAwait(false);
                     cancellationToken.ThrowIfCancellationRequested();
                     consecutiveTimingRetries++;
-                    reportTimingRetry?.Invoke($"分时第 {round} 轮作废，两套输出已关闭；" +
+                    reportTimingRetry?.Invoke($"分时第 {round} 轮无法配对，两套输出已关闭；" +
                         $"自动重试 {consecutiveTimingRetries}/{MaximumConsecutiveTimingRetries}。{exception.Message}");
                     await Task.Delay(TimeSpan.FromMilliseconds(100), cancellationToken).ConfigureAwait(false);
                     continue;
                 }
-                // Potentially slow storage and inverse processing occur after both
-                // slots are off, so they cannot lengthen the inter-layer skew.
-                await publishRound(captures[0], captures[1], cancellationToken).ConfigureAwait(false);
+                // Round consumers only see pairs from the same round. Individual slot
+                // admission above preserves the first layer if its peer fails.
+                if (publishRound is not null)
+                    await publishRound(captures[0], captures[1], cancellationToken).ConfigureAwait(false);
                 consecutiveTimingRetries = 0;
                 var remaining = TimeSpan.FromSeconds(1 / Pseudo3dAcquisitionProfile.TargetVolumesPerSecond) -
                     System.Diagnostics.Stopwatch.GetElapsedTime(roundStarted);
                 if (remaining > TimeSpan.Zero && (!maximumRounds.HasValue || round < maximumRounds.Value))
                     await Task.Delay(remaining, cancellationToken).ConfigureAwait(false);
             }
+        }
+        catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // A slot timeout is a hardware fault, even though the group cancels its
+            // members during cleanup. Never finalize that run as an operator stop.
+            failure = new TimeoutException("分时设备应答或采集超时，整组已停止。", exception);
         }
         catch (Exception exception)
         {
