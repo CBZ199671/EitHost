@@ -163,7 +163,7 @@ Set `DistroName`, `BackendRepositoryPath`, and optionally `BackendProfile` for t
 | Laboratory | 455 Lab |
 | Location | Beijing, China |
 | Affiliation | College of Information and Electrical Engineering, China Agricultural University |
-| Lab Head | Prof. Lan Huang, Prof. Zhong-Yi Wang, and Dr. Lifeng Fan |
+| Lab Head | Prof. Lan Huang, Prof. Zhong-Yi Wang, and Assoc. Prof. Lifeng Fan |
 
 455 Lab focuses on plant electrophysiological phenotyping, crop root phenotyping, and crop water-status monitoring. EitHost and PyEIDORS support real-time, in-situ, non-destructive EIT experiments in this research context.
 
