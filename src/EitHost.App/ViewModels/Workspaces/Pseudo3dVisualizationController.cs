@@ -473,7 +473,7 @@ internal sealed class Pseudo3dVisualizationController : IDisposable, IAsyncDispo
             var provenance =
                 $"{volume.Algorithm} · {volume.ReconstructionScaleStatus} · " +
                 $"{volume.ReconstructionScaleProvenance} · 仅使用独立二维参数场，不填造跨层电压，非真实 3D CEM 反演" +
-                CreateAcceleratorProvenance(volume.AlgorithmProvenance) + neutral;
+                CreateAcceleratorProvenance(volume.AlgorithmProvenance) + DescribeKrigingMode(volume.AlgorithmProvenance) + neutral;
             var presentation = new Pseudo3dVisualizationPresentation(
                 image, status, provenance, item.Lower.Context, item.Upper.Context,
                 action => TryCommitConfiguration(item.Generation, action), volume,
@@ -538,6 +538,28 @@ internal sealed class Pseudo3dVisualizationController : IDisposable, IAsyncDispo
         InvalidDataException => "两层输入不匹配",
         _ => "后端计算失败"
     };
+
+    // Keep the operator's wire identifiers visible for both new sessions
+    // and read-only archive replay. Unknown backends must never be relabelled.
+    internal static string DescribeKrigingMode(string? provenance)
+    {
+        if (string.IsNullOrWhiteSpace(provenance)) return string.Empty;
+        try
+        {
+            using var document = JsonDocument.Parse(provenance);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("neighborhood_size", out var count) ||
+                count.ValueKind != JsonValueKind.Number || !count.TryGetInt32(out var k) || k < 1)
+                return string.Empty;
+            if (!TryGetString(root, "interpolation_mode", out var mode) &&
+                root.TryGetProperty("paper_convention", out var legacy) &&
+                legacy.ValueKind == JsonValueKind.True && k == 8)
+                mode = "archive";
+            return mode is "stable" or "archive" ? $" · Kriging {mode} · k={k}" : string.Empty;
+        }
+        catch (JsonException) { return string.Empty; }
+    }
 
     internal static string CreateAcceleratorProvenance(string? algorithmProvenance)
     {

@@ -2,7 +2,13 @@
 
 [简体中文](https://github.com/CBZ199671/EitHost/blob/v2.0.25-pyeidors.1.5.0/RELEASE.zh-CN.md)
 
-This build adds direct Windows CPU backend selection and a bilingual PyEIDORS guide. It preserves the application version **2.0.25**. Use the **PyEIDORS 1.5** release tag and filenames to distinguish it from the original 2.0.25 build. A quick check is **Help → PyEIDORS guide**.
+This **2.0.25** build connects directly to the PyEIDORS 1.5 Windows CPU backend and includes an English and Chinese setup guide.
+
+## Imaging and replay
+
+- Stable three-site Kriging preserves both measured 2D fields and estimates the intermediate planes in the backend.
+- Live, replay and layered views use continuous nodal shading, the same quad split and shared-edge tests to prevent gaps.
+- Replay shows the recorded interpolation mode and neighborhood size where available. Stored fields remain unchanged.
 
 ## Download
 
@@ -20,7 +26,7 @@ Choose setup or the portable ZIP. The GUI includes its .NET runtime. Keep the DL
 2. Start EitHost. Choose **Help → PyEIDORS guide → Select backend folder**. Confirm the suggested directory, usually `%LOCALAPPDATA%\Programs\PyEIDORS-1.5`, or locate the folder containing `pyeidors.backend.json` and `runtime\win64`. The selection is saved after self-test.
 3. Without hardware, launch **PyEIDORS.exe → Reconstruct → View result** to check two measured planes and the five-layer interpolated display at round 549. The separate 3D API example uses simulated data.
 
-## Compatibility and upgrade
+## Compatibility
 
 - This build uses UTF-8 for HDF5 filenames. The packaging check writes, reopens and reads a sample under a Unicode path. Keep deeply nested paths short and writable.
 - Existing compatible WSL workers retain their own distribution, command and mesh. `docker-pyeidors-1.5` needs Docker in Linux containers mode and the backend ZIP with the optional image. Future native workers must implement a compatible protocol and pass validation.

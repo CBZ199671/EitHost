@@ -449,6 +449,7 @@ src/EitHost.Core/Sync/SyncSetStartRecord.cs
 src/EitHost.Core/Sync/SyncStartCoordinator.cs
 src/EitHost.Core/Sync/SyncStartException.cs
 src/EitHost.Core/Sync/SyncStartResult.cs
+tests/EitHost.Tests/App/ContinuousFieldTests.cs
 tests/EitHost.Tests/App/PyEidorsPortableTests.cs
 tests/EitHost.Tests/EitHost.Tests.csproj
 tests/EitHost.Tests/Storage/Hdf5/Hdf5RuntimeProbeTests.cs

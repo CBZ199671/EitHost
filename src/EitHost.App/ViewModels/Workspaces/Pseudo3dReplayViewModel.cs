@@ -189,7 +189,8 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable, IAs
                     : "本轮无三维色标";
                 var neutral = Pseudo3dVisualizationController.DescribeNeutralInputs(
                     frame.Volume?.Metadata.Lower.TimeDivision, frame.Volume?.Metadata.Upper.TimeDivision);
-                Status = $"轮次 {request.Index + 1}/{request.Source.Rounds.Count} · round {frame.Round} · {frame.Status}{neutral}";
+                var mode = Pseudo3dVisualizationController.DescribeKrigingMode(frame.Volume?.Metadata.AlgorithmProvenance);
+                Status = $"轮次 {request.Index + 1}/{request.Source.Rounds.Count} · round {frame.Round} · {frame.Status}{neutral}{mode}";
                 IsLoading = false;
                 committedIndex = request.Index;
                 if (request.Index < request.Source.Rounds.Count - 1)
