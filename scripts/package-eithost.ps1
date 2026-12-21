@@ -60,7 +60,7 @@ function Get-BuildInputHashes {
         'Directory.Build.props', 'Directory.Build.targets', 'Directory.Packages.props',
         'global.json', 'NuGet.Config', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.md',
         'AGENTS.md', 'package.cmd', 'packaging\RELEASE-RULES.md', 'scripts\publish-eithost.ps1',
-        'packaging\README.zh-CN.md', 'scripts\package-eithost.ps1',
+        'packaging\public\README.md', 'scripts\package-eithost.ps1',
         'scripts\new-eithost-archive.ps1', 'scripts\install-usb2070-driver.ps1',
         'scripts\start-usb2070-driver-install-admin.ps1',
         'scripts\update-eithost-install.ps1', 'scripts\invoke-bounded-process.ps1')) {
@@ -76,6 +76,8 @@ function Get-BuildInputHashes {
 
 function Invoke-PackagedSmoke {
     param([string]$PackageRoot, [string]$ProbeRoot)
+    # Exercise the native create and reopen paths with non-ASCII characters, even on ASCII-only build machines.
+    $ProbeRoot = Join-Path $ProbeRoot ('HDF5 (' + [char]0x6570 + [char]0x636e + ' ' + [char]0x0394 + ')')
     New-Item -ItemType Directory -Path $ProbeRoot -Force | Out-Null
     $process = & (Join-Path $PSScriptRoot 'invoke-bounded-process.ps1') `
         -ExecutablePath (Join-Path $PackageRoot 'EitHost.App.exe') `
@@ -108,7 +110,7 @@ $archiveRoot = Join-Path $stagingRoot 'archives'
 $sourceInputs = @(Get-BuildInputHashes)
 $sourceCommit = $null
 $sourceDirty = $null
-if (Get-Command git -ErrorAction SilentlyContinue) {
+if ((Test-Path -LiteralPath (Join-Path $repoRoot '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
     $commitOutput = & git -C $repoRoot rev-parse --verify HEAD 2>$null
     if ($LASTEXITCODE -eq 0) {
         $sourceCommit = $commitOutput.Trim()
@@ -151,7 +153,7 @@ try {
         'scripts\update-eithost-install.ps1')) {
         Copy-Item -LiteralPath (Join-Path $publishRoot $relative) -Destination (Join-Path $packageRoot $relative)
     }
-    Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\README.zh-CN.md') -Destination (Join-Path $packageRoot 'README.md')
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\public\README.md') -Destination (Join-Path $packageRoot 'README.md')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE.txt') -Destination (Join-Path $packageRoot 'LICENSE')
     Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $packageRoot 'THIRD_PARTY_NOTICES.md')
     $versionInfo = [ordered]@{

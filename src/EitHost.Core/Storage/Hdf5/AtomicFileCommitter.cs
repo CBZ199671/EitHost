@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using PureHDF;
 using PureHDF.VOL.Native;
@@ -26,18 +27,54 @@ public static class Hdf5FileAccess
     public static NativeFile OpenReadWithRetry(string path) =>
         ExecuteOpenWithTransientLeaseRetry(path, () => H5File.OpenRead(path));
 
+    internal static NativeFile OpenFrameWithRetry(string path, bool immutable) =>
+        immutable ? OpenReplayShardWithRetry(path) : OpenReadWithRetry(path);
+
+    // Published shards are immutable. PureHDF performs many tiny
+    // seeks through their group indexes. Let the OS page in just the bytes read.
+    internal static NativeFile OpenReplayShardWithRetry(string path, CancellationToken cancellationToken = default) =>
+        ExecuteOpenWithTransientLeaseRetry(path, () =>
+        {
+            MemoryMappedViewStream view;
+            try
+            {
+                using var input = File.OpenRead(path);
+                if (input.Length == 0) throw new InvalidDataException($"Empty replay artifact: {path}");
+                using var mapping = MemoryMappedFile.CreateFromFile(input, null, 0,
+                    MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);
+                view = mapping.CreateViewStream(0, 0, MemoryMappedFileAccess.Read);
+            }
+            catch (Exception error) when (error is NotSupportedException or IOException
+                                         && !AtomicFileCommitter.IsTransientLeaseFailure(error))
+            {
+                // Some filesystems do not support read-only mappings.
+                return H5File.OpenRead(path);
+            }
+
+            try
+            {
+                return H5File.Open(view, leaveOpen: false);
+            }
+            catch
+            {
+                view.Dispose();
+                throw;
+            }
+        }, cancellationToken: cancellationToken);
+
     internal static T ExecuteOpenWithTransientLeaseRetry<T>(
         string path,
         Func<T> operation,
         Action<TimeSpan>? delay = null,
-        Func<Exception, bool>? shouldRetry = null)
+        Func<Exception, bool>? shouldRetry = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(operation);
-        delay ??= Thread.Sleep;
         shouldRetry ??= AtomicFileCommitter.IsTransientLeaseFailure;
         for (var attempt = 0; ; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 return operation();
@@ -46,7 +83,10 @@ public static class Hdf5FileAccess
                 attempt < OpenRetryDelays.Length &&
                 shouldRetry(ex))
             {
-                delay(OpenRetryDelays[attempt]);
+                var pause = OpenRetryDelays[attempt];
+                if (delay is not null) delay(pause);
+                else if (cancellationToken.CanBeCanceled) cancellationToken.WaitHandle.WaitOne(pause);
+                else Thread.Sleep(pause);
             }
         }
     }

@@ -53,7 +53,7 @@ internal static class Hdf5IncrementalStageAppender
     {
         ArgumentNullException.ThrowIfNull(content);
         var file = OpenFileWithStrongClose(
-            access => H5F.create(filePath, H5F.ACC_TRUNC, H5P.DEFAULT, access),
+            access => Hdf5NativeFile.Create(filePath, H5F.ACC_TRUNC, H5P.DEFAULT, access),
             $"create derived artifact '{filePath}'",
             leaseProbePath: filePath,
             leaseProbeAccess: FileAccess.ReadWrite);
@@ -81,7 +81,7 @@ internal static class Hdf5IncrementalStageAppender
     {
         ArgumentNullException.ThrowIfNull(content);
         var file = OpenFileWithStrongClose(
-            access => H5F.create(filePath, H5F.ACC_TRUNC, H5P.DEFAULT, access),
+            access => Hdf5NativeFile.Create(filePath, H5F.ACC_TRUNC, H5P.DEFAULT, access),
             $"create migrated derived artifact '{filePath}'",
             leaseProbePath: filePath,
             leaseProbeAccess: FileAccess.ReadWrite);
@@ -141,7 +141,7 @@ internal static class Hdf5IncrementalStageAppender
         }
 
         var destination = OpenFileWithStrongClose(
-            access => H5F.open(destinationPath, H5F.ACC_RDWR, access),
+            access => Hdf5NativeFile.Open(destinationPath, H5F.ACC_RDWR, access),
             $"open derived artifact '{destinationPath}' read-write",
             leaseProbePath: destinationPath,
             leaseProbeAccess: FileAccess.ReadWrite);

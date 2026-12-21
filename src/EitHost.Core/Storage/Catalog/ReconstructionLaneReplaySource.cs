@@ -1,15 +1,18 @@
 using System.Text.Json;
+using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Reconstruction;
 using EitHost.Core.Storage.Frames;
 using EitHost.Core.Storage.Hdf5;
 using PureHDF;
+using PureHDF.VOL.Native;
 
 namespace EitHost.Core.Storage.Catalog;
 
 public sealed record ReconstructionLaneRoiFrame(
     int BlockNumber,
     double[] Conductivity,
-    int? ReferenceEpoch);
+    int? ReferenceEpoch,
+    string? MeasurementFlag = null);
 
 public sealed record ReconstructionLaneRoiReadBatch(
     IReadOnlyDictionary<int, ReconstructionLaneRoiFrame> FramesByBlock,
@@ -18,6 +21,25 @@ public sealed record ReconstructionLaneRoiReadBatch(
 public sealed record ReconstructionLaneRoiReadProgress(
     int CompletedFrameCount,
     int TotalFrameCount);
+
+internal static class ReplayMeasurementGap
+{
+    // A late rejection or timeout is saved in the catalog after the demodulation
+    // shard has already been written. Both 2D and paired replay need this reason.
+    internal static string? Flag(ProcessingBlockCatalogRecord block) => block.ReconstructionStatus switch
+    {
+        "not_applicable" when block.FailureMessage is ContactImagingPolicy.Missing or ContactImagingPolicy.GlobalSpike
+            => block.FailureMessage,
+        "failed" => block.FailureMessage switch
+        {
+            "reconstruction timeout" or "reconstruction wait timeout" => ContactImagingPolicy.ReconstructionTimeout,
+            { } message when message.StartsWith("reconstruction timeout: ", StringComparison.Ordinal)
+                => ContactImagingPolicy.ReconstructionTimeout,
+            _ => ContactImagingPolicy.ReconstructionFailed
+        },
+        _ => null
+    };
+}
 
 /// <summary>Read-only replay projection for one immutable, published reconstruction revision.</summary>
 public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
@@ -107,7 +129,7 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
                      frame.Outcome == ReconstructionFrameOutcome.Reconstructed &&
                      frame.ArtifactPath is not null))
         {
-            using var file = Hdf5FileAccess.OpenReadWithRetry(
+            using var file = Hdf5FileAccess.OpenReplayShardWithRetry(
                 layout.ResolveArtifactPath(laneFrame.ArtifactPath!));
             var metadataPath = DataRootLayout.GetDerivedDatasetPath(
                 laneFrame.SourceBlockNumber,
@@ -144,6 +166,27 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
 
         laneDetail = detail;
         return laneDetail;
+    }
+
+    public bool IsMeasurementGap(int blockNumber) =>
+        framesByBlock.TryGetValue(blockNumber, out var frame) &&
+        frame.Outcome is ReconstructionFrameOutcome.ExcludedInvalid or ReconstructionFrameOutcome.ExcludedDiscontinuity;
+
+    // Rejected measurements and failed requests have no rendered frame. Keep them out of the image
+    // slider, but don't draw a line across their timestamps in a live ROI.
+    public IEnumerable<(ImagingFrameIndexEntry Block, string Flag)> EnumerateLiveRoiGaps()
+    {
+        if (Lane != ReconstructionLane.Live) yield break;
+        foreach (var block in catalog.ListLiveRoiGaps(experimentRunId))
+        {
+            if (framesByBlock.ContainsKey(block.BlockNumber) ||
+                trustedNeutralEvidenceByBlock.ContainsKey(block.BlockNumber) ||
+                block.ReconstructionProcessedAt > revision.PublishedAt)
+                continue;
+            if (ReplayMeasurementGap.Flag(block) is not { } flag) continue;
+            yield return (new ImagingFrameIndexEntry(block.BlockNumber, block.AcquiredAt,
+                0, block.AcceptedFrameCount, block.RejectedFrameCount, HasConductivity: false), flag);
+        }
     }
 
     public IReadOnlyList<ImagingFrameIndexEntry> ListFrameIndex(Guid imagingRunId)
@@ -195,6 +238,98 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
     public IReadOnlyList<ImagingReferenceCandidateRecord> ListReferenceCandidates(Guid imagingRunId) =>
         imagingRunId == experimentRunId ? canonical.ListReferenceCandidates(imagingRunId) : [];
 
+    /// <summary>Consumes a lane in timeline order. The caller owns this single-reader session.</summary>
+    public RoiReader OpenRoiReader(ImagingRunDetail detail)
+    {
+        ArgumentNullException.ThrowIfNull(detail);
+        if (detail.ImagingRunId != experimentRunId)
+            throw new ArgumentException("ROI detail belongs to another run.", nameof(detail));
+        return new RoiReader(this, detail);
+    }
+
+    public sealed class RoiReader : IDisposable
+    {
+        private readonly ReconstructionLaneReplaySource source;
+        private readonly ImagingRunDetail detail;
+        private readonly ReconstructionMeshIndexMetadata metadata;
+        private NativeFile? file;
+        private string? path;
+        private bool disposed;
+
+        internal RoiReader(ReconstructionLaneReplaySource source, ImagingRunDetail detail)
+        {
+            this.source = source;
+            this.detail = detail;
+            metadata = GetRoiMeshMetadata(detail);
+        }
+
+        public int ArtifactOpenCount { get; private set; }
+
+        public ReconstructionLaneRoiFrame? Read(int blockNumber, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!source.framesByBlock.TryGetValue(blockNumber, out var frame) ||
+                frame.Outcome != ReconstructionFrameOutcome.Reconstructed) return null;
+            if (string.IsNullOrWhiteSpace(frame.ArtifactPath) || string.IsNullOrWhiteSpace(frame.DatasetPath))
+                throw new InvalidDataException($"Published reconstruction frame {blockNumber} has no lane artifact dataset.");
+
+            // A day-long recording can contain gigabytes of conductivity vectors.
+            // Keep the active shard open, but never retain previously read vectors.
+            if (file is null || !string.Equals(path, frame.ArtifactPath, StringComparison.OrdinalIgnoreCase))
+            {
+                file?.Dispose();
+                file = null;
+                file = Hdf5FileAccess.OpenReplayShardWithRetry(source.layout.ResolveArtifactPath(frame.ArtifactPath), cancellationToken);
+                path = frame.ArtifactPath;
+                ArtifactOpenCount++;
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            return ReadRoiFrame(file, frame, detail, metadata);
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            file?.Dispose();
+            file = null;
+        }
+    }
+
+    private static ReconstructionMeshIndexMetadata GetRoiMeshMetadata(ImagingRunDetail detail) =>
+        ReconstructionMeshIndexMetadata.FromPersisted(
+            detail.MeshIndexSchema, detail.ReconstructionParameterEntity, detail.LogicalMeshFingerprint,
+            detail.OrderedIndexFingerprint, detail.MeshCoordinateDecimals, detail.MeshCoordinateQuantizationStep);
+
+    private static ReconstructionLaneRoiFrame ReadRoiFrame(NativeFile file,
+        ReconstructionLaneFrameCatalogRecord laneFrame, ImagingRunDetail detail,
+        ReconstructionMeshIndexMetadata laneMetadata)
+    {
+        var conductivity = CanonicalExperimentReplaySource.ReadRequiredLaneConductivity(file, laneFrame);
+        var metadata = ReadReconstructionMetadata(file, laneFrame.SourceBlockNumber);
+        if (!string.IsNullOrWhiteSpace(metadata?.MeshFingerprint))
+        {
+            if (string.IsNullOrWhiteSpace(detail.MeshFingerprint) ||
+                !string.Equals(detail.MeshFingerprint, metadata.MeshFingerprint, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"Reconstruction frame mesh does not match lane mesh for block {laneFrame.SourceBlockNumber}.");
+            }
+
+            ValidateFrameMeshMetadata(metadata, laneMetadata);
+            laneMetadata.ValidateForResult(
+                detail.NodeCoords!,
+                detail.CellConnectivity!,
+                conductivity.Length,
+                requireCanonical: !laneMetadata.UsesLegacyContract);
+        }
+
+        var presentation = ReadPersistedPresentation(laneFrame.PresentationJson);
+        return new ReconstructionLaneRoiFrame(laneFrame.SourceBlockNumber, conductivity, metadata?.ReferenceEpoch,
+            ContactImagingPolicy.FromEvidence(presentation?.MeasurementFlag, presentation?.ElectrodeStates));
+    }
+
     public ReconstructionLaneRoiReadBatch ReadRoiFrames(
         Guid imagingRunId,
         ImagingRunDetail detail,
@@ -235,50 +370,20 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
 
         completed += requestedFrames.Length - reconstructed.Length;
         ReportRoiReadProgress(progress, completed, total, force: true);
-        var laneMetadata = ReconstructionMeshIndexMetadata.FromPersisted(
-            detail.MeshIndexSchema,
-            detail.ReconstructionParameterEntity,
-            detail.LogicalMeshFingerprint,
-            detail.OrderedIndexFingerprint,
-            detail.MeshCoordinateDecimals,
-            detail.MeshCoordinateQuantizationStep);
+        var laneMetadata = GetRoiMeshMetadata(detail);
         var artifactOpenCount = 0;
         foreach (var artifactGroup in reconstructed.GroupBy(
                      frame => frame.ArtifactPath!,
                      StringComparer.OrdinalIgnoreCase))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var file = Hdf5FileAccess.OpenReadWithRetry(
-                layout.ResolveArtifactPath(artifactGroup.Key));
+            using var file = Hdf5FileAccess.OpenReplayShardWithRetry(
+                layout.ResolveArtifactPath(artifactGroup.Key), cancellationToken);
             artifactOpenCount++;
             foreach (var laneFrame in artifactGroup)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var conductivity = CanonicalExperimentReplaySource.ReadRequiredLaneConductivity(file, laneFrame);
-                var metadata = ReadReconstructionMetadata(file, laneFrame.SourceBlockNumber);
-                if (!string.IsNullOrWhiteSpace(metadata?.MeshFingerprint))
-                {
-                    if (string.IsNullOrWhiteSpace(detail.MeshFingerprint) ||
-                        !string.Equals(detail.MeshFingerprint, metadata.MeshFingerprint, StringComparison.Ordinal))
-                    {
-                        throw new InvalidDataException(
-                            $"Reconstruction frame mesh does not match lane mesh for block {laneFrame.SourceBlockNumber}.");
-                    }
-
-                    ValidateFrameMeshMetadata(metadata, laneMetadata);
-                    laneMetadata.ValidateForResult(
-                        detail.NodeCoords!,
-                        detail.CellConnectivity!,
-                        conductivity.Length,
-                        requireCanonical: !laneMetadata.UsesLegacyContract);
-                }
-
-                frames.Add(
-                    laneFrame.SourceBlockNumber,
-                    new ReconstructionLaneRoiFrame(
-                        laneFrame.SourceBlockNumber,
-                        conductivity,
-                        metadata?.ReferenceEpoch));
+                frames.Add(laneFrame.SourceBlockNumber, ReadRoiFrame(file, laneFrame, detail, laneMetadata));
                 completed++;
                 ReportRoiReadProgress(progress, completed, total, force: completed == total);
             }
@@ -352,9 +457,8 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             laneFrame.Lane,
             ReconstructionLane.OfflineComplete,
             StringComparison.Ordinal);
-        var offlinePresentation = isOfflineComplete
-            ? ReadPersistedPresentation(laneFrame.PresentationJson)
-            : null;
+        var recordedPresentation = ReadPersistedPresentation(laneFrame.PresentationJson);
+        var offlinePresentation = isOfflineComplete ? recordedPresentation : null;
         var conductivity = frame.Conductivity;
         var rawConductivity = frame.RawConductivity;
         var weights = isOfflineComplete && conductivity is null ? null : frame.MeasurementWeight208;
@@ -458,12 +562,16 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
             ReconstructionRevisionId = laneFrame.RevisionId,
             ReconstructionFrameOutcome = laneFrame.Outcome,
             ReconstructionPresentationJson = laneFrame.PresentationJson,
+            MeasurementFlag = ContactImagingPolicy.FromEvidence(
+                recordedPresentation?.MeasurementFlag ?? frame.MeasurementFlag, recordedPresentation?.ElectrodeStates),
             ReconstructionExclusionReason = laneFrame.ExclusionReason,
             ReconstructionAlgorithmFingerprint = laneFrame.AlgorithmFingerprint,
             ReconstructionMeshFingerprint = metadata?.MeshFingerprint,
             ReconstructionMeshArtifactPath = metadata?.MeshArtifactPath
         };
     }
+
+    private static readonly JsonSerializerOptions PresentationJsonOptions = new() { PropertyNameCaseInsensitive = true };
 
     private static ReconstructionFramePresentation? ReadPersistedPresentation(string? json)
     {
@@ -476,7 +584,7 @@ public sealed class ReconstructionLaneReplaySource : IImagingReplaySource
         {
             return JsonSerializer.Deserialize<ReconstructionFramePresentation>(
                 json,
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+                PresentationJsonOptions);
         }
         catch (JsonException)
         {

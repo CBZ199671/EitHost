@@ -43,6 +43,7 @@ internal sealed class HardwareRunCommandController
             ? autoFlushByteThreshold
             : throw new ArgumentOutOfRangeException(nameof(autoFlushByteThreshold));
         this.callbacks = callbacks ?? throw new ArgumentNullException(nameof(callbacks));
+        acquisition.BackgroundStopFinished += OnBackgroundStopFinished;
     }
 
     internal Task SetDacAsync()
@@ -98,21 +99,32 @@ internal sealed class HardwareRunCommandController
             return Task.CompletedTask;
         }
 
-        return RunSelectedAsync("启动激励", StartExcitationForPairingAsync);
+        return RunSelectedAsync("启动激励", pairing => RunManualDdsAsync(() => StartExcitationForPairingAsync(pairing)));
     }
 
     internal Task StopExcitationAsync() =>
-        RunSelectedAsync("停止激励", StopExcitationForPairingAsync);
+        RunSelectedAsync("停止激励", pairing => RunManualDdsAsync(() => StopExcitationForPairingAsync(pairing)));
+
+    // A manual DDS switch is allowed during independent AD streaming. It must
+    // settle before another command, a synchronized start or a stop-all.
+    private Task RunManualDdsAsync(Func<Task> command) =>
+        acquisition.RunExclusiveAsync(_ => command(), callbacks.NotifyRunStateChanged, requireIdleReaders: false);
 
     internal bool CanConfigureExcitation() =>
-        callbacks.GetSelectedPairing() is { } pairing
+        !acquisition.IsHardwareBusy && callbacks.GetSelectedPairing() is { } pairing
         && !ddsRuns.IsActive(pairing.Title) && !realtimeSessions.IsSetActive(pairing.Title);
 
     internal bool CanStartExcitation() =>
-        callbacks.GetSelectedPairing() is { } pairing && !ddsRuns.IsActive(pairing.Title);
+        !acquisition.IsHardwareBusy && callbacks.GetSelectedPairing() is { } pairing && !ddsRuns.IsActive(pairing.Title)
+        && CanChangeExcitation(pairing);
 
     internal bool CanStopExcitation() =>
-        callbacks.GetSelectedPairing() is { } pairing && ddsRuns.IsActive(pairing.Title);
+        !acquisition.IsHardwareBusy && callbacks.GetSelectedPairing() is { } pairing && ddsRuns.IsActive(pairing.Title)
+        && CanChangeExcitation(pairing);
+
+    private bool CanChangeExcitation(PairingSummaryItem pairing) =>
+        !realtimeSessions.TryGetState(pairing.Title, out var state) || !state.IsActive ||
+        !state.IsStopRequested && state.Config?.TimeDivisionGroup is null;
 
     internal Task StartAcquisitionAsync() =>
         RunSelectedAsync("启动采集", StartAcquisitionForPairingAsync);
@@ -152,13 +164,18 @@ internal sealed class HardwareRunCommandController
         }
 
         var failures = new List<string>();
-        var readCount = 0;
+        var skipped = new List<string>();
+        var captures = new List<CapturedRawBlock>();
         foreach (var pairing in pairings.ToArray())
         {
+            if (!CanReadPairing(pairing))
+            {
+                skipped.Add(pairing.Title);
+                continue;
+            }
             try
             {
-                await CaptureAsync(pairing).ConfigureAwait(true);
-                readCount++;
+                captures.Add(await CaptureAsync(pairing).ConfigureAwait(true));
             }
             catch (Exception ex)
             {
@@ -168,20 +185,24 @@ internal sealed class HardwareRunCommandController
         }
 
         callbacks.NotifySaveStateChanged();
-        var readRows = callbacks.GetRunParameters(pairings[0]).AcquisitionReadSampleRows;
-        callbacks.SetLastCaptureSummary(failures.Count == 0
-            ? $"全部读取 {readCount} 套，每套 {readRows} 行 x {Usb2070Constants.RequiredMeasurementChannelCount} 通道"
-            : $"批量读取 {readCount} 套，失败 {failures.Count} 套。");
-        callbacks.SetStatus(failures.Count == 0
-            ? $"批量读取完成：{readCount} 套。"
-            : $"批量读取部分失败：{string.Join("；", failures)}");
+        var skipText = skipped.Count == 0 ? "" : $" 跳过正在使用或停止中的设备：{string.Join(", ", skipped)}。";
+        var rows = string.Join("，", captures.Select(c => $"{c.Pairing.Title} {c.AdcCounts.GetLength(0)} 行"));
+        callbacks.SetLastCaptureSummary(failures.Count == 0 && skipped.Count == 0
+            ? $"全部读取 {captures.Count} 套，{rows} x {Usb2070Constants.RequiredMeasurementChannelCount} 通道"
+            : $"批量读取 {captures.Count} 套，失败 {failures.Count} 套。{skipText}");
+        callbacks.SetStatus((failures.Count == 0
+            ? $"批量读取完成：{captures.Count} 套。"
+            : $"批量读取部分失败：{string.Join("；", failures)}") + skipText);
     }
 
     internal bool CanReadAllActiveAcquisitionBlocks() =>
-        callbacks.IsCatalogReady() && callbacks.GetBoundPairings().Count > 0;
+        callbacks.IsCatalogReady() && callbacks.GetBoundPairings().Any(CanReadPairing);
+
+    private bool CanReadPairing(PairingSummaryItem pairing) =>
+        !acquisition.IsHardwareBusy && !realtimeSessions.IsSetActive(pairing.Title) && !acquisition.IsStopping(pairing.Title);
 
     internal bool CanStartSelectedAcquisition() =>
-        callbacks.IsCatalogReady()
+        callbacks.IsCatalogReady() && !acquisition.IsHardwareBusy
         && callbacks.GetSelectedPairing() is { } pairing
         && !acquisition.IsActive(pairing.Title)
         && !realtimeSessions.IsSetActive(pairing.Title);
@@ -189,10 +210,10 @@ internal sealed class HardwareRunCommandController
     internal bool CanReadSelectedAcquisitionBlock() =>
         callbacks.IsCatalogReady()
         && callbacks.GetSelectedPairing() is { } pairing
-        && !realtimeSessions.IsSetActive(pairing.Title);
+        && CanReadPairing(pairing);
 
     internal bool CanStopSelectedAcquisition() =>
-        callbacks.GetSelectedPairing() is { } pairing && acquisition.CanStop(pairing.Title);
+        !acquisition.IsStoppingAll && callbacks.GetSelectedPairing() is { } pairing && acquisition.CanStop(pairing.Title);
 
     internal Task StopAcquisitionAsync() =>
         RunSelectedAsync("停止采集", StopAcquisitionForPairingAsync);
@@ -236,7 +257,7 @@ internal sealed class HardwareRunCommandController
         return result;
     }
 
-    internal async Task StartExcitationForPairingAsync(PairingSummaryItem pairing)
+    private async Task StartExcitationForPairingAsync(PairingSummaryItem pairing)
     {
         var parameters = callbacks.GetRunParameters(pairing);
         var settings = realtimeSessions.TryGetState(pairing.Title, out var state) && state.IsActive
@@ -284,6 +305,8 @@ internal sealed class HardwareRunCommandController
 
     internal async Task CompleteFiniteScanAsync(PairingSummaryItem pairing, DdsScanStatus status)
     {
+        if (!ddsRuns.TryGetExecution(pairing.Title, out var execution) ||
+            !ddsRuns.IsCurrentScan(pairing.Title, execution)) return;
         try
         {
             ApplyFiniteScanStatus(pairing, status);
@@ -294,19 +317,21 @@ internal sealed class HardwareRunCommandController
                     $"{pairing.Title} 有限扫描完成，自动停止 AD").ConfigureAwait(true);
             }
 
+            if (!ddsRuns.IsCurrentScan(pairing.Title, execution)) return;
             callbacks.AddDdsLog(
                 $"{DateTime.Now:HH:mm:ss} {pairing.Title} 有限扫描完成 {status.CompletedCycles}/{status.TargetCycles} 圈");
             callbacks.SetStatus($"{pairing.Title} 有限扫描已完成：{status.CompletedCycles}/{status.TargetCycles} 圈。");
         }
         catch (Exception ex)
         {
+            if (!ddsRuns.IsCurrentScan(pairing.Title, execution)) return;
             callbacks.AddDdsLog($"{DateTime.Now:HH:mm:ss} {pairing.Title} 有限扫描收尾失败 {ex.Message}");
             callbacks.SetStatus($"{pairing.Title} 有限扫描已结束，但采集收尾失败：{ex.Message}");
         }
         finally
         {
-            ddsRuns.MarkStopped(pairing.Title);
-            callbacks.NotifyRunStateChanged();
+            if (ddsRuns.MarkStopped(pairing.Title, execution))
+                callbacks.NotifyRunStateChanged();
         }
     }
 
@@ -319,6 +344,8 @@ internal sealed class HardwareRunCommandController
     internal Task StartAcquisitionForPairingAsync(PairingSummaryItem pairing)
     {
         EnsureCatalogReadyForBufferedAcquisition();
+        if (realtimeSessions.IsSetActive(pairing.Title))
+            throw new InvalidOperationException($"{pairing.Title} 正在实时成像，请先停止。");
         var parameters = callbacks.GetRunParameters(pairing);
         var settings = parameters.CreateAcquisitionSettings();
         acquisition.Start(
@@ -342,11 +369,9 @@ internal sealed class HardwareRunCommandController
 
     internal async Task StopTrackedExcitationsAsync()
     {
-        var activeLabels = ddsRuns.ActiveSetLabels.ToArray();
-        foreach (var pairing in callbacks.GetBoundPairings()
-                     .Where(item => activeLabels.Contains(item.Title, StringComparer.Ordinal))
-                     .ToArray())
+        foreach (var pairing in callbacks.GetBoundPairings().ToArray())
         {
+            if (realtimeSessions.IsSetActive(pairing.Title) || !ddsRuns.IsActive(pairing.Title)) continue;
             try
             {
                 await StopExcitationForPairingAsync(pairing).ConfigureAwait(true);
@@ -382,7 +407,7 @@ internal sealed class HardwareRunCommandController
 
         try
         {
-            await SendDdsCommandForPairingAsync(pairing, actionName, sendCommand).ConfigureAwait(true);
+            await RunManualDdsAsync(() => SendDdsCommandForPairingAsync(pairing, actionName, sendCommand)).ConfigureAwait(true);
             callbacks.SetStatus($"{pairing.Title} {actionName}已发送。");
         }
         catch (Exception ex)
@@ -402,7 +427,9 @@ internal sealed class HardwareRunCommandController
         try
         {
             await action(pairing).ConfigureAwait(true);
-            callbacks.SetStatus($"{pairing.Title} {actionName}完成。");
+            callbacks.SetStatus(acquisition.IsStopping(pairing.Title)
+                ? $"{pairing.Title} 正在停止采集，请等待清理完成。"
+                : $"{pairing.Title} {actionName}完成。");
         }
         catch (Exception ex)
         {
@@ -422,6 +449,8 @@ internal sealed class HardwareRunCommandController
 
     private async Task<CapturedRawBlock> CaptureAsync(PairingSummaryItem pairing)
     {
+        if (realtimeSessions.IsSetActive(pairing.Title))
+            throw new InvalidOperationException($"{pairing.Title} 正在实时成像，请先停止。");
         var parameters = callbacks.GetRunParameters(pairing);
         var settings = parameters.CreateAcquisitionSettings();
         try
@@ -448,6 +477,23 @@ internal sealed class HardwareRunCommandController
             callbacks.SetLastCaptureSummary(summary);
         }
 
+        RefreshStoppedAcquisition();
+    }
+
+    private void OnBackgroundStopFinished(string setLabel, string? summary)
+    {
+        if (summary is not null)
+        {
+            var selected = callbacks.GetSelectedPairing()?.Title == setLabel;
+            if (selected) callbacks.SetLastCaptureSummary(summary);
+            if (selected || summary.Contains("采集中断", StringComparison.Ordinal))
+                callbacks.SetStatus(summary);
+        }
+        RefreshStoppedAcquisition();
+    }
+
+    private void RefreshStoppedAcquisition()
+    {
         callbacks.StopBufferedPreviewIfIdle();
         callbacks.NotifyAcquisitionStateChanged();
         callbacks.NotifySaveStateChanged();
@@ -586,21 +632,34 @@ internal sealed class HardwareRunCommandController
         }
 
         var busy = pairings
-            .Where(pairing => acquisition.IsActive(pairing.Title) || realtimeSessions.IsSetActive(pairing.Title))
+            .Where(pairing => acquisition.IsActive(pairing.Title) || realtimeSessions.IsSetActive(pairing.Title) ||
+                ddsRuns.IsActive(pairing.Title))
             .Select(pairing => pairing.Title)
             .ToArray();
         if (busy.Length > 0)
         {
-            callbacks.SetStatus($"同步启动失败：{string.Join(", ", busy)} 已在采集或实时成像。请先停止后再同步启动。");
+            callbacks.SetStatus($"同步启动失败：{string.Join(", ", busy)} 正在使用。请先停止后再同步启动。");
             return;
         }
 
+        if (!CanSyncStart())
+        {
+            callbacks.SetStatus("设备正在使用，请等待当前操作完成。");
+            return;
+        }
+        await acquisition.RunExclusiveAsync(
+            token => StartSynchronizedSessionsAsync(pairings, token), callbacks.NotifyRunStateChanged).ConfigureAwait(true);
+    }
+
+    private async Task StartSynchronizedSessionsAsync(IReadOnlyList<PairingSummaryItem> pairings, CancellationToken token)
+    {
         var cleanupDiagnostics = new List<string>();
+        HardwareSyncController[] controllers = [];
         try
         {
             var coordinator = new SyncStartCoordinator(reportCleanupFailure: cleanupDiagnostics.Add);
-            var controllers = pairings.Select(CreateSyncController).ToArray();
-            var result = await coordinator.StartAsync(controllers).ConfigureAwait(true);
+            controllers = pairings.Select(CreateSyncController).ToArray();
+            var result = await coordinator.StartAsync(controllers, token).ConfigureAwait(true);
             foreach (var controller in controllers)
             {
                 var activeSession = controller.TakeStartedSession();
@@ -630,7 +689,12 @@ internal sealed class HardwareRunCommandController
                 callbacks.AddDdsLog($"{DateTime.Now:HH:mm:ss} {diagnostic}");
             }
 
-            callbacks.SetStatus($"同步启动失败，已尝试停止所有设备：{ex.InnerException?.Message ?? ex.Message}");
+            callbacks.SetStatus(token.IsCancellationRequested && cleanupDiagnostics.Count == 0
+                ? "已取消同步启动。"
+                : $"同步启动失败，已尝试停止所有设备：{ex.InnerException?.Message ?? ex.Message}");
+            // Preserve exclusive ownership until even a slow USB reader has released its handle.
+            try { await Task.WhenAll(controllers.Select(controller => controller.PendingStop)).ConfigureAwait(true); }
+            catch (Exception cleanup) { callbacks.AddAcquisitionLog($"同步采集收尾失败：{cleanup.Message}"); }
         }
         catch (Exception ex)
         {
@@ -639,12 +703,43 @@ internal sealed class HardwareRunCommandController
     }
 
     internal bool CanSyncStart() =>
-        callbacks.IsCatalogReady() && callbacks.GetBoundPairings().Count >= 2;
+        callbacks.IsCatalogReady() && CanProbeUsb() &&
+        callbacks.GetBoundPairings() is { Count: >= 2 } pairings &&
+        pairings.All(pairing => !ddsRuns.IsActive(pairing.Title));
+
+    internal bool CanProbeUsb() =>
+        !acquisition.IsHardwareBusy && acquisition.ActiveCount == 0 &&
+        realtimeSessions.ActiveSetCount == 0 && !realtimeSessions.IsAnyActive;
+
+    internal Task RunUsbProbeAsync(Func<Task> run) =>
+        CanProbeUsb() ? acquisition.RunExclusiveAsync(_ => run(), callbacks.NotifyRunStateChanged) : Task.CompletedTask;
+
+    internal Task CancelPendingStartsAsync() => acquisition.CancelPendingOperationAsync();
 
     internal async Task StopAllAsync()
     {
-        var pairings = callbacks.GetBoundPairings();
-        if (pairings.Count == 0)
+        if (acquisition.IsStoppingAll) return;
+        acquisition.IsStoppingAll = true;
+        try
+        {
+            callbacks.NotifyRunStateChanged();
+            if (acquisition.ActiveCount == 0 && !realtimeSessions.IsAnyActive)
+                callbacks.SetStatus("正在停止，请等待设备清理完成。");
+            await CancelPendingStartsAsync().ConfigureAwait(true);
+            await StopAllCoreAsync().ConfigureAwait(true);
+        }
+        finally
+        {
+            acquisition.IsStoppingAll = false;
+            callbacks.NotifyRunStateChanged();
+        }
+    }
+
+    private async Task StopAllCoreAsync()
+    {
+        var pairings = acquisition.GetActivePairings().Concat(callbacks.GetBoundPairings())
+            .DistinctBy(pairing => pairing.Title, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (pairings.Length == 0 && !realtimeSessions.IsAnyActive)
         {
             callbacks.SetStatus("没有已绑定设备套可停止。");
             return;
@@ -652,6 +747,7 @@ internal sealed class HardwareRunCommandController
 
         var stoppedAdCount = 0;
         var stopDdsCount = 0;
+        var draining = new List<string>();
         var realtimeStates = realtimeRuns.GetStatesToStop(null);
         var realtimeStopRequestedCount = realtimeStates.Length;
         var realtimeStopCompletedCount = 0;
@@ -689,8 +785,12 @@ internal sealed class HardwareRunCommandController
             {
                 try
                 {
-                    await StopAcquisitionForPairingAsync(pairing).ConfigureAwait(true);
-                    stoppedAdCount++;
+                    if (acquisition.CanStop(pairing.Title))
+                        await StopAcquisitionForPairingAsync(pairing).ConfigureAwait(true);
+                    if (acquisition.IsStopping(pairing.Title))
+                        draining.Add(pairing.Title);
+                    else
+                        stoppedAdCount++;
                 }
                 catch (Exception ex)
                 {
@@ -706,8 +806,10 @@ internal sealed class HardwareRunCommandController
                 ? $"实时 {realtimeStopRequestedCount} 套"
                 : $"实时 {realtimeStopCompletedCount}/{realtimeStopRequestedCount} 套已清理"
             : "实时 0 套";
+        if (draining.Count > 0)
+            realtimeSummary += $"，正在停止采集：{string.Join(", ", draining)}";
         callbacks.SetStatus(failures.Count == 0
-            ? realtimeStopRequestedCount > 0 && realtimeStopCompletedCount < realtimeStopRequestedCount
+            ? draining.Count > 0 || realtimeStopCompletedCount < realtimeStopRequestedCount
                 ? $"全部停止已发送取消：{realtimeSummary}，DDS {stopDdsCount} 套，AD {stoppedAdCount} 套。"
                 : $"全部停止完成：{realtimeSummary}，DDS {stopDdsCount} 套，AD {stoppedAdCount} 套。"
             : $"全部停止已尽力完成：{realtimeSummary}，DDS {stopDdsCount} 套，AD {stoppedAdCount} 套，失败 {failures.Count} 项。");

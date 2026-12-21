@@ -1,18 +1,21 @@
+using System.Collections.Concurrent;
 using EitHost.Core.Application.Realtime;
 
 namespace EitHost.App.ViewModels.Workspaces;
 
 internal sealed class RealtimeSessionController : IDisposable
 {
-    private readonly Dictionary<string, RealtimeRunState> states =
+    // Shutdown and sleep requests can overlap UI completion of one of the runs.
+    private readonly ConcurrentDictionary<string, RealtimeRunState> states =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> activeSetLabels =
+    private readonly ConcurrentDictionary<string, byte> activeSetLabels =
         new(StringComparer.OrdinalIgnoreCase);
-    private CancellationTokenSource? lastCancellation;
-    private Task? lastTask;
-    private bool disposed;
+    private volatile CancellationTokenSource? lastCancellation;
+    private volatile Task? lastTask;
+    private volatile bool disposed;
 
-    internal IReadOnlyCollection<RealtimeRunState> States => states.Values;
+    internal IReadOnlyCollection<RealtimeRunState> States => [.. states.Values];
+    internal event Action<RealtimeRunState>? StateCompleted;
 
     internal int ActiveSetCount => activeSetLabels.Count;
 
@@ -24,7 +27,7 @@ internal sealed class RealtimeSessionController : IDisposable
 
     internal Task? LastTask => lastTask;
 
-    internal bool IsSetActive(string setLabel) => activeSetLabels.Contains(setLabel);
+    internal bool IsSetActive(string setLabel) => activeSetLabels.ContainsKey(setLabel);
 
     internal bool TryGetState(string setLabel, out RealtimeRunState state) =>
         states.TryGetValue(setLabel, out state!);
@@ -43,11 +46,16 @@ internal sealed class RealtimeSessionController : IDisposable
         {
             throw new InvalidOperationException($"{setLabel} 实时成像已经在运行。");
         }
+        if (existing is not null) Complete(existing);
 
         var state = new RealtimeRunState(setLabel);
         state.RunCoordinator.EventPublished += _ => runSnapshotChanged(state);
         state.ReferenceSnapshotChanged += referenceSnapshotChanged;
-        states[setLabel] = state;
+        if (!states.TryAdd(setLabel, state))
+        {
+            state.RunCoordinator.Dispose();
+            throw new InvalidOperationException($"{setLabel} 实时成像已经在运行。");
+        }
         lastCancellation = state.Cancellation;
         return state;
     }
@@ -66,7 +74,7 @@ internal sealed class RealtimeSessionController : IDisposable
         }
 
         state.Task = state.RunCoordinator.Start(runLoop);
-        activeSetLabels.Add(state.SetLabel);
+        activeSetLabels[state.SetLabel] = 0;
         lastCancellation = state.Cancellation;
         lastTask = state.Task;
         return state.Task;
@@ -89,55 +97,62 @@ internal sealed class RealtimeSessionController : IDisposable
         }
 
         var legacyCancellationRequested = false;
-        if (selectedStates.Count == 0
-            && lastCancellation is not null
+        if (setLabel is null && states.IsEmpty
+            && lastCancellation is { } legacy
             && lastTask is { IsCompleted: false })
         {
-            lastCancellation.Cancel();
+            legacy.Cancel();
             legacyCancellationRequested = true;
         }
 
         return new RealtimeStopRequest(selectedStates, newlyRequested, legacyCancellationRequested);
     }
 
+    internal bool StopForSystemSleep()
+    {
+        var running = GetStatesToStop(null).Where(state => !state.IsStopRequested).ToArray();
+        if (running.Length == 0) return false;
+        // Mark both layers before cancelling either one. Never join samples across sleep.
+        foreach (var state in running) state.InterruptedBySleep = true;
+        foreach (var state in running) state.RequestStop();
+        return true;
+    }
+
     internal IReadOnlyList<RealtimeRunState> GetStatesToStop(string? setLabel)
     {
-        if (!string.IsNullOrWhiteSpace(setLabel)
-            && states.TryGetValue(setLabel, out var selected)
-            && selected.IsActive)
-        {
+        // Only an explicit stop-all may broaden the request to other runs.
+        if (setLabel is null)
+            return states.Values.Where(state => state.IsActive).ToArray();
+        if (!states.TryGetValue(setLabel, out var selected) || !selected.IsActive)
+            return [];
+        if (selected.Config?.TimeDivisionGroup is not { } group)
             return [selected];
-        }
-
-        return states.Values
-            .Where(state => state.IsActive)
-            .ToArray();
+        return states.Values.Where(state => state.IsActive && state.Config?.TimeDivisionGroup == group).ToArray();
     }
 
     internal bool Complete(RealtimeRunState state)
     {
         ArgumentNullException.ThrowIfNull(state);
-        if (!states.TryGetValue(state.SetLabel, out var existing)
-            || !ReferenceEquals(existing, state))
+        if (!states.TryRemove(new KeyValuePair<string, RealtimeRunState>(state.SetLabel, state)))
         {
             return false;
         }
 
-        state.RunCoordinator.Dispose();
-        states.Remove(state.SetLabel);
-        activeSetLabels.Remove(state.SetLabel);
+        activeSetLabels.TryRemove(state.SetLabel, out _);
         if (ReferenceEquals(state.Task, lastTask))
         {
             lastCancellation = null;
             lastTask = null;
         }
 
+        state.RunCoordinator.Dispose();
+        StateCompleted?.Invoke(state);
         return true;
     }
 
     internal void MarkLoopStopped(string setLabel)
     {
-        activeSetLabels.Remove(setLabel);
+        activeSetLabels.TryRemove(setLabel, out _);
     }
 
     internal IReadOnlyList<Task> GetTrackedTasks()
@@ -147,7 +162,7 @@ internal sealed class RealtimeSessionController : IDisposable
             .Where(task => task is not null)
             .Cast<Task>()
             .ToArray();
-        return tasks.Length == 0 && lastTask is not null ? [lastTask] : tasks;
+        return tasks.Length == 0 && lastTask is { } last ? [last] : tasks;
     }
 
     internal void ClearFailedStart()
@@ -157,9 +172,9 @@ internal sealed class RealtimeSessionController : IDisposable
             .ToArray();
         foreach (var state in unstartedStates)
         {
+            if (!states.TryRemove(new KeyValuePair<string, RealtimeRunState>(state.SetLabel, state))) continue;
             state.RunCoordinator.Dispose();
-            states.Remove(state.SetLabel);
-            activeSetLabels.Remove(state.SetLabel);
+            activeSetLabels.TryRemove(state.SetLabel, out _);
             if (ReferenceEquals(state.Cancellation, lastCancellation))
             {
                 lastCancellation = null;
@@ -183,12 +198,12 @@ internal sealed class RealtimeSessionController : IDisposable
     internal void RegisterStateForTest(RealtimeRunState state)
     {
         ArgumentNullException.ThrowIfNull(state);
-        states.Add(state.SetLabel, state);
+        if (!states.TryAdd(state.SetLabel, state)) throw new ArgumentException(nameof(state));
     }
 
     internal void MarkSetActiveForTest(string setLabel)
     {
-        activeSetLabels.Add(setLabel);
+        activeSetLabels[setLabel] = 0;
     }
 
     public void Dispose()
@@ -203,6 +218,8 @@ internal sealed class RealtimeSessionController : IDisposable
         foreach (var state in currentStates)
         {
             state.RequestStop();
+            if (state.Task is null or { IsCompleted: true })
+                state.RunCoordinator.Dispose();
         }
 
         if (currentStates.Length == 0)

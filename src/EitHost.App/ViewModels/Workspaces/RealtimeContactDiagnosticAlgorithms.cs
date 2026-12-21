@@ -13,19 +13,15 @@ internal static class RealtimeContactDiagnosticAlgorithms
         IReadOnlyList<DemodulatedWindowQuality> qualities,
         bool forceModeTransition = false)
     {
-        if (forceModeTransition)
-        {
-            Interlocked.Exchange(ref state.LastContactAnalysisTicks, Stopwatch.GetTimestamp());
-            return true;
-        }
-
-        var saturationPresent = qualities.Any(quality =>
-            quality.AdcSaturationCount > 0 ||
-            quality.RejectReason == DemodulatedWindowRejectReason.AdcSaturation);
-        var saturationAlreadyActive = state.LatestContactResult is { } latest &&
-            (latest.SystemLevel || latest.States.Any(contactState =>
-                contactState == ElectrodeContactState.DarkRed));
-        if (saturationPresent && !saturationAlreadyActive)
+        // A system alarm must not hide the arrival, movement or clearance
+        // of one saturated drive during the diagnostic sampling interval.
+        var saturatedDrives = 0;
+        foreach (var quality in qualities)
+            if (quality.AdcSaturationCount > 0 || quality.RejectReason == DemodulatedWindowRejectReason.AdcSaturation)
+                saturatedDrives |= 1 << (quality.ExpectedReferenceChannel & 15);
+        var changed = state.SaturatedDriveMask != saturatedDrives;
+        state.SaturatedDriveMask = saturatedDrives;
+        if (forceModeTransition || changed)
         {
             Interlocked.Exchange(ref state.LastContactAnalysisTicks, Stopwatch.GetTimestamp());
             return true;

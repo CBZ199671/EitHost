@@ -1,3 +1,4 @@
+using EitHost.Core.Acquisition;
 using EitHost.Core.Analysis;
 using EitHost.Core.Application.Realtime;
 using EitHost.Core.Concurrency;
@@ -7,6 +8,7 @@ using EitHost.Core.Domain;
 using EitHost.Core.Demodulation;
 using EitHost.Core.Hardware.Dds;
 using EitHost.Core.Hardware.Usb2070;
+using EitHost.Core.Reconstruction.Neural;
 using EitHost.Core.Storage.Catalog;
 using EitHost.Core.Storage.Frames;
 
@@ -159,6 +161,11 @@ internal sealed class RealtimeRunCommandController
             return false;
         }
 
+        if (acquisition.IsHardwareBusy)
+        {
+            rejectionMessage = "设备正在使用，请等待当前操作完成。";
+            return false;
+        }
         if (acquisition.IsActive(pairing.Title))
         {
             callbacks.AddDiagnostic($"start rejected: buffered acquisition active for {pairing.Title}");
@@ -210,7 +217,9 @@ internal sealed class RealtimeRunCommandController
         string backendProfile;
         try
         {
-            callbacks.ValidateReconstruction?.Invoke(pairing, parameters);
+            // A neural pair has already been checked together before either session starts.
+            if (group?.NeuralPair is null)
+                callbacks.ValidateReconstruction?.Invoke(pairing, parameters);
             backendProfile = callbacks.GetBackendProfile();
             if (string.IsNullOrWhiteSpace(backendProfile))
             {
@@ -279,27 +288,44 @@ internal sealed class RealtimeRunCommandController
 
     internal void StopSelected()
     {
-        var label = callbacks.GetSelectedPairing()?.Title ?? callbacks.GetDisplayPairing()?.Title;
+        var label = SelectedStopLabel();
+        if (label is null && sessions.States.Count != 0)
+        {
+            callbacks.SetStatus("请先选择正在运行的设备套。");
+            return;
+        }
         RequestStop(showIdleMessage: true, label);
     }
 
-    internal bool RequestStop(bool showIdleMessage, string? setLabel = null)
+    private string? SelectedStopLabel()
     {
-        if (GetStatesToStop(setLabel).FirstOrDefault()?.Config?.TimeDivisionGroup is { } group)
+        if (callbacks.GetPseudo3dSelection?.Invoke() is { Enabled: true } selection)
         {
-            group.Cancel();
-            foreach (var member in sessions.GetStatesToStop(null).Where(item => item.Config?.TimeDivisionGroup == group))
-                sessions.RequestStop(member.SetLabel);
-            callbacks.SetStatus("双设备分时组正在停止：关闭两套激励并结束采集。");
-            callbacks.NotifyCanExecuteChanged();
-            return true;
+            if (selection.Lower is { } lower && sessions.TryGetState(lower.Title, out var state) && state.IsActive)
+                return lower.Title;
+            return selection.Upper?.Title ?? selection.Lower?.Title;
         }
+        return callbacks.GetSelectedPairing()?.Title ?? callbacks.GetDisplayPairing()?.Title;
+    }
+
+    // The shutdown drain runs on a worker, possibly after the WPF dispatcher has
+    // stopped. Cancel both members and keep the diagnostic trail without invoking
+    // bound commands or requiring a UI callback to finish before the writers drain.
+    internal void RequestShutdown() =>
+        RequestStopCore(showIdleMessage: false, setLabel: null, notifyUi: false);
+
+    internal bool RequestStop(bool showIdleMessage, string? setLabel = null) =>
+        RequestStopCore(showIdleMessage, setLabel, notifyUi: true);
+
+    private bool RequestStopCore(bool showIdleMessage, string? setLabel, bool notifyUi)
+    {
         var request = sessions.RequestStop(setLabel);
         var states = request.States;
         if (states.Count == 0)
         {
             if (request.LegacyCancellationRequested)
             {
+                if (!notifyUi) return true;
                 callbacks.SetStatus("实时成像正在停止：已发送取消信号。");
                 callbacks.NotifyCanExecuteChanged();
                 return true;
@@ -316,26 +342,26 @@ internal sealed class RealtimeRunCommandController
             return false;
         }
 
+        foreach (var group in states.Select(item => item.Config?.TimeDivisionGroup).OfType<Pseudo3dAcquisitionGroup>().Distinct())
+            group.Cancel();
         foreach (var state in request.NewlyRequestedStates)
         {
             callbacks.AddDiagnostic($"{state.SetLabel} stop requested");
-            callbacks.AddLog($"{DateTime.Now:HH:mm:ss} {state.SetLabel} realtime imaging stop requested");
+            if (notifyUi)
+                callbacks.AddLog($"{DateTime.Now:HH:mm:ss} {state.SetLabel} realtime imaging stop requested");
         }
 
-        callbacks.SetStatus(states.Count == 1
+        if (!notifyUi) return true;
+        callbacks.SetStatus(setLabel is not null && states[0].Config?.TimeDivisionGroup is not null
+            ? "双设备分时组正在停止：关闭两套激励并结束采集。"
+            : states.Count == 1
             ? $"{states[0].SetLabel} 实时成像正在停止：已发送取消信号。"
             : $"实时成像正在停止：已向 {states.Count} 套设备发送取消信号。");
         callbacks.NotifyCanExecuteChanged();
         return true;
     }
 
-    internal RealtimeRunState[] GetStatesToStop(string? setLabel)
-    {
-        var states = sessions.GetStatesToStop(setLabel).ToArray();
-        if (setLabel is not null && states.FirstOrDefault()?.Config?.TimeDivisionGroup is { } group)
-            return sessions.GetStatesToStop(null).Where(item => item.Config?.TimeDivisionGroup == group).ToArray();
-        return states;
-    }
+    internal RealtimeRunState[] GetStatesToStop(string? setLabel) => sessions.GetStatesToStop(setLabel).ToArray();
 
     internal bool CanStartSelected() =>
         callbacks.GetPseudo3dSelection?.Invoke() is { Enabled: true } selection
@@ -352,8 +378,10 @@ internal sealed class RealtimeRunCommandController
 
     internal bool CanStartPairing(PairingSummaryItem pairing) =>
         callbacks.IsCatalogReady()
+        && !acquisition.IsHardwareBusy
         && !acquisition.IsActive(pairing.Title)
-        && !sessions.IsSetActive(pairing.Title);
+        && !sessions.IsSetActive(pairing.Title)
+        && (!sessions.TryGetState(pairing.Title, out var state) || !state.IsActive);
 
     private bool CanStartTimeDivision(Pseudo3dRunSelection selection) =>
         !sessions.IsAnyActive && selection.Lower is { } lower && selection.Upper is { } upper &&
@@ -375,14 +403,30 @@ internal sealed class RealtimeRunCommandController
         callbacks.EnsureStorageCapacity(parameters);
         if (string.IsNullOrWhiteSpace(callbacks.GetBackendProfile()))
             throw new InvalidOperationException("请先选择有效的 PyEIDORS 后端路线。");
-        var group = new Pseudo3dAcquisitionGroup(lower.Title, upper.Title);
+        NeuralPseudo3dPair? pair = null;
+        if (NeuralRoutes.IsNeural(parameters.RealtimeReconstructionRoute))
+        {
+            var architecture = NeuralRoutes.Architecture(parameters.RealtimeReconstructionRoute);
+            var prepare = callbacks.PrepareNeuralPair ??
+                throw new InvalidOperationException("请先确认伪三维上下层的神经网络权重。");
+            pair = prepare(lower, upper, architecture);
+            if (pair is null)
+            {
+                callbacks.SetStatus("已取消上下层模型检查，未启动采集。");
+                return;
+            }
+            if (!pair.IsCompatible || !pair.Matches(ApplicationCoordinatorViewModel.NeuralIdentity(lower),
+                ApplicationCoordinatorViewModel.NeuralIdentity(upper), architecture))
+                throw new InvalidOperationException("请核对伪三维上下层设备、平面、网络、频率和显示分量。");
+        }
+        var group = new Pseudo3dAcquisitionGroup(lower.Title, upper.Title) { NeuralPair = pair };
         try
         {
             if (!StartForPairing(lower, true, out var lowerError, group, parameters))
                 throw new InvalidOperationException(lowerError);
             if (!StartForPairing(upper, false, out var upperError, group, parameters))
                 throw new InvalidOperationException(upperError);
-            callbacks.SetStatus($"同频分时伪三维已启动：{lower.Title} → {upper.Title}；3125 Hz、10 µA、20 周期、前 8 后 4。两层网格及算法使用下层设置。");
+            callbacks.SetStatus($"同频分时伪三维已启动：{lower.Title} → {upper.Title}；{Pseudo3dAcquisitionProfile.FrequencyHz} Hz、{Pseudo3dAcquisitionProfile.CurrentUa} µA、{Pseudo3dAcquisitionProfile.ChannelCycles} 周期、前 {Pseudo3dAcquisitionProfile.DiscardLeadingCycles} 后 {Pseudo3dAcquisitionProfile.DiscardTrailingCycles}。两层网格及算法使用下层设置。");
         }
         catch
         {
@@ -393,10 +437,10 @@ internal sealed class RealtimeRunCommandController
 
     internal bool CanStopSelected()
     {
-        var label = callbacks.GetSelectedPairing()?.Title ?? callbacks.GetDisplayPairing()?.Title;
+        var label = SelectedStopLabel();
         return label is not null
-            ? sessions.TryGetState(label, out var state) && state.IsActive || sessions.HasUnfinishedTask
-            : sessions.IsAnyActive;
+            ? sessions.TryGetState(label, out var state) && state.IsActive && !state.IsStopRequested
+            : sessions.States.Count == 0 && sessions.HasUnfinishedTask;
     }
 
     internal static string CreateStartSummary(DeviceRunParameterProfile parameters)
@@ -580,7 +624,8 @@ internal sealed record RealtimeRunCommandCallbacks(
     Func<Pseudo3dRunSelection>? GetPseudo3dSelection = null,
     Action<PairingSummaryItem, DeviceRunParameterProfile>? ValidateReconstruction = null,
     Func<string?>? GetComplexPrecision = null,
-    Func<RealtimeImagingRunConfig, PhysicsPhaseCalibration?>? ResolvePhaseCalibration = null);
+    Func<RealtimeImagingRunConfig, PhysicsPhaseCalibration?>? ResolvePhaseCalibration = null,
+    Func<PairingSummaryItem, PairingSummaryItem, string, NeuralPseudo3dPair?>? PrepareNeuralPair = null);
 
 internal sealed record RealtimeStartPresentation(
     string ImageStats,

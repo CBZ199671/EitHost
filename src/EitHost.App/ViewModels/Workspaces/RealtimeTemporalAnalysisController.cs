@@ -10,7 +10,7 @@ internal sealed record RealtimeTemporalAnalysisCallbacks(
     Action<RealtimeImagingRunConfig, RealtimeRunState, string> InvalidateProvisionalReference,
     Action<string, RealtimeReferenceUiChange> NotifyReferenceUi,
     Func<string, RealtimeDemodulatedBlock, RealtimeRunState, Task> PublishNeutralRoiMeasurement,
-    Action<string, RealtimeRunState, ElectrodeContactDiagnosticResult?, string, string> QueueNeutralImage,
+    Action<string, RealtimeRunState, ElectrodeContactDiagnosticResult?, RealtimeNeutralImagePresentation> QueueNeutralImage,
     Action<string, string> PublishReconstructionActivity,
     Action<string> QueueLog,
     Func<RealtimeRunState, bool> ShouldUpdateStatus);
@@ -33,16 +33,18 @@ internal sealed class RealtimeTemporalAnalysisController
         RealtimeDemodulatedBlock block,
         IReadOnlyList<double> target,
         ElectrodeContactDiagnosticResult? contactResult,
-        EcdCwrWaveformTemplateDisplayPackage? templateDisplayPackage)
+        EcdCwrWaveformTemplateDisplayPackage? templateDisplayPackage,
+        EcdCwrStartupDegradedReference? startupForFrame = null)
     {
+        startupForFrame ??= state.StartupDegradedReference;
         var compensatedContactResult = config.EnableOutlierCompensation && !state.ReferenceIsProvisional
             ? contactResult
             : null;
         var effectiveWeights = RealtimeBaseMeasurementWeights.Resolve(
             state.ReferenceIsProvisional,
             config.EnableOutlierCompensation,
-            state.StartupDegradedReference?.MeasurementWeight208 ?? compensatedContactResult?.MeasurementWeight208,
-            state.StartupDegradedReference?.WeightPolicyVersion ?? compensatedContactResult?.WeightPolicyVersion);
+            startupForFrame?.MeasurementWeight208 ?? compensatedContactResult?.MeasurementWeight208,
+            startupForFrame?.WeightPolicyVersion ?? compensatedContactResult?.WeightPolicyVersion);
         var baseWeights = effectiveWeights.Values;
         var basePolicy = effectiveWeights.PolicyVersion;
         if (state.ReferenceUsesCommonScaleNormalization)
@@ -76,6 +78,13 @@ internal sealed class RealtimeTemporalAnalysisController
         }
 
         var center = window[EcdCwrCenteredTemporalDespiker.CenterIndex];
+        // Preserve the measured center at a quality boundary. Future alarm
+        // samples cannot replace or suppress a previously healthy measurement.
+        if (window.Any(candidate => candidate.Block.MeasurementFlag != center.Block.MeasurementFlag))
+            return new RealtimeTemporalSelection(
+                center.Block, center.Target, center.BaseWeights, $"{center.BaseWeightPolicyVersion}+quality-boundary-center",
+                center.ContactResult, center.TemplateDisplayPackage, null);
+
         var temporalResult = temporalDespiker.Analyze(
             window.Select(candidate => (IReadOnlyList<double>)candidate.Target).ToArray(),
             center.BaseWeights);
@@ -171,31 +180,36 @@ internal sealed class RealtimeTemporalAnalysisController
         state.DynamicKalmanResetPending = true;
         await callbacks.PublishNeutralRoiMeasurement(config.SetLabel, selection.Block, state)
             .ConfigureAwait(false);
+        var pendingCount = decision.Action == EcdCwrBoundaryChangeAction.PendingChange ? decision.ConsecutiveChangeCount : 0;
+        var stateText = RealtimeNeutralImagePresentation.Describe(decision);
         if (enteringNoChange)
         {
             callbacks.Diagnostic(
                 $"{config.SetLabel} boundary neutral epoch={state.ReferenceEpoch} block={selection.Block.BlockNumber} " +
-                $"action={decision.Action} score={decision.GlobalScore:G6} threshold={decision.Threshold:G6} " +
+                $"action={decision.Action} component={decision.Component} score={decision.GlobalScore:G6} threshold={decision.Threshold:G6} " +
                 $"excursions={decision.ExcursionCount}/208 noise_policy={state.BoundaryNoiseModel?.NoiseEstimationPolicy}");
+            var neutralAction = config.TimeDivisionGroup is null
+                ? "可信ΔV已归零且未启动逆问题" : "可信ΔV已归零，保留同轮零差分层";
+            callbacks.QueueLog(
+                $"{DateTime.Now:HH:mm:ss} {config.SetLabel} {stateText}；{neutralAction}，原始浮点电压完整保留");
+        }
+        if (enteringNoChange || pendingCount != state.DisplayedPendingChangeCount)
+        {
+            state.DisplayedPendingChangeCount = pendingCount;
+            var solveStatus = config.TimeDivisionGroup is null ? "未启动逆问题" : "保留同轮零差分层";
             var stats =
-                $"block {selection.Block.BlockNumber} · 均匀场噪声底 · ΔV score {decision.GlobalScore:F2}/{decision.Threshold:F2} · " +
-                $"3σ通道 {decision.ExcursionCount}/208 · 可信ΔV=0 · 未启动逆问题 · Kalman已复位";
+                $"block {selection.Block.BlockNumber} · {stateText} · ΔV score {decision.GlobalScore:F2}/{decision.Threshold:F2} · " +
+                $"3σ通道 {decision.ExcursionCount}/208 · 可信ΔV=0 · {solveStatus} · Kalman已复位";
             callbacks.QueueNeutralImage(
                 config.SetLabel,
                 state,
                 selection.ContactResult,
-                stats,
-                "重构状态：可信无变化 · 显示中性基线");
-            callbacks.QueueLog(
-                $"{DateTime.Now:HH:mm:ss} {config.SetLabel} 未检出可信电导率变化；可信ΔV已归零且未启动逆问题，原始浮点电压完整保留");
+                new(stats, $"重构状态：{stateText} · 显示中性基线", RealtimeNeutralImagePresentation.NoticeFor(decision)));
         }
 
         if (callbacks.ShouldUpdateStatus(state) &&
             Environment.TickCount64 - Volatile.Read(ref state.LastReconImageStatsTicks) > ReconstructionStatsQuietMilliseconds)
         {
-            var stateText = decision.Action == EcdCwrBoundaryChangeAction.PendingChange
-                ? $"候选变化 {decision.ConsecutiveChangeCount}/3"
-                : "无变化";
             callbacks.PublishReconstructionActivity(
                 config.SetLabel,
                 $"ΔV可信度：{stateText} · score={decision.GlobalScore:F2}/{decision.Threshold:F2} · 3σ通道={decision.ExcursionCount}/208");

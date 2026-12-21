@@ -24,12 +24,13 @@ public sealed record EcdCwrRealtimeRoiTrendOptions(
     double NoiseSigmaMultiplier = 3.0,
     int EventConsecutiveSamples = 3,
     double AbsoluteNoiseFloor = 1.0e-9,
-    double RelativeNoiseFloor = 1.0e-6);
+    double RelativeNoiseFloor = 1.0e-6,
+    bool PreserveNoiseBaseline = false);
 
 public sealed class EcdCwrRealtimeRoiTrendFilter
 {
     private static readonly int[] BinomialWeights = [1, 4, 6, 4, 1];
-    public const string PolicyVersion = "ecd-cwr-roi-trend-v1:median3+binomial5";
+    public const string PolicyVersion = "ecd-cwr-roi-trend-v2:median3+binomial5+fixed-neutral";
 
     public EcdCwrRealtimeRoiTrendResult Analyze(
         IReadOnlyList<EcdCwrRoiCurveSample> samples,
@@ -61,16 +62,36 @@ public sealed class EcdCwrRealtimeRoiTrendFilter
 
         var medianFiltered = CreateMedianThree(despiked);
         var trend = CreateBinomialFive(medianFiltered);
-        var noiseModel = fixedNoiseModel ?? TryCreateNoiseModel(
-            samples,
-            despiked.Select(point => point.DisplayMeanConductivity).ToArray(),
-            options);
+        var noiseModel = fixedNoiseModel;
+        if (noiseModel is null && samples.Count >= options.NoiseWarmupSampleCount)
+        {
+            // When the live series has no trusted baseline, avoid allocating a second
+            // display vector for every frame simply to discover that fact.
+            var eligible = 0;
+            for (var i = 0; i < samples.Count; i++)
+            {
+                if (!samples[i].IsNoiseBaselineEligible || samples[i].QualityWeight < options.TrustedQualityThreshold) continue;
+                if (++eligible < options.NoiseWarmupSampleCount) continue;
+                noiseModel = CreateNoiseModel(samples, despiked.Select(point => point.DisplayMeanConductivity).ToArray(), options);
+                break;
+            }
+        }
         ValidateNoiseModel(noiseModel);
 
         var points = new EcdCwrRoiTrendPoint[samples.Count];
         var outsideStreak = 0;
         for (var index = 0; index < samples.Count; index++)
         {
+            // The live ROI caller explicitly labels trusted zero-difference
+            // evidence. A later inversion must not move it back in time or
+            // contribute pre-onset points to a sustained-event decision.
+            if (options.PreserveNoiseBaseline && samples[index].IsNoiseBaselineEligible)
+            {
+                var raw = samples[index].RawMeanConductivity;
+                points[index] = new EcdCwrRoiTrendPoint(raw, raw, false, false);
+                outsideStreak = 0;
+                continue;
+            }
             var outside = noiseModel is not null &&
                 Math.Abs(trend[index] - noiseModel.Center) >
                 noiseModel.SigmaMultiplier * noiseModel.Sigma;
@@ -112,13 +133,20 @@ public sealed class EcdCwrRealtimeRoiTrendFilter
     private static double[] CreateMedianThree(IReadOnlyList<EcdCwrRoiCurveFilterPoint> points)
     {
         var filtered = new double[points.Count];
-        for (var index = 0; index < points.Count; index++)
+        if (points.Count == 0) return filtered;
+        if (points.Count == 1)
         {
-            var first = Math.Max(0, index - 1);
-            var last = Math.Min(points.Count - 1, index + 1);
-            filtered[index] = Median(Enumerable.Range(first, last - first + 1)
-                .Select(sample => points[sample].DisplayMeanConductivity)
-                .ToArray());
+            filtered[0] = points[0].DisplayMeanConductivity;
+            return filtered;
+        }
+        filtered[0] = 0.5 * (points[0].DisplayMeanConductivity + points[1].DisplayMeanConductivity);
+        filtered[^1] = 0.5 * (points[^2].DisplayMeanConductivity + points[^1].DisplayMeanConductivity);
+        for (var index = 1; index < points.Count - 1; index++)
+        {
+            var a = points[index - 1].DisplayMeanConductivity;
+            var b = points[index].DisplayMeanConductivity;
+            var c = points[index + 1].DisplayMeanConductivity;
+            filtered[index] = Math.Clamp(b, Math.Min(a, c), Math.Max(a, c));
         }
 
         return filtered;

@@ -70,12 +70,19 @@ public sealed class EcdCwrRealtimeRoiDespiker
         }
 
         var filtered = new EcdCwrRoiCurveFilterPoint[samples.Count];
+        Span<SeedBaseline> seeds = samples.Count <= 128 ? stackalloc SeedBaseline[samples.Count] : new SeedBaseline[samples.Count];
         for (var index = 0; index < samples.Count; index++)
         {
-            filtered[index] = AnalyzeSample(samples, index, options, noiseModel);
+            var low = IsLowConfidenceSeed(samples, index, options);
+            var baseline = low || noiseModel is not null
+                ? GetBaseline(samples, index, options, noiseModel?.Sigma ?? 0.0) : default;
+            seeds[index] = low ? baseline : default;
+            filtered[index] = baseline.Scale > 0
+                ? AnalyzeSample(samples, index, options, noiseModel, low, baseline)
+                : Raw(samples[index].RawMeanConductivity);
         }
 
-        ApplyShortBurstRepairs(samples, filtered, options, noiseModel);
+        ApplyShortBurstRepairs(samples, filtered, options, seeds);
         return filtered;
     }
 
@@ -83,23 +90,12 @@ public sealed class EcdCwrRealtimeRoiDespiker
         IReadOnlyList<EcdCwrRoiCurveSample> samples,
         EcdCwrRoiCurveFilterPoint[] filtered,
         EcdCwrRealtimeRoiDespikingOptions options,
-        EcdCwrRoiNoiseModel? noiseModel)
+        ReadOnlySpan<SeedBaseline> seeds)
     {
         for (var seed = 0; seed < samples.Count; seed++)
         {
-            if (!IsLowConfidenceSeed(samples, seed, options))
-            {
-                continue;
-            }
-
-            var baseline = CollectTrustedBaseline(samples, seed, options);
-            if (baseline.Count == 0)
-            {
-                continue;
-            }
-
-            var baselineCenter = Median(baseline);
-            var scale = RobustScale(baseline, options, noiseModel?.Sigma ?? 0.0);
+            var (baselineCenter, scale) = seeds[seed];
+            if (scale <= 0) continue;
             var seedExcursion = Math.Abs(samples[seed].RawMeanConductivity - baselineCenter) / scale;
             if (seedExcursion < options.BurstSeedExcursionThreshold)
             {
@@ -111,10 +107,14 @@ public sealed class EcdCwrRealtimeRoiDespiker
             var recoveryStart = -1;
             for (var candidate = seed + 1; candidate <= lastCandidate; candidate++)
             {
-                var recovered = Enumerable.Range(candidate, options.BurstRecoverySampleCount)
-                    .All(index =>
-                        Math.Abs(samples[index].RawMeanConductivity - baselineCenter) <=
-                        options.BurstRecoveryThreshold * scale);
+                var recovered = true;
+                for (var i = candidate; i < candidate + options.BurstRecoverySampleCount; i++)
+                {
+                    if (Math.Abs(samples[i].RawMeanConductivity - baselineCenter) <= options.BurstRecoveryThreshold * scale)
+                        continue;
+                    recovered = false;
+                    break;
+                }
                 if (recovered)
                 {
                     recoveryStart = candidate;
@@ -128,8 +128,10 @@ public sealed class EcdCwrRealtimeRoiDespiker
             }
 
             var burstLength = recoveryStart - seed;
-            var postAnchor = Enumerable.Range(recoveryStart, options.BurstRecoverySampleCount)
-                .Average(index => samples[index].RawMeanConductivity);
+            var postAnchor = 0.0;
+            for (var i = 0; i < options.BurstRecoverySampleCount; i++)
+                postAnchor += samples[recoveryStart + i].RawMeanConductivity;
+            postAnchor /= options.BurstRecoverySampleCount;
             var returnScore = Math.Abs(postAnchor - baselineCenter) / scale;
             var reportedExcursion = filtered[seed].ExcursionScore > 0.0
                 ? filtered[seed].ExcursionScore
@@ -154,24 +156,12 @@ public sealed class EcdCwrRealtimeRoiDespiker
         IReadOnlyList<EcdCwrRoiCurveSample> samples,
         int index,
         EcdCwrRealtimeRoiDespikingOptions options,
-        EcdCwrRoiNoiseModel? noiseModel)
+        EcdCwrRoiNoiseModel? noiseModel,
+        bool lowConfidenceSeed,
+        SeedBaseline baseline)
     {
-        var sample = samples[index];
-        var raw = sample.RawMeanConductivity;
-        var lowConfidenceSeed = IsLowConfidenceSeed(samples, index, options);
-        if (!lowConfidenceSeed && noiseModel is null)
-        {
-            return Raw(raw);
-        }
-
-        var baseline = CollectTrustedBaseline(samples, index, options);
-        if (baseline.Count == 0)
-        {
-            return Raw(raw);
-        }
-
-        var baselineCenter = Median(baseline);
-        var baselineScale = RobustScale(baseline, options, noiseModel?.Sigma ?? 0.0);
+        var raw = samples[index].RawMeanConductivity;
+        var (baselineCenter, baselineScale) = baseline;
         var initialExcursion = Math.Abs(raw - baselineCenter) / baselineScale;
         var excursionThreshold = lowConfidenceSeed
             ? options.ExcursionThreshold
@@ -191,22 +181,26 @@ public sealed class EcdCwrRealtimeRoiDespiker
                 0.0);
         }
 
-        var left = Enumerable.Range(Math.Max(0, index - 2), Math.Min(2, index))
-            .Select(leftIndex => samples[leftIndex].RawMeanConductivity)
-            .ToArray();
-        var right = Enumerable.Range(index + 1, options.FutureConfirmationCount)
-            .Select(rightIndex => samples[rightIndex].RawMeanConductivity)
-            .ToArray();
-        var shoulders = left.Concat(right).ToArray();
-        var pre = left.Average();
-        var post = right.Average();
-        var expected = shoulders.Average();
-        var scale = RobustScale(shoulders, options, noiseModel?.Sigma ?? 0.0);
+        // The policy checks two future samples and up to two previous samples.
+        var leftCount = Math.Min(2, index);
+        Span<double> shoulders = stackalloc double[leftCount + options.FutureConfirmationCount];
+        var futureIsTrusted = true;
+        for (var i = 0; i < leftCount; i++) shoulders[i] = samples[index - leftCount + i].RawMeanConductivity;
+        for (var i = 0; i < options.FutureConfirmationCount; i++)
+        {
+            var next = samples[index + 1 + i];
+            shoulders[leftCount + i] = next.RawMeanConductivity;
+            futureIsTrusted &= next.QualityWeight >= options.LowConfidenceThreshold;
+        }
+        var left = shoulders[..leftCount];
+        var right = shoulders[leftCount..];
+        var pre = Average(left);
+        var post = Average(right);
+        var expected = Average(shoulders);
+        var scale = RobustScale(shoulders, options, noiseModel?.Sigma ?? 0.0, out _);
         var excursion = Math.Abs(raw - expected) / scale;
         var returnScore = Math.Abs(pre - post) / scale;
         var reversesDirection = (raw - pre) * (post - raw) < 0.0;
-        var futureIsTrusted = Enumerable.Range(index + 1, options.FutureConfirmationCount)
-            .All(futureIndex => samples[futureIndex].QualityWeight >= options.LowConfidenceThreshold);
         var persistentShoulders = HasPersistentShoulders(left, raw, right, options.PersistenceShoulderFraction);
         var isIsolated = futureIsTrusted &&
             reversesDirection &&
@@ -224,21 +218,28 @@ public sealed class EcdCwrRealtimeRoiDespiker
             returnScore);
     }
 
-    private static List<double> CollectTrustedBaseline(
-        IReadOnlyList<EcdCwrRoiCurveSample> samples,
-        int index,
-        EcdCwrRealtimeRoiDespikingOptions options)
-    {
-        var baseline = new List<double>(options.BaselineSampleCount);
-        for (var prior = index - 1; prior >= 0 && baseline.Count < options.BaselineSampleCount; prior--)
-        {
-            if (samples[prior].QualityWeight >= options.LowConfidenceThreshold)
-            {
-                baseline.Add(samples[prior].RawMeanConductivity);
-            }
-        }
+    private readonly record struct SeedBaseline(double Center, double Scale);
 
-        return baseline;
+    private static SeedBaseline GetBaseline(IReadOnlyList<EcdCwrRoiCurveSample> samples, int index,
+        EcdCwrRealtimeRoiDespikingOptions options, double noiseFloor)
+    {
+        var limit = Math.Min(index, options.BaselineSampleCount);
+        Span<double> values = limit <= 128 ? stackalloc double[limit] : new double[limit];
+        var count = 0;
+        for (var prior = index - 1; prior >= 0 && count < limit; prior--)
+            if (samples[prior].QualityWeight >= options.LowConfidenceThreshold)
+                values[count++] = samples[prior].RawMeanConductivity;
+
+        if (count == 0) return default;
+        var scale = RobustScale(values[..count], options, noiseFloor, out var center);
+        return new(center, scale);
+    }
+
+    private static double Average(ReadOnlySpan<double> values)
+    {
+        var sum = 0.0;
+        foreach (var value in values) sum += value;
+        return sum / values.Length;
     }
 
     private static bool IsLowConfidenceSeed(
@@ -253,18 +254,20 @@ public sealed class EcdCwrRealtimeRoiDespiker
         }
 
         var start = Math.Max(0, index - options.QualityBaselineSampleCount);
-        var priorQuality = Enumerable.Range(start, index - start)
-            .Select(prior => samples[prior].QualityWeight)
-            .Where(prior => prior >= options.LowConfidenceThreshold)
-            .ToArray();
-        return priorQuality.Length >= 3 &&
-            Median(priorQuality) - quality >= options.RelativeQualityDropThreshold;
+        var length = index - start;
+        if (length < 3) return false;
+        Span<double> trusted = length <= 128 ? stackalloc double[length] : new double[length];
+        var count = 0;
+        for (var i = start; i < index; i++)
+            if (samples[i].QualityWeight >= options.LowConfidenceThreshold)
+                trusted[count++] = samples[i].QualityWeight;
+        return count >= 3 && Median(trusted[..count]) - quality >= options.RelativeQualityDropThreshold;
     }
 
     private static bool HasPersistentShoulders(
-        IReadOnlyList<double> left,
+        ReadOnlySpan<double> left,
         double center,
-        IReadOnlyList<double> right,
+        ReadOnlySpan<double> right,
         double minimumFraction)
     {
         var outerBaseline = 0.5 * (left[0] + right[^1]);
@@ -282,29 +285,31 @@ public sealed class EcdCwrRealtimeRoiDespiker
             Math.Min(Math.Abs(leftDelta), Math.Abs(rightDelta)) >= minimumFraction * centerMagnitude;
     }
 
-    private static double RobustScale(
-        IReadOnlyList<double> values,
-        EcdCwrRealtimeRoiDespikingOptions options,
-        double externalScaleFloor)
+    private static double RobustScale(ReadOnlySpan<double> values,
+        EcdCwrRealtimeRoiDespikingOptions options, double externalScaleFloor, out double median)
     {
-        var median = Median(values);
-        var medianAbsolute = Median(values.Select(Math.Abs).ToArray());
-        var mad = Median(values.Select(value => Math.Abs(value - median)).ToArray());
-        var relativeScaleFloor = externalScaleFloor > 0.0
-            ? externalScaleFloor
-            : options.RelativeScaleFloor * medianAbsolute;
-        return Math.Max(
-            Math.Max(options.AbsoluteScaleFloor, externalScaleFloor),
+        Span<double> scratch = values.Length <= 128 ? stackalloc double[values.Length] : new double[values.Length];
+        values.CopyTo(scratch);
+        median = Median(scratch);
+        var relativeScaleFloor = externalScaleFloor;
+        if (externalScaleFloor <= 0.0)
+        {
+            for (var i = 0; i < values.Length; i++) scratch[i] = Math.Abs(values[i]);
+            relativeScaleFloor = options.RelativeScaleFloor * Median(scratch);
+        }
+        for (var i = 0; i < values.Length; i++) scratch[i] = Math.Abs(values[i] - median);
+        var mad = Median(scratch);
+        return Math.Max(Math.Max(options.AbsoluteScaleFloor, externalScaleFloor),
             Math.Max(relativeScaleFloor, 1.4826 * mad));
     }
 
-    private static double Median(IReadOnlyList<double> values)
+    private static double Median(Span<double> values)
     {
-        var ordered = values.Order().ToArray();
-        var middle = ordered.Length / 2;
-        return ordered.Length % 2 == 0
-            ? 0.5 * (ordered[middle - 1] + ordered[middle])
-            : ordered[middle];
+        values.Sort();
+        var middle = values.Length / 2;
+        return values.Length % 2 == 0
+            ? 0.5 * (values[middle - 1] + values[middle])
+            : values[middle];
     }
 
     private static EcdCwrRoiCurveFilterPoint Raw(double value)

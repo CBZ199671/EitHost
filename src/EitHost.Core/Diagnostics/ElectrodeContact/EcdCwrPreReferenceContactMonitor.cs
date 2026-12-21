@@ -147,7 +147,7 @@ public sealed class EcdCwrPreReferenceContactMonitor
             .ToArray();
         var hasSafetyMask = safetyMask.Any(masked => masked);
         var measurementWeights = consensus.SystemLevelTriggered
-            ? Enumerable.Repeat(0.0, ElectrodeContactBaseline.RetainedObservationCount).ToArray()
+            ? ContactImagingPolicy.SystemWeights(states, evidenceKinds, safetyMask)
             : hasSafetyMask
             ? new EcdCwrBinaryWeightMapper().Map(
                 confirmedWeightStates,
@@ -191,7 +191,7 @@ public sealed class EcdCwrPreReferenceContactMonitor
             MeasurementWeight208: measurementWeights,
             ImageQualityScore: imageQualityScore,
             WeightPolicyVersion: consensus.SystemLevelTriggered
-                ? "pre-reference-system-sentinel-v1"
+                ? $"pre-reference-system-sentinel-v2+{ContactImagingPolicy.Version}"
                 : hasSafetyMask
                 ? ConfirmedMaskWeightPolicyVersion
                 : DiagnosticOnlyWeightPolicyVersion,

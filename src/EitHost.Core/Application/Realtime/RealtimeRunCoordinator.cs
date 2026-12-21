@@ -259,7 +259,8 @@ public sealed class RealtimeRunCoordinator : IDisposable
             changed = NextSnapshot(snapshot with
             {
                 DiscontinuityCount = discontinuities.Count,
-                UsbOverflowCount = snapshot.UsbOverflowCount + 1
+                UsbOverflowCount = snapshot.UsbOverflowCount +
+                    (discontinuity.Reason == RawAcquisitionDiscontinuityEvent.UsbBufferOverflowReason ? 1 : 0)
             });
         }
 

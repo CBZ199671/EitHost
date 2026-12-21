@@ -5,6 +5,7 @@
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
         xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
         xmlns:views="clr-namespace:EitHost.App.Views"
+        xmlns:vm="clr-namespace:EitHost.App.ViewModels"
         xmlns:local="clr-namespace:EitHost.App"
         mc:Ignorable="d"
         Title="{Binding ApplicationTitle}"
@@ -22,6 +23,27 @@
         ResizeMode="CanResizeWithGrip">
     <Window.Resources>
         <local:OperatorMessageConverter x:Key="OperatorMessage" />
+        <DataTemplate DataType="{x:Type vm:RoiObservationTrace}">
+            <Border Background="#0EF59E0B" BorderBrush="#70F59E0B" BorderThickness="1"
+                    Padding="6,3" Margin="0,5,0,0" CornerRadius="5">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="40" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Text="{Binding Caption}" FontFamily="Times New Roman, Microsoft YaHei UI"
+                               FontSize="12" Foreground="#B45309"
+                               TextWrapping="Wrap" ToolTip="仅供观察，不计入趋势与事件分析" />
+                    <Viewbox Grid.Row="1" Stretch="Fill" Margin="0,2,0,0">
+                        <Canvas Width="520" Height="64">
+                            <Line X1="0" X2="520" Y1="32" Y2="32" Stroke="{StaticResource DividerBrush}" />
+                            <Path Data="{Binding Geometry}" Stroke="#D97706" StrokeThickness="2.3"
+                                  StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                        </Canvas>
+                    </Viewbox>
+                </Grid>
+            </Border>
+        </DataTemplate>
         <Style x:Key="ImageComponentButton" TargetType="RadioButton">
             <Setter Property="Foreground" Value="{StaticResource Text2Brush}" />
             <Setter Property="Cursor" Value="Hand" />
@@ -135,6 +157,7 @@
                                   Click="LanguageMenuItem_Click" />
                     </MenuItem>
                     <MenuItem Header="帮助(H)">
+                        <MenuItem Header="PyEIDORS 使用指南" Click="BackendGuide_Click" />
                         <MenuItem Header="系统日志" Click="ShowLogMenu_Click" />
                     </MenuItem>
                 </Menu>
@@ -854,6 +877,10 @@
                                         <Button Content="停止采集" Command="{Binding StopAcquisitionCommand}" Style="{StaticResource DangerButton}"
                                                 MinWidth="96" Height="34" Margin="0,0,8,8" />
                                     </WrapPanel>
+                                    <TextBlock Text="自动保存已暂停。请尽快停止采集，缓冲区满后会覆盖旧数据。"
+                                               Visibility="{Binding AutoSavePausedVisibility}" TextWrapping="Wrap" Foreground="#AC3D10" />
+                                    <TextBlock Text="内存中有待补存的数据。请检查磁盘后点击“保存 HDF5”或“保存全部”。"
+                                               Visibility="{Binding CaptureRecoveryVisibility}" TextWrapping="Wrap" Foreground="#AC3D10" />
                                     <TextBlock Text="{Binding LastCaptureSummary}" Style="{StaticResource BodyText}"
                                                Foreground="{StaticResource Text3Brush}" Margin="0,2,0,0" />
                                 </StackPanel>
@@ -1021,7 +1048,10 @@
                                                                        Style="{StaticResource MonoText}" FontSize="11"
                                                                        TextWrapping="Wrap" />
                                                         </Border>
-                                                    <TextBlock Text="激励 · DDS" Style="{StaticResource GuideSectionTitle}" />
+                                                        <TextBlock Text="{Binding Pseudo3dAcquisitionPolicy}" Style="{StaticResource HintText}"
+                                                                   Visibility="{Binding Pseudo3dEnabled, Converter={StaticResource BoolToVis}}" TextWrapping="Wrap" />
+                                                        <StackPanel Visibility="{Binding Realtime2dImageVisibility}">
+                                                        <TextBlock Text="激励 · DDS" Style="{StaticResource GuideSectionTitle}" />
                                                     <Grid Margin="0,8,0,0">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="*" />
@@ -1127,6 +1157,7 @@
                                                               IsChecked="{Binding RealtimeUseFrequencyDivisionLockIn}"
                                                               Margin="0,10,0,0"
                                                               ToolTip="实验模式：勾选后解调时同时投影其他设备的激励频率。" />
+                                                        </StackPanel>
 
                                                     <TextBlock Text="异常值处理" Style="{StaticResource GuideSectionTitle}" Margin="0,14,0,0" />
                                                     <StackPanel Margin="0,8,0,0">
@@ -1155,8 +1186,9 @@
                                                                   ToolTip="自动模式优先使用缓存 Jacobian 的测量域动态重构，模型不可用或超预算时退回快速图像域。" />
                                                     </StackPanel>
 
-                                                    <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,14,0,12" />
-                                                    <TextBlock Text="采集 · USB2070" Style="{StaticResource GuideSectionTitle}" />
+                                                        <StackPanel Visibility="{Binding Realtime2dImageVisibility}">
+                                                        <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,14,0,12" />
+                                                        <TextBlock Text="采集 · USB2070" Style="{StaticResource GuideSectionTitle}" />
                                                     <Grid Margin="0,8,0,0">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="*" />
@@ -1206,8 +1238,9 @@
                                                         </StackPanel>
                                                     </Grid>
 
-                                                    <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,14,0,12" />
-                                                    <TextBlock Text="逆问题 · PyEIDORS" Style="{StaticResource GuideSectionTitle}" />
+                                                        </StackPanel>
+                                                        <Border Height="1" Background="{StaticResource DividerBrush}" Margin="0,14,0,12" />
+                                                        <TextBlock Text="逆问题 · PyEIDORS" Style="{StaticResource GuideSectionTitle}" />
                                                     <Grid Margin="0,8,0,0">
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="*" />
@@ -1225,7 +1258,8 @@
                                                         </Grid.RowDefinitions>
                                                         <StackPanel Grid.Row="0" Grid.Column="0">
                                                             <TextBlock Text="算法" Style="{StaticResource FieldLabel}" />
-                                                            <ComboBox ItemsSource="{Binding RealtimeReconstructionRouteOptions}"
+                                                            <ComboBox x:Name="GuideReconstructionRoute"
+                                                                      ItemsSource="{Binding RealtimeReconstructionRouteOptions}"
                                                                       DisplayMemberPath="Label" SelectedValuePath="Value"
                                                                       TextSearch.TextPath="Label"
                                                                       SelectedValue="{Binding RealtimeReconstructionRoute}" />
@@ -1266,7 +1300,8 @@
                                                         </StackPanel>
                                                         <StackPanel Grid.Row="4" Grid.ColumnSpan="3">
                                                             <TextBlock Text="求解方法类别" Style="{StaticResource FieldLabel}" />
-                                                            <ComboBox ItemsSource="{Binding RealtimeSolverFamilyOptions}"
+                                                            <ComboBox x:Name="GuideSolverFamily"
+                                                                      ItemsSource="{Binding RealtimeSolverFamilyOptions}"
                                                                       DisplayMemberPath="Label" SelectedValuePath="Value"
                                                                       SelectedValue="{Binding RealtimeSolverFamily}"
                                                                       IsEnabled="{Binding CanEditRealtimeBackendSettings}" />
@@ -1301,7 +1336,7 @@
                                                                         Command="{Binding BrowseRealtimeBackendPathCommand}"
                                                                         Style="{StaticResource BrowseButton}"
                                                                         IsEnabled="{Binding CanEditRealtimeBackendSettings}"
-                                                                        ToolTip="选择 WSL2 中的 PyEIDORS 安装根目录（推荐 ~/apps/PyEIDORS）" />
+                                                                        ToolTip="选择 PyEIDORS Windows 便携包或 WSL2 安装根目录" />
                                                             </Grid>
                                                             <TextBlock Text="{Binding RealtimeBackendStatus, Converter={StaticResource OperatorMessage}}"
                                                                        Style="{StaticResource HintText}"
@@ -1605,6 +1640,8 @@
                                               SelectedItem="{Binding SelectedPseudo3dUpperPairing}"
                                               IsEnabled="{Binding CanEditPseudo3dDevices}" />
                                 </StackPanel>
+                                <Button Content="上下层神经网络权重…" Click="NeuralAdaptation_Click"
+                                        IsEnabled="{Binding CanEditPseudo3dDevices}" Margin="0,0,10,4" />
                                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,4">
                                     <TextBlock Text="显示层数" Style="{StaticResource FieldLabel}"
                                                VerticalAlignment="Center" Margin="0,0,4,0" />
@@ -1667,8 +1704,8 @@
                                     </TextBox>
                                 </StackPanel>
                             </WrapPanel>
-                            <TextBlock Text="{Binding RealtimePseudo3dStatus, Converter={StaticResource OperatorMessage}}"
-                                       ToolTip="{Binding RealtimePseudo3dStatus, Converter={StaticResource OperatorMessage}}"
+                            <TextBlock Text="{Binding RealtimePseudo3dStatus, Converter={StaticResource OperatorMessage}, ConverterParameter=Pseudo3d}"
+                                       ToolTip="{Binding RealtimePseudo3dStatus, Converter={StaticResource OperatorMessage}, ConverterParameter=Pseudo3d}"
                                        Style="{StaticResource MonoText}" FontSize="10" Margin="0,2,0,0"
                                        TextWrapping="Wrap" TextTrimming="CharacterEllipsis" />
 
@@ -1784,6 +1821,10 @@
                                                    Visibility="{Binding Realtime2dImageVisibility}"
                                                    Text="{Binding VisualizationWorkspace.RealtimeImageNotice}"
                                                    ToolTip="{Binding RealtimeImageStats}" />
+                                        <TextBlock x:Name="RealtimePseudo3dQualityNotice" Grid.Column="1" Margin="10,0,4,0"
+                                                   VerticalAlignment="Center" Foreground="#92400E" FontWeight="SemiBold"
+                                                   TextTrimming="CharacterEllipsis" Visibility="{Binding RealtimePseudo3dWarningVisibility}"
+                                                   Text="{Binding RealtimePseudo3dWarning}" ToolTip="{Binding RealtimePseudo3dWarning}" />
                                         <ContentControl x:Name="RealtimeImageComponentPicker" Grid.Column="2"
                                                         Visibility="{Binding Realtime2dImageVisibility}"
                                                         Content="{Binding VisualizationWorkspace.RealtimeImageComponents}"
@@ -1913,27 +1954,60 @@
                                                     </StackPanel>
                                                 </Border>
                                             </Canvas>
-                                            <Grid Visibility="{Binding RealtimePseudo3dVisibility}"
+                                            <TextBlock x:Name="RealtimePseudo3dPlaceholder" Visibility="{Binding RealtimePseudo3dPlaceholderVisibility}"
+                                                       Text="{Binding RealtimePseudo3dStatus, Converter={StaticResource OperatorMessage}, ConverterParameter=Pseudo3d}"
+                                                       Foreground="{StaticResource Text2Brush}" FontSize="18" Margin="16" IsHitTestVisible="False"
+                                                       TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" />
+                                            <Grid x:Name="RealtimePseudo3dPanel" Visibility="{Binding RealtimePseudo3dImageVisibility}"
                                                   Background="#FFF8FAFC"
                                                   IsHitTestVisible="False">
-                                                <Image Source="{Binding RealtimePseudo3dImageSource}"
-                                                       Width="{Binding RoiImageCanvasSize}"
-                                                       Height="{Binding RoiImageCanvasSize}"
-                                                       Stretch="Uniform"
-                                                       SnapsToDevicePixels="True" />
-                                                <StackPanel HorizontalAlignment="Left" VerticalAlignment="Top" Background="#CCF8FAFC" Margin="6">
-                                                    <TextBlock Text="{Binding Pseudo3dUpperLabel}" FontSize="12" FontFamily="{DynamicResource FigureFont}" TextAlignment="Center" />
-                                                    <Image Source="{Binding Pseudo3dUpperImage}" Width="100" Height="100" Stretch="Uniform" />
-                                                    <TextBlock Text="{Binding Pseudo3dLowerLabel}" FontSize="12" FontFamily="{DynamicResource FigureFont}" TextAlignment="Center" />
-                                                    <Image Source="{Binding Pseudo3dLowerImage}" Width="100" Height="100" Stretch="Uniform" />
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="*" />
+                                                    <RowDefinition Height="Auto" />
+                                                </Grid.RowDefinitions>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="22*" />
+                                                    <ColumnDefinition Width="78*" />
+                                                </Grid.ColumnDefinitions>
+                                                <Grid Margin="4,0">
+                                                    <Grid.RowDefinitions>
+                                                        <RowDefinition />
+                                                        <RowDefinition />
+                                                    </Grid.RowDefinitions>
+                                                    <Viewbox Stretch="Uniform" MaxWidth="184">
+                                                        <StackPanel Width="136">
+                                                            <TextBlock Text="上层" FontSize="14" FontWeight="SemiBold" TextAlignment="Center" />
+                                                            <Image Source="{Binding Pseudo3dUpperImage}" Height="136" RenderOptions.BitmapScalingMode="HighQuality" />
+                                                            <TextBlock Text="{Binding Pseudo3dUpperLabel}" FontSize="13" Foreground="#475569" FontFamily="{DynamicResource FigureFont}" TextAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Viewbox>
+                                                    <Viewbox Grid.Row="1" Stretch="Uniform" MaxWidth="184">
+                                                        <StackPanel Width="136">
+                                                            <TextBlock Text="下层" FontSize="14" FontWeight="SemiBold" TextAlignment="Center" />
+                                                            <Image Source="{Binding Pseudo3dLowerImage}" Height="136" RenderOptions.BitmapScalingMode="HighQuality" />
+                                                            <TextBlock Text="{Binding Pseudo3dLowerLabel}" FontSize="13" Foreground="#475569" FontFamily="{DynamicResource FigureFont}" TextAlignment="Center" />
+                                                        </StackPanel>
+                                                    </Viewbox>
+                                                </Grid>
+                                                <Image Grid.Column="1" Source="{Binding RealtimePseudo3dImageSource}"
+                                                       Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality" SnapsToDevicePixels="True" />
+                                                <StackPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="14,2,14,8">
+                                                    <Border Height="8" CornerRadius="3">
+                                                        <Border.Background>
+                                                            <LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5">
+                                                                <GradientStop Color="#2563EB" Offset="0" />
+                                                                <GradientStop Color="#F8FAFC" Offset="0.5" />
+                                                                <GradientStop Color="#DC2626" Offset="1" />
+                                                            </LinearGradientBrush>
+                                                        </Border.Background>
+                                                    </Border>
+                                                    <Grid TextElement.FontFamily="{DynamicResource FigureFont}" TextElement.FontSize="13" Margin="0,3,0,1">
+                                                        <TextBlock Text="{Binding Pseudo3dScaleMinimum}" HorizontalAlignment="Left" />
+                                                        <TextBlock Text="{Binding Pseudo3dScaleCenter}" HorizontalAlignment="Center" />
+                                                        <TextBlock Text="{Binding Pseudo3dScaleMaximum}" HorizontalAlignment="Right" />
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding RealtimePseudo3dColorScale}" Foreground="#475569" FontSize="12" TextAlignment="Center" TextWrapping="Wrap" />
                                                 </StackPanel>
-                                                <StackPanel VerticalAlignment="Bottom" Background="#DCF8FAFC" Margin="6">
-                                                    <Border Height="8" Margin="6,0"><Border.Background><LinearGradientBrush StartPoint="0,0.5" EndPoint="1,0.5"><GradientStop Color="#2563EB" Offset="0"/><GradientStop Color="#F8FAFC" Offset="0.5"/><GradientStop Color="#DC2626" Offset="1"/></LinearGradientBrush></Border.Background></Border>
-                                                    <TextBlock Text="{Binding RealtimePseudo3dColorScale}" FontFamily="{DynamicResource FigureFont}" FontSize="12" TextAlignment="Center" TextWrapping="Wrap" />
-                                                </StackPanel>
-                                                <Border Visibility="{Binding RealtimePseudo3dWarningVisibility}" Background="#B8000000" Padding="16">
-                                                    <TextBlock Text="{Binding RealtimePseudo3dWarning, Converter={StaticResource OperatorMessage}}" Foreground="White" FontSize="21" TextWrapping="Wrap" TextAlignment="Center" VerticalAlignment="Center" />
-                                                </Border>
                                             </Grid>
                                             </Grid>
                                             </Viewbox>
@@ -2070,7 +2144,7 @@
                                                         <ItemsControl.ItemTemplate>
                                                             <DataTemplate>
                                                                 <Ellipse Width="{Binding Size}" Height="{Binding Size}"
-                                                                         Fill="Transparent" Stroke="Transparent"
+                                                                         Fill="{Binding Fill}" Stroke="Transparent"
                                                                          StrokeThickness="0" ToolTip="{Binding Tooltip}" />
                                                             </DataTemplate>
                                                         </ItemsControl.ItemTemplate>
@@ -2131,7 +2205,7 @@
                                         </TabItem>
                                         <TabItem Header="径向热图">
                                             <Grid Margin="6">
-                                                <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                                <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                                 <Grid>
                                                     <Grid.ColumnDefinitions><ColumnDefinition Width="24" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                                     <Grid Grid.Column="0"><TextBlock Text="R5" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Top" /><TextBlock Text="R1" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Bottom" /></Grid>
@@ -2145,6 +2219,7 @@
                                                     <TextBlock Grid.Column="1" Text="z: -5 … 0 … +5" FontSize="10" HorizontalAlignment="Center" />
                                                     <TextBlock Grid.Column="2" Text="{Binding RealtimeFixedRoiTemporal.AxisEnd}" FontSize="10" HorizontalAlignment="Right" />
                                                 </Grid>
+                                                <TextBlock Grid.Row="2" Text="{x:Static vm:FixedRoiTemporalVisualization.QualityLegend}" FontSize="10" Foreground="{StaticResource Text3Brush}" TextWrapping="Wrap" />
                                             </Grid>
                                         </TabItem>
                                         <TabItem Header="周向热图">
@@ -2154,10 +2229,14 @@
                                                     <Image Source="{Binding RealtimeFixedRoiTemporal.AngularHeatmap}" Stretch="Fill" RenderOptions.BitmapScalingMode="NearestNeighbor" />
                                                 </Border>
                                                 <TextBlock Grid.Row="1" Text="{Binding RealtimeFixedRoiTemporal.AngularSummary}" FontSize="10" Margin="0,4,0,0" TextWrapping="Wrap" />
-                                                <TextBlock Grid.Row="2" Text="蓝=负变化 · 白=基线 · 橙=正变化 · 固定 z∈[-5,+5]" FontSize="10" Foreground="{StaticResource Text3Brush}" />
+                                                <TextBlock Grid.Row="2" Text="{x:Static vm:FixedRoiTemporalVisualization.AngularLegend}" FontSize="10" TextWrapping="Wrap" Foreground="{StaticResource Text3Brush}" />
                                             </Grid>
                                         </TabItem>
                                     </TabControl>
+                                    <ContentPresenter Content="{Binding VisualizationWorkspace.RealtimeRoiObservation}"
+                                                      Visibility="{Binding RoiCustomControlsVisibility}" />
+                                    <ContentPresenter Content="{Binding RealtimeFixedRoiTemporal.Observation}"
+                                                      Visibility="{Binding RoiFixedGridVisibility}" />
                                     <TextBlock Text="{Binding RealtimeFixedRoiTemporal.MetricsSummary}"
                                                Visibility="{Binding RoiFixedGridVisibility}"
                                                FontSize="10" Margin="0,4,0,0" TextWrapping="Wrap" />
@@ -2169,6 +2248,7 @@
                                                 MinWidth="84" Margin="0,0,8,0" />
                                         <Button x:Name="RealtimeExportRoiCsvButton"
                                                 Content="导出 CSV" Command="{Binding SaveRoiCurveCommand}"
+                                                CommandParameter="realtime"
                                                 Style="{StaticResource PrimaryButton}" MinWidth="84" />
                                     </WrapPanel>
                                     <TextBlock Text="手动开始成像与 ROI" Style="{StaticResource GuideSectionTitle}"
@@ -2672,12 +2752,16 @@
                                                        FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap" />
                                         </StackPanel>
                                         <Grid Grid.Row="3" Margin="0,10,0,0">
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="Auto" />
                                                 <ColumnDefinition Width="12" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-                                            <StackPanel Grid.Column="0" Width="210">
+                                            <StackPanel Grid.RowSpan="2" Grid.Column="0" Width="210">
                                                 <ComboBox ItemsSource="{Binding RoiModeOptions}"
                                                           DisplayMemberPath="Label"
                                                           SelectedValuePath="Value"
@@ -2729,10 +2813,11 @@
                                                     <Button Content="计算 ROI" Command="{Binding CalculateReplayRoiCommand}"
                                                             Style="{StaticResource PrimaryButton}" MinWidth="82" Margin="0,0,8,0" />
                                                     <Button Content="导出 CSV" Command="{Binding SaveRoiCurveCommand}"
+                                                            CommandParameter="replay"
                                                             MinWidth="82" />
                                                 </WrapPanel>
                                             </StackPanel>
-                                            <Border Grid.Column="2" Background="{StaticResource SunkenBrush}"
+                                            <Border Grid.Column="2" Background="{StaticResource SunkenBrush}" Visibility="{Binding RoiCustomControlsVisibility}"
                                                     BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1"
                                                     CornerRadius="8" Padding="8">
                                                 <Grid>
@@ -2772,7 +2857,7 @@
                                                                 <ItemsControl.ItemTemplate>
                                                                     <DataTemplate>
                                                                         <Ellipse Width="{Binding Size}" Height="{Binding Size}"
-                                                                                 Fill="Transparent" Stroke="Transparent"
+                                                                                 Fill="{Binding Fill}" Stroke="Transparent"
                                                                                  StrokeThickness="0" ToolTip="{Binding Tooltip}" />
                                                                     </DataTemplate>
                                                                 </ItemsControl.ItemTemplate>
@@ -2798,6 +2883,10 @@
                                                                ToolTip="{Binding ReplayRoiHoverText}" Margin="0,3,0,0" />
                                                 </Grid>
                                             </Border>
+                                            <ContentPresenter Grid.Row="1" Grid.Column="2" Content="{Binding VisualizationWorkspace.ReplayRoiObservation}"
+                                                              Visibility="{Binding RoiCustomControlsVisibility}" />
+                                            <ContentPresenter Grid.Row="1" Grid.Column="2" Content="{Binding ReplayFixedRoiTemporal.Observation}"
+                                                              Visibility="{Binding RoiFixedGridVisibility}" />
                                             <TabControl Grid.Column="2" Visibility="{Binding RoiFixedGridVisibility}" Height="208">
                                                 <TabItem Header="局部曲线">
                                                     <Grid Margin="6">
@@ -2831,7 +2920,7 @@
                                                 </TabItem>
                                                 <TabItem Header="径向热图">
                                                     <Grid Margin="6">
-                                                        <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                                        <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
                                                         <Grid>
                                                             <Grid.ColumnDefinitions><ColumnDefinition Width="28" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
                                                             <Grid Grid.Column="0"><TextBlock Text="R5" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Top" /><TextBlock Text="R1" FontFamily="{DynamicResource FigureFont}" FontSize="10" VerticalAlignment="Bottom" /></Grid>
@@ -2845,7 +2934,8 @@
                                                             <TextBlock Grid.Column="1" Text="z: -5 … 0 … +5" FontSize="10" HorizontalAlignment="Center" />
                                                             <TextBlock Grid.Column="2" Text="{Binding ReplayFixedRoiTemporal.AxisEnd}" FontSize="10" HorizontalAlignment="Right" />
                                                         </Grid>
-                                                        <TextBlock Grid.Row="2" Text="{Binding ReplayFixedRoiTemporal.MetricsSummary}" FontSize="10" Margin="0,3,0,0" TextWrapping="Wrap" />
+                                                        <TextBlock Grid.Row="2" Text="{x:Static vm:FixedRoiTemporalVisualization.QualityLegend}" FontSize="10" Foreground="{StaticResource Text3Brush}" TextWrapping="Wrap" />
+                                                        <TextBlock Grid.Row="3" Text="{Binding ReplayFixedRoiTemporal.MetricsSummary}" FontSize="10" Margin="0,3,0,0" TextWrapping="Wrap" />
                                                     </Grid>
                                                 </TabItem>
                                                 <TabItem Header="周向热图">
@@ -2855,7 +2945,7 @@
                                                             <Image Source="{Binding ReplayFixedRoiTemporal.AngularHeatmap}" Stretch="Fill" RenderOptions.BitmapScalingMode="NearestNeighbor" />
                                                         </Border>
                                                         <TextBlock Grid.Row="1" Text="{Binding ReplayFixedRoiTemporal.AngularSummary}" FontSize="10" Margin="0,4,0,0" />
-                                                        <TextBlock Grid.Row="2" Text="蓝=负变化 · 白=基线 · 橙=正变化 · 固定 z∈[-5,+5]" FontSize="10" Foreground="{StaticResource Text3Brush}" />
+                                                        <TextBlock Grid.Row="2" Text="{x:Static vm:FixedRoiTemporalVisualization.AngularLegend}" FontSize="10" TextWrapping="Wrap" Foreground="{StaticResource Text3Brush}" />
                                                         <TextBlock Grid.Row="3" Text="{Binding ReplayFixedRoiTemporal.MetricsSummary}" FontSize="10" Margin="0,3,0,0" TextWrapping="Wrap" />
                                                     </Grid>
                                                 </TabItem>

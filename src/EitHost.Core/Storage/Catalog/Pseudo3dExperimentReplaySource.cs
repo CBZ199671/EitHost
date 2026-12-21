@@ -1,5 +1,6 @@
 using System.Text.Json;
 using EitHost.Core.Acquisition;
+using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Reconstruction;
 using EitHost.Core.Storage.Hdf5;
 using PureHDF;
@@ -20,7 +21,8 @@ public sealed record Pseudo3dReplayFrame(int Round, Pseudo3dReplayLayer? Lower, 
 public sealed class Pseudo3dExperimentReplaySource
 {
     private readonly DataRootLayout layout;
-    private readonly ExperimentCatalog catalog;
+    private readonly Dictionary<Guid, ExperimentRunConfigRecord?> configs = [];
+    private readonly Dictionary<int, List<DerivedArtifactCatalogRecord>> archives = [];
     private readonly Dictionary<(Guid, int, string), DerivedArtifactCatalogRecord> artifacts = [];
     private readonly GlobalReconstructionMeshStore meshes;
     private readonly Dictionary<string, ReconstructionMeshSnapshot> meshCache = [];
@@ -28,31 +30,36 @@ public sealed class Pseudo3dExperimentReplaySource
     public Pseudo3dExperimentReplaySource(DataRootLayout layout, ExperimentCatalog catalog, Guid groupId)
     {
         this.layout = layout;
-        this.catalog = catalog;
         GroupId = groupId;
         Members = catalog.ListPseudo3dMembers().Where(member => member.GroupId == groupId).OrderBy(member => member.Slot).ToArray();
         if (Members.Count == 0) throw new InvalidDataException("伪三维组成员不存在。");
         var blocks = new Dictionary<int, Dictionary<int, ProcessingBlockCatalogRecord>>();
-        var archives = new Dictionary<int, DerivedArtifactCatalogRecord>();
         foreach (var member in Members)
         {
             var run = catalog.GetRun(member.RunId) ?? throw new InvalidDataException("伪三维成员实验不存在。");
-            if (run.Status == ExperimentCatalog.RecordingStatus)
-                throw new InvalidOperationException("伪三维组仍在采集，请停止两套设备后回放。");
+            if (run.Status is not (ExperimentCatalog.CompletedStatus or ExperimentCatalog.InterruptedStatus or ExperimentCatalog.FailedStatus))
+                throw new InvalidOperationException("伪三维组尚未结束，请停止两套设备后回放。");
+            configs[member.RunId] = catalog.GetRunConfig(member.RunId);
             blocks[member.Slot] = catalog.ListProcessingBlocks(member.RunId).ToDictionary(block => block.BlockNumber);
             foreach (var artifact in catalog.ListDerivedArtifacts(member.RunId))
             {
                 if (artifact.Kind.StartsWith("pseudo3d:", StringComparison.Ordinal))
                 {
-                    if (member.Slot != 0 || !archives.TryAdd(artifact.BlockNumber, artifact))
-                        throw new InvalidDataException("同轮伪三维归档身份重复或层序错误。");
+                    // Changing height/layer count can compose the same acquired pair again.
+                    // Keep every candidate until its HDF5 identity is checked on seek.
+                    if (!archives.TryGetValue(artifact.BlockNumber, out var versions))
+                        archives.Add(artifact.BlockNumber, versions = []);
+                    versions.Add(artifact);
                 }
                 else artifacts[(member.RunId, artifact.BlockNumber, artifact.Kind)] = artifact;
             }
         }
-        Rounds = blocks.Values.SelectMany(map => map.Keys).Union(archives.Keys).Distinct().Order()
+        foreach (var versions in archives.Values)
+            versions.Sort((a, b) => a.CreatedAt != b.CreatedAt
+                ? b.CreatedAt.CompareTo(a.CreatedAt) : string.CompareOrdinal(b.Kind, a.Kind));
+        Rounds = blocks.Values.SelectMany(map => map.Keys).Union(archives.Keys).Order()
             .Select(round => new Pseudo3dReplayRound(round, blocks.GetValueOrDefault(0)?.GetValueOrDefault(round),
-                blocks.GetValueOrDefault(1)?.GetValueOrDefault(round), archives.GetValueOrDefault(round))).ToArray();
+                blocks.GetValueOrDefault(1)?.GetValueOrDefault(round), archives.GetValueOrDefault(round)?[0])).ToArray();
         meshes = new GlobalReconstructionMeshStore(layout, new DerivedArtifactHdf5Writer());
     }
 
@@ -70,27 +77,53 @@ public sealed class Pseudo3dExperimentReplaySource
         var upper = ReadLayer(1, round.Upper, token);
         Pseudo3dArchivedFrame? volume = null;
         var status = "本轮未保存三维结果（参考准备、无合格配对或三维处理未完成）。";
-        if (round.Archive is { } artifact)
+        if (archives.TryGetValue(round.Round, out var candidates))
         {
-            try
+            string? failure = null;
+            foreach (var artifact in candidates)
             {
                 token.ThrowIfCancellationRequested();
-                var saved = new Pseudo3dArchiveStore().Read(layout.ResolveArtifactPath(artifact.ArtifactPath), artifact.DatasetPath);
-                if (lower?.Stamp is null || upper?.Stamp is null ||
-                    saved.Metadata.Lower.RunId != lower.Member.RunId || saved.Metadata.Upper.RunId != upper.Member.RunId ||
-                    saved.Metadata.Lower.BlockNumber != round.Round || saved.Metadata.Upper.BlockNumber != round.Round ||
-                    saved.Metadata.Lower.TimeDivision?.SessionId != GroupId || saved.Metadata.Upper.TimeDivision?.SessionId != GroupId ||
-                    saved.Metadata.Lower.AcquiredAt != lower.Stamp.SampleMidpoint || saved.Metadata.Upper.AcquiredAt != upper.Stamp.SampleMidpoint)
-                    throw new InvalidDataException("三维归档与所选组/轮次/双层身份不一致。");
-                volume = saved;
-                status = string.IsNullOrEmpty(saved.Metadata.Warning) ? "已加载采集时保存的三维结果。" : saved.Metadata.Warning;
+                try
+                {
+                    if (artifact.ExperimentRunId != lower?.Member.RunId ||
+                        artifact.DatasetPath != "/pairs/" + artifact.Kind["pseudo3d:".Length..] + "/pseudo3d")
+                        throw new InvalidDataException("三维归档与所选组/轮次/双层身份不一致。");
+                    var saved = new Pseudo3dArchiveStore().Read(layout.ResolveArtifactPath(artifact.ArtifactPath), artifact.DatasetPath, token);
+                    if (!Matches(saved.Metadata.Lower, lower, round.Lower) || !Matches(saved.Metadata.Upper, upper, round.Upper))
+                        throw new InvalidDataException("三维归档与所选组/轮次/双层身份不一致。");
+                    volume = saved;
+                    status = string.IsNullOrEmpty(saved.Metadata.Warning) ? "已加载采集时保存的三维结果。" : saved.Metadata.Warning;
+                    if (failure is not null) status = "较新存档不可用，已载入同轮较早的有效存档。" + status;
+                    break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    failure ??= ex.Message;
+                }
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                status = $"三维结果不可用：{ex.Message}";
-            }
+            if (volume is null) status = $"三维结果不可用：{failure}";
         }
         return new(round.Round, lower, upper, volume, status);
+    }
+
+    private static bool Matches(Pseudo3dArchiveSource saved, Pseudo3dReplayLayer? layer, ProcessingBlockCatalogRecord? block) =>
+        layer?.Stamp is { } stamp && block is not null && saved.TimeDivision is { } archived &&
+        saved.RunId == layer.Member.RunId && saved.BlockNumber == block.BlockNumber &&
+        saved.StartSampleIndex == block.SourceStartSampleIndex && saved.EndSampleIndex == block.SourceEndSampleIndex &&
+        archived.SessionId == stamp.SessionId && archived.Slot == stamp.Slot && archived.Round == stamp.Round &&
+        archived.Profile == stamp.Profile && archived.FrequencyTuningWord == stamp.FrequencyTuningWord &&
+        archived.Qualified == stamp.Qualified && archived.CaptureStartedAt == stamp.CaptureStartedAt &&
+        archived.TimingUncertaintyMilliseconds == stamp.TimingUncertaintyMilliseconds &&
+        saved.AcquiredAt == stamp.SampleMidpoint &&
+        (layer.Reconstruction is null || layer.ReferenceEpoch is null || layer.ReferenceEpoch == saved.ReferenceEpoch);
+
+    private static void ValidateBlockIdentity(NativeFile file, string root, ProcessingBlockCatalogRecord block)
+    {
+        if (Guid.Parse(file.Dataset(root + "/metadata/run/experiment_run_id").Read<string>()) != block.ExperimentRunId ||
+            file.Dataset(root + "/metadata/run/block_number").Read<int>() != block.BlockNumber ||
+            file.Dataset(root + "/metadata/run/source_start_sample_index").Read<long>() != block.SourceStartSampleIndex ||
+            file.Dataset(root + "/metadata/run/source_end_sample_index").Read<long>() != block.SourceEndSampleIndex)
+            throw new InvalidDataException("采集块身份或样本范围不匹配。");
     }
 
     private Pseudo3dReplayLayer? ReadLayer(int slot, ProcessingBlockCatalogRecord? block, CancellationToken token)
@@ -105,26 +138,45 @@ public sealed class Pseudo3dExperimentReplaySource
             token.ThrowIfCancellationRequested();
             if (!artifacts.TryGetValue((member.RunId, block.BlockNumber, "demod"), out var artifact))
                 return new(member, null, [], null, null, $"本轮解调未完成：{block.DemodStatus}");
-            using var file = Hdf5FileAccess.OpenReadWithRetry(layout.ResolveArtifactPath(artifact.ArtifactPath));
+            using var file = Hdf5FileAccess.OpenReplayShardWithRetry(layout.ResolveArtifactPath(artifact.ArtifactPath), token);
             var root = DataRootLayout.GetDerivedBlockRoot(block.BlockNumber);
-            if (Guid.Parse(file.Dataset(root + "/metadata/run/experiment_run_id").Read<string>()) != member.RunId ||
-                file.Dataset(root + "/metadata/run/block_number").Read<int>() != block.BlockNumber ||
-                file.Dataset(root + "/metadata/run/source_start_sample_index").Read<long>() != block.SourceStartSampleIndex ||
-                file.Dataset(root + "/metadata/run/source_end_sample_index").Read<long>() != block.SourceEndSampleIndex)
-                throw new InvalidDataException("采集块身份或样本范围不匹配。");
+            ValidateBlockIdentity(file, root, block);
+            if (file.Dataset(root + "/metadata/stages/demod/complete").Read<int>() != 1)
+                throw new InvalidDataException("解调数据尚未完整保存。");
             var stamp = JsonSerializer.Deserialize<Pseudo3dAcquisitionStamp>(file.Dataset(root + "/demod/time_division_json").Read<string>());
             if (stamp is null || stamp.SessionId != GroupId || stamp.Slot != slot || stamp.Round != block.BlockNumber)
                 throw new InvalidDataException("采集组、设备层序或轮次不匹配。");
             validatedStamp = stamp;
-            voltage = file.Dataset(root + "/demod/mean_amplitude_208").Read<double[]>();
+            var flag = file.LinkExists(root + "/demod/measurement_flag")
+                ? file.Dataset(root + "/demod/measurement_flag").Read<string>() : null;
+            var measured = file.Dataset(root + "/demod/mean_amplitude_208").Read<double[]>();
+            if (measured.Length != 208)
+                throw new InvalidDataException("解调电压长度异常。");
+            if (file.LinkExists(root + "/demod/trusted_count_208"))
+            {
+                var counts = file.Dataset(root + "/demod/trusted_count_208").Read<int[]>();
+                measured = file.Dataset(root + "/demod/trusted_amplitude_208").Read<double[]>();
+                if (counts.Length != 208 || measured.Length != 208) throw new InvalidDataException("部分解调数据长度异常。");
+                for (var i = 0; i < counts.Length; i++)
+                    if (counts[i] <= 0) measured[i] = double.NaN;
+            }
+            else if (!measured.All(double.IsFinite) && flag is null)
+                throw new InvalidDataException("解调电压数值异常。");
+            voltage = measured;
             if (!artifacts.TryGetValue((member.RunId, block.BlockNumber, "reconstruction"), out var reconArtifact))
-                return new(member, stamp, voltage, null, null, $"本轮无二维重构：{block.ReconstructionStatus}");
+            {
+                var gap = ReplayMeasurementGap.Flag(block);
+                var reason = gap is null ? block.ReconstructionStatus : ContactImagingPolicy.Describe(gap);
+                var warning = gap == flag ? string.Empty : ContactImagingPolicy.Describe(flag);
+                return new(member, stamp, voltage, null, null, $"{warning} 本轮无二维重构：{reason}".Trim());
+            }
             if (!string.Equals(reconArtifact.ArtifactPath, artifact.ArtifactPath, StringComparison.OrdinalIgnoreCase))
             {
-                using var reconstruction = Hdf5FileAccess.OpenReadWithRetry(layout.ResolveArtifactPath(reconArtifact.ArtifactPath));
-                return ReadReconstruction(reconstruction, root, member, stamp, voltage);
+                using var reconstruction = Hdf5FileAccess.OpenReplayShardWithRetry(layout.ResolveArtifactPath(reconArtifact.ArtifactPath), token);
+                ValidateBlockIdentity(reconstruction, root, block);
+                return ReadReconstruction(reconstruction, root, member, stamp, voltage, flag);
             }
-            return ReadReconstruction(file, root, member, stamp, voltage);
+            return ReadReconstruction(file, root, member, stamp, voltage, flag);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -133,7 +185,7 @@ public sealed class Pseudo3dExperimentReplaySource
     }
 
     private Pseudo3dReplayLayer ReadReconstruction(NativeFile file, string root, Pseudo3dExperimentMember member,
-        Pseudo3dAcquisitionStamp stamp, double[] voltage)
+        Pseudo3dAcquisitionStamp stamp, double[] voltage, string? flag)
     {
         var metadata = JsonSerializer.Deserialize<DerivedReconstructionMetadata>(file.Dataset(root + "/metadata/reconstruction_json").Read<string>())
             ?? throw new InvalidDataException("二维重构元数据缺失。");
@@ -154,12 +206,16 @@ public sealed class Pseudo3dExperimentReplaySource
             metadata.OrderedIndexFingerprint != mesh.MeshIndexMetadata.OrderedIndexFingerprint)
             throw new InvalidDataException("二维重构未完整保存或网格索引与归档不一致。");
         mesh.MeshIndexMetadata.ValidateForResult(mesh.NodeCoords, mesh.CellConnectivity, conductivity.Length, requireCanonical: true);
-        var config = catalog.GetRunConfig(member.RunId);
+        if (!conductivity.All(double.IsFinite))
+            throw new InvalidDataException("二维重构包含无效数值。");
+        var config = configs[member.RunId];
         var result = new RealtimeReconstructionResult((int)stamp.Round, "", conductivity, mesh.NodeCoords, mesh.CellConnectivity,
             stamp.SampleMidpoint, TimeSpan.Zero, OutputPersisted: false,
             ReconstructionScaleStatus: config?.ReconstructionScaleStatus ?? ReconstructionScale.ModelRelative,
             ReconstructionScaleProvenance: config?.ReconstructionScaleProvenance ?? "recorded",
-            MeshIndexMetadata: mesh.MeshIndexMetadata);
-        return new(member, stamp, voltage, result, metadata.ReferenceEpoch, $"已保存二维重构 · 参考 e{metadata.ReferenceEpoch}");
+            MeshIndexMetadata: mesh.MeshIndexMetadata)
+        { TimeDivision = stamp, AcquiredAt = stamp.SampleMidpoint, MeasurementFlag = flag };
+        var warning = flag is null ? "" : $"{ContactImagingPolicy.Describe(flag)} · 仅供观察 · ";
+        return new(member, stamp, voltage, result, metadata.ReferenceEpoch, $"{warning}已保存二维重构 · 参考 e{metadata.ReferenceEpoch}");
     }
 }

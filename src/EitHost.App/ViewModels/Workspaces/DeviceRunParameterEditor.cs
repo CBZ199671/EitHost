@@ -50,6 +50,7 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
     private string realtimeDifferenceOrientation = RealtimeReconstructionRequest.DefaultDifferenceOrientation;
     private string realtimeReferenceScalePolicy = EcdCwrReferenceScalePolicy.PreservePhysicalScale;
     private bool applyingProfile;
+    private DeviceRunParameterEditor? alternateEditor;
 
     internal DeviceRunParameterEditor(
         Func<PairingSummaryItem?> getSelectedPairing,
@@ -57,6 +58,14 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
     {
         this.getSelectedPairing = getSelectedPairing ?? throw new ArgumentNullException(nameof(getSelectedPairing));
         this.setStatus = setStatus ?? throw new ArgumentNullException(nameof(setStatus));
+    }
+
+    private DeviceRunParameterEditor(DeviceRunParameterEditor parent, PairingSummaryItem owner)
+        : this(() => owner, _ => { })
+    {
+        profiles = parent.profiles;
+        Load(owner);
+        PropertyChanged += (_, args) => parent.OnPropertyChanged(args.PropertyName);
     }
 
     internal int DdsDacChannel { get => ddsDacChannel; set => SetEdited(ref ddsDacChannel, value); }
@@ -210,13 +219,11 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
         set
         {
             var normalized = RealtimeStoragePolicy.Normalize(value);
-            if (SetEdited(ref realtimeStorageMode, normalized) &&
-                normalized != RealtimeStoragePolicy.FullRecordValue &&
-                realtimeSaveReconstructionResults)
-            {
+            var clearExchange = normalized != RealtimeStoragePolicy.FullRecordValue && realtimeSaveReconstructionResults;
+            if (clearExchange)
                 realtimeSaveReconstructionResults = false;
-                OnPropertyChanged(nameof(RealtimeSaveReconstructionResults));
-            }
+            SetEdited(ref realtimeStorageMode, normalized);
+            if (clearExchange) OnPropertyChanged(nameof(RealtimeSaveReconstructionResults));
         }
     }
 
@@ -245,6 +252,18 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
         profiles[pairing.Title] = CreateProfile();
     }
 
+    // In time division the display/USB controls may point at the upper device,
+    // but all shared reconstruction and persistence settings belong to the lower
+    // device. Use the same validation and profile store for either editor.
+    internal DeviceRunParameterEditor ForReconstruction(PairingSummaryItem? owner)
+    {
+        if (owner is null || ReferenceEquals(owner, getSelectedPairing())) return this;
+        if (alternateEditor is not null && ReferenceEquals(owner, alternateEditor.getSelectedPairing()))
+            return alternateEditor;
+        _ = Get(owner);
+        return alternateEditor = new DeviceRunParameterEditor(this, owner);
+    }
+
     internal DeviceRunParameterProfile Get(PairingSummaryItem pairing)
     {
         ArgumentNullException.ThrowIfNull(pairing);
@@ -259,6 +278,7 @@ internal sealed class DeviceRunParameterEditor : ObservableObject
 
     internal void Load(PairingSummaryItem pairing)
     {
+        alternateEditor = null;
         var profile = Get(pairing);
         var migratedLegacyOverhead = profile.ExcitationOverheadUs != 0;
         applyingProfile = true;

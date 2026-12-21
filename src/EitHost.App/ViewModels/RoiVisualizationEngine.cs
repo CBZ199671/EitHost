@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Media;
 using EitHost.App.ViewModels.Workspaces;
 using EitHost.Core.Analysis;
+using EitHost.Core.Diagnostics.ElectrodeContact;
 
 namespace EitHost.App.ViewModels;
 
@@ -24,7 +25,12 @@ internal static class RoiVisualizationEngine
         LowConfidenceThreshold: RealtimeLowImageQualityThreshold);
     private static readonly EcdCwrRealtimeRoiTrendFilter RealtimeRoiTrendFilter = new();
     private static readonly EcdCwrRealtimeRoiTrendOptions RealtimeRoiTrendOptions = new(
-        TrustedQualityThreshold: RealtimeLowImageQualityThreshold);
+        TrustedQualityThreshold: RealtimeLowImageQualityThreshold, PreserveNoiseBaseline: true);
+
+    internal static int NoiseWarmupSampleCount => RealtimeRoiTrendOptions.NoiseWarmupSampleCount;
+    internal static bool CanWarmUpNoiseModel(FixedRoiTemporalSample sample) =>
+        sample.TrustedNeutral && sample.MeasurementFlag is null &&
+        sample.QualityWeight >= RealtimeRoiTrendOptions.TrustedQualityThreshold;
 
     internal static RoiSelectionSnapshot CaptureSelection(VisualizationWorkspaceViewModel workspace)
     {
@@ -52,7 +58,8 @@ internal static class RoiVisualizationEngine
         FixedRoiGrid grid,
         string setLabel,
         IReadOnlyList<FixedRoiTemporalSample> samples,
-        RoiSelectionSnapshot roi)
+        RoiSelectionSnapshot roi,
+        bool applyRealtimeFiltering = false)
     {
         ArgumentNullException.ThrowIfNull(grid);
         var fixedCell = roi.FixedCell ?? throw new InvalidOperationException("固定 ROI 单元缺失。");
@@ -60,13 +67,20 @@ internal static class RoiVisualizationEngine
         var series = new List<RoiCurvePoint>(samples.Count);
         foreach (var sample in samples)
         {
+            if (ContactImagingPolicy.IsGap(sample.MeasurementFlag))
+            {
+                if (series.Count != 0)
+                    series.Add(MissingPoint(series[^1], sample.FrameIndex, sample.BlockNumber, sample.CapturedAt,
+                        sample.MeasurementFlag!));
+                continue;
+            }
             var mean = sample.MeanConductivity[cellIndex];
             var measurement = new RoiConductivityMeasurement(
                 mean,
                 sample.SelectedMeshCellCounts[cellIndex],
                 sample.AreaWeights[cellIndex],
-                mean,
-                mean);
+                sample.MinConductivity?[cellIndex] ?? mean,
+                sample.MaxConductivity?[cellIndex] ?? mean);
             var point = CreateRoiCurvePointFromMeasurement(
                 setLabel,
                 sample.FrameIndex,
@@ -76,14 +90,24 @@ internal static class RoiVisualizationEngine
                 sample.ReferenceEpoch,
                 sample.ReferenceLockKind,
                 measurement,
-                roi);
+                roi,
+                sample.TrustedNeutral ? RoiValueSource.TrustedNeutral : RoiValueSource.InverseReconstruction);
             if (point is not null)
             {
-                series.Add(point);
+                series.Add(point with { MeasurementFlag = sample.MeasurementFlag });
+                if (applyRealtimeFiltering) ApplyRealtimeRoiFilteringUnsafe(series);
             }
         }
 
         return series;
+    }
+
+    internal static void MarkTrustedNeutralPoints(List<RoiCurvePoint> series, IReadOnlySet<int> blocks)
+    {
+        if (blocks.Count == 0) return;
+        for (var i = 0; i < series.Count; i++)
+            if (blocks.Contains(series[i].BlockNumber))
+                series[i] = series[i] with { ValueSource = RoiValueSource.TrustedNeutral };
     }
 
     internal static IReadOnlyList<FixedRoiTemporalAnalysis> AnalyzeFixedRoiEpochSegments(
@@ -98,11 +122,20 @@ internal static class RoiVisualizationEngine
 
     internal static FixedRoiTemporalAnalysis AnalyzeLatestFixedRoiEpoch(
         FixedRoiGrid grid,
-        IReadOnlyList<FixedRoiTemporalSample> samples)
+        IReadOnlyList<FixedRoiTemporalSample> samples,
+        FixedRoiTemporalAnalyzer.RollingWindow? window = null)
     {
         ArgumentNullException.ThrowIfNull(grid);
-        var segments = SegmentFixedRoiSamplesByReferenceEpoch(samples);
-        return FixedRoiTemporalAnalyzer.Analyze(grid, segments.Count == 0 ? [] : segments[^1]);
+        ArgumentNullException.ThrowIfNull(samples);
+        var start = Math.Max(0, samples.Count - 1);
+        while (start > 0 && samples[start - 1].ReferenceEpoch == samples[start].ReferenceEpoch &&
+            samples[start - 1].ReferenceLockKind == samples[start].ReferenceLockKind) start--;
+
+        IReadOnlyList<FixedRoiTemporalSample> latest = start == 0 ? samples
+            : samples is FixedRoiTemporalSample[] source
+                ? new ArraySegment<FixedRoiTemporalSample>(source, start, source.Length - start)
+                : samples.Skip(start).ToArray();
+        return window is null ? FixedRoiTemporalAnalyzer.Analyze(grid, latest) : window.Analyze(grid, latest);
     }
 
     internal static IReadOnlyList<IReadOnlyList<FixedRoiTemporalSample>> SegmentFixedRoiSamplesByReferenceEpoch(
@@ -255,25 +288,65 @@ internal static class RoiVisualizationEngine
             : null;
     }
 
-    internal static void ApplyRealtimeRoiFilteringUnsafe(List<RoiCurvePoint> series)
+    internal static RoiCurvePoint MissingPoint(RoiCurvePoint previous, int index, int blockNumber, DateTimeOffset time,
+        string flag = ContactImagingPolicy.Missing) =>
+        previous with
+        {
+            FrameIndex = index, BlockNumber = blockNumber, CapturedAt = time, ValueSource = "unavailable",
+            QualityWeight = 0, SelectedCellCount = 0, AreaWeight = 0,
+            RawMeanConductivity = double.NaN, MeanConductivity = double.NaN, DespikedMeanConductivity = double.NaN,
+            MinConductivity = double.NaN, MaxConductivity = double.NaN, NoiseBandReady = false,
+            FilterState = EcdCwrRoiFilterState.Raw, IsOutsideNoiseBand = false, IsSustainedEvent = false,
+            MeasurementFlag = flag
+        };
+
+    internal static FixedRoiTemporalSample MissingSample(
+        FixedRoiTemporalSample previous, int index, int blockNumber, DateTimeOffset time,
+        string flag = ContactImagingPolicy.Missing)
+    {
+        var count = previous.MeanConductivity.Count;
+        return new FixedRoiTemporalSample(index, blockNumber, time, 0, Enumerable.Repeat(double.NaN, count).ToArray(),
+            new double[count], new int[count], previous.ReferenceEpoch, previous.ReferenceLockKind, flag);
+    }
+
+    internal static void ApplyRealtimeRoiFilteringUnsafe(List<RoiCurvePoint> series, RoiCurvePoint? anchor = null)
     {
         if (series.Count == 0)
         {
             return;
         }
 
-        var currentEpochStart = FindCurrentRoiEpochStart(series);
-        var analysisStart = Math.Max(currentEpochStart, series.Count - RoiDespikingAnalysisWindow);
-        var analysisSamples = series
-            .Skip(analysisStart)
-            .Select(point => new EcdCwrRoiCurveSample(
-                point.RawMeanConductivity,
-                point.QualityWeight,
-                point.ValueSource == RoiValueSource.TrustedNeutral))
-            .ToArray();
-        var priorNoisePoint = series
-            .Skip(currentEpochStart)
-            .LastOrDefault(point => point.NoiseBandReady);
+        // A flagged result remains available at its original time with its raw
+        // value. Never let it decide a pending spike or rewrite an earlier trend.
+        if (series[^1].MeasurementFlag is not null) return;
+        var latest = series[^1];
+        // Once the baseline is established, a run of explicitly trusted
+        // neutral evidence cannot change a pending decision outside its lag.
+        if (latest.ValueSource == RoiValueSource.TrustedNeutral &&
+            CanReuseNeutralNoiseBand(series, latest))
+        {
+            var prior = series[^2];
+            series[^1] = latest with
+            {
+                NoiseBandReady = true, NoiseCenter = prior.NoiseCenter, NoiseSigma = prior.NoiseSigma,
+                NoiseSampleCount = prior.NoiseSampleCount, NoiseSigmaMultiplier = prior.NoiseSigmaMultiplier
+            };
+            return;
+        }
+        RoiCurvePoint? priorNoisePoint = null;
+        for (var index = series.Count - 1; index >= 0; index--)
+        {
+            var point = series[index];
+            if (point.RoiSelection.Revision != latest.RoiSelection.Revision ||
+                !IsSameRoiReferenceEpoch(point, latest)) break;
+            if (!point.NoiseBandReady || point.MeasurementFlag is not null) continue;
+            priorNoisePoint = point;
+            break;
+        }
+        if (priorNoisePoint is null && anchor is { NoiseBandReady: true, MeasurementFlag: null } &&
+            anchor.RoiSelection.Revision == series[^1].RoiSelection.Revision &&
+            IsSameRoiReferenceEpoch(anchor, series[^1]))
+            priorNoisePoint = anchor;
         var priorNoiseModel = priorNoisePoint is null
             ? null
             : new EcdCwrRoiNoiseModel(
@@ -282,19 +355,20 @@ internal static class RoiVisualizationEngine
                 priorNoisePoint.NoiseSigmaMultiplier,
                 priorNoisePoint.NoiseSampleCount,
                 EcdCwrRealtimeRoiTrendFilter.PolicyVersion);
-        priorNoiseModel ??= RealtimeRoiTrendFilter.TryCreateNoiseModel(
-            series
-                .Skip(currentEpochStart)
-                .Select(point => new EcdCwrRoiCurveSample(
-                    point.RawMeanConductivity,
-                    point.QualityWeight,
-                    point.ValueSource == RoiValueSource.TrustedNeutral))
-                .ToArray(),
-            series
-                .Skip(currentEpochStart)
-                .Select(point => point.DespikedMeanConductivity)
-                .ToArray(),
-            RealtimeRoiTrendOptions);
+        var segmentStart = series.Count - 1;
+        var lowerBound = priorNoiseModel is null ? 0 : Math.Max(0, series.Count - RoiDespikingAnalysisWindow);
+        while (segmentStart > lowerBound && series[segmentStart - 1].MeasurementFlag is null &&
+               CanConnectSamples(series[segmentStart - 1], series[segmentStart]))
+            segmentStart--;
+        priorNoiseModel ??= TryWarmUpNoiseModel(series, segmentStart);
+        var analysisStart = Math.Max(segmentStart, series.Count - RoiDespikingAnalysisWindow);
+        var analysisSamples = new EcdCwrRoiCurveSample[series.Count - analysisStart];
+        for (var index = analysisStart; index < series.Count; index++)
+        {
+            var point = series[index];
+            analysisSamples[index - analysisStart] = new(point.RawMeanConductivity, point.QualityWeight,
+                point.ValueSource == RoiValueSource.TrustedNeutral);
+        }
         var filtered = RealtimeRoiDespiker.Analyze(
             analysisSamples,
             RealtimeRoiDespikingOptions,
@@ -305,7 +379,7 @@ internal static class RoiVisualizationEngine
             priorNoiseModel,
             RealtimeRoiTrendOptions);
         var firstMutableIndex = Math.Max(
-            currentEpochStart,
+            segmentStart,
             series.Count - RealtimeRoiDespikingOptions.MaximumDecisionLag - 1);
         for (var index = firstMutableIndex; index < series.Count; index++)
         {
@@ -313,6 +387,18 @@ internal static class RoiVisualizationEngine
             var decision = filtered[localIndex];
             var trendPoint = trend.Points[localIndex];
             var noiseModel = trend.NoiseModel;
+            if (analysisSamples[localIndex].IsNoiseBaselineEligible)
+            {
+                // Only the newly established noise metadata may be attached.
+                // Real inversions on either side cannot repair a neutral point.
+                if (noiseModel is not null && !series[index].NoiseBandReady)
+                    series[index] = series[index] with
+                    {
+                        NoiseBandReady = true, NoiseCenter = noiseModel.Center, NoiseSigma = noiseModel.Sigma,
+                        NoiseSampleCount = noiseModel.SampleCount, NoiseSigmaMultiplier = noiseModel.SigmaMultiplier
+                    };
+                continue;
+            }
             series[index] = series[index] with
             {
                 MeanConductivity = trendPoint.TrendMeanConductivity,
@@ -330,6 +416,48 @@ internal static class RoiVisualizationEngine
                 IsSustainedEvent = trendPoint.IsSustainedEvent,
             };
         }
+    }
+
+    private static bool CanReuseNeutralNoiseBand(List<RoiCurvePoint> series, RoiCurvePoint latest)
+    {
+        var first = series.Count - 1 - RealtimeRoiDespikingOptions.MaximumDecisionLag;
+        if (first < 0 || !series[^2].NoiseBandReady) return false;
+        for (var i = first; i < series.Count - 1; i++)
+        {
+            var point = series[i];
+            if (point.ValueSource != RoiValueSource.TrustedNeutral || point.MeasurementFlag is not null ||
+                point.RawMeanConductivity != latest.RawMeanConductivity || !CanConnectSamples(point, series[i + 1]))
+                return false;
+        }
+        return true;
+    }
+
+    private static EcdCwrRoiNoiseModel? TryWarmUpNoiseModel(List<RoiCurvePoint> points, int first)
+    {
+        // Do not materialize the entire rolling history on every frame when
+        // an experiment has not yet supplied enough trusted neutral samples.
+        var required = RealtimeRoiTrendOptions.NoiseWarmupSampleCount;
+        if (points.Count - first < required) return null;
+        Span<int> indexes = required <= 128 ? stackalloc int[required] : new int[required];
+        var count = 0;
+        for (var i = first; i < points.Count && count < required; i++)
+        {
+            var point = points[i];
+            if (point.ValueSource == RoiValueSource.TrustedNeutral &&
+                point.QualityWeight >= RealtimeRoiTrendOptions.TrustedQualityThreshold)
+                indexes[count++] = i;
+        }
+        if (count < required) return null;
+
+        var eligible = new EcdCwrRoiCurveSample[count];
+        var despiked = new double[count];
+        for (var i = 0; i < count; i++)
+        {
+            var point = points[indexes[i]];
+            eligible[i] = new(point.RawMeanConductivity, point.QualityWeight);
+            despiked[i] = point.DespikedMeanConductivity;
+        }
+        return RealtimeRoiTrendFilter.TryCreateNoiseModel(eligible, despiked, RealtimeRoiTrendOptions);
     }
 
     internal static Geometry? CreateRoiSeriesGeometry(IReadOnlyList<RoiCurvePoint> points)
@@ -361,49 +489,69 @@ internal static class RoiVisualizationEngine
             return new RoiCurveChart(null, null, null, [], string.Empty, string.Empty, string.Empty, 0);
         }
 
-        var values = points.Select(point => point.MeanConductivity).ToArray();
-        var rawValues = points.Select(point => point.RawMeanConductivity).ToArray();
-        var noisePoint = points.LastOrDefault(point => point.NoiseBandReady);
-        var range = noisePoint is null
-            ? FindFiniteRange(values)
-            : FindFiniteRange(
-                values,
-                [
-                    noisePoint.NoiseCenter - (RoiNoiseDisplayHalfRangeSigma * noisePoint.NoiseSigma),
-                    noisePoint.NoiseCenter + (RoiNoiseDisplayHalfRangeSigma * noisePoint.NoiseSigma),
-                ]);
+        // Keep the established axis readable, even for a very large contact spike.
+        var values = points.Where(p => p.MeasurementFlag is null).Select(p => p.MeanConductivity).ToArray();
+        if (values.Length == 0) values = points.Select(p => p.RawMeanConductivity).ToArray();
+        var bands = new List<(int Start, int End, RoiCurvePoint Model)>();
+        var limits = new List<double>();
+        var start = 0;
+        RoiCurvePoint? model = null;
+        for (var i = 0; i < points.Count; i++)
+        {
+            if (points[i] is { MeasurementFlag: null, NoiseBandReady: true }) model = points[i];
+            if (i + 1 < points.Count && points[i].MeasurementFlag is null &&
+                points[i + 1].MeasurementFlag is null && CanConnectSamples(points[i], points[i + 1])) continue;
+            if (model is not null && i > start)
+            {
+                bands.Add((start, i, model));
+                limits.Add(model.NoiseCenter - RoiNoiseDisplayHalfRangeSigma * model.NoiseSigma);
+                limits.Add(model.NoiseCenter + RoiNoiseDisplayHalfRangeSigma * model.NoiseSigma);
+            }
+            model = null;
+            start = i + 1;
+        }
+        var range = FindFiniteRange(values, limits);
         var geometry = CreateRoiEpochSegmentedGeometry(
             points,
-            static point => point.MeanConductivity,
+            static point => point.MeasurementFlag is null ? point.MeanConductivity : double.NaN,
             range.Min,
             range.Max);
         var rawGeometry = CreateRoiEpochSegmentedGeometry(
             points,
-            static point => point.RawMeanConductivity,
+            static point => point.MeasurementFlag is null ? point.RawMeanConductivity : double.NaN,
             range.Min,
             range.Max);
-        var noiseBandGeometry = noisePoint is null
-            ? null
-            : CreateRoiNoiseBandGeometry(
-                noisePoint.NoiseCenter,
-                noisePoint.NoiseSigma,
-                noisePoint.NoiseSigmaMultiplier,
-                range.Min,
-                range.Max);
-        var markerIndexes = CreateRoiTooltipMarkerIndexes(points.Count);
-        for (var index = 1; index < points.Count; index++)
+        GeometryGroup? noiseBandGeometry = null;
+        foreach (var band in bands)
         {
-            if (!IsSameRoiReferenceEpoch(points[index - 1], points[index]))
+            noiseBandGeometry ??= new GeometryGroup();
+            noiseBandGeometry.Children.Add(CreateRoiNoiseBandGeometry(
+                band.Model.NoiseCenter, band.Model.NoiseSigma, band.Model.NoiseSigmaMultiplier,
+                range.Min, range.Max, RoiCurvePointX(band.Start, points.Count), RoiCurvePointX(band.End, points.Count)));
+        }
+        noiseBandGeometry?.Freeze();
+        var markerIndexes = CreateRoiTooltipMarkerIndexes(points.Count);
+        // A flapping contact must not create an unbounded number of WPF elements.
+        // Give gaps their own tooltip even inside a long continuous warning.
+        for (var index = points.Count - 1; index > 0 && markerIndexes.Count < 2 * RoiCurveMaxTooltipMarkers; index--)
+            if (ContactImagingPolicy.IsGap(points[index].MeasurementFlag)) markerIndexes.Add(index);
+        for (var index = points.Count - 1; index > 0 && markerIndexes.Count < 2 * RoiCurveMaxTooltipMarkers; index--)
+        {
+            if (!IsSameRoiReferenceEpoch(points[index - 1], points[index]) ||
+                points[index - 1].MeasurementFlag != points[index].MeasurementFlag)
             {
                 markerIndexes.Add(index);
+                if (points[index - 1].MeasurementFlag is not null && markerIndexes.Count < 2 * RoiCurveMaxTooltipMarkers)
+                    markerIndexes.Add(index - 1);
             }
         }
         var markers = new List<RoiCurveMarker>(markerIndexes.Count);
         var yScale = (RealtimePreviewCanvasHeight - (2.0 * RealtimePreviewCanvasPadding)) / (range.Max - range.Min);
-        for (var index = 0; index < points.Count; index++)
+        foreach (var index in markerIndexes.Order())
         {
             var point = points[index];
-            if (!double.IsFinite(point.MeanConductivity))
+            var missing = ContactImagingPolicy.IsGap(point.MeasurementFlag);
+            if (!missing && !double.IsFinite(point.MeanConductivity))
             {
                 continue;
             }
@@ -411,18 +559,15 @@ internal static class RoiVisualizationEngine
             var x = RoiCurvePointX(index, points.Count);
             var y = RealtimePreviewCanvasHeight
                 - RealtimePreviewCanvasPadding
-                - ((point.MeanConductivity - range.Min) * yScale);
+                - (missing ? 0 : (point.MeanConductivity - range.Min) * yScale);
             y = Math.Clamp(y, RealtimePreviewCanvasPadding, RealtimePreviewCanvasHeight - RealtimePreviewCanvasPadding);
-            if (markerIndexes.Contains(index))
-            {
-                markers.Add(new RoiCurveMarker(
-                    x - (RoiCurveMarkerDiameter / 2.0),
-                    y - (RoiCurveMarkerDiameter / 2.0),
-                    RoiCurveMarkerDiameter,
-                    FormatRoiTooltip(
-                        point,
-                        index > 0 && !IsSameRoiReferenceEpoch(points[index - 1], point))));
-            }
+            var diameter = point.MeasurementFlag is null ? RoiCurveMarkerDiameter : 6.0;
+            markers.Add(new RoiCurveMarker(
+                x - (diameter / 2.0),
+                y - (diameter / 2.0),
+                diameter,
+                FormatRoiTooltip(point, index > 0 && !IsSameRoiReferenceEpoch(points[index - 1], point)),
+                point.MeasurementFlag is not null) { Missing = missing });
         }
 
         var middle = points.Count / 2;
@@ -436,7 +581,10 @@ internal static class RoiVisualizationEngine
             FormatRoiAxisTime(points[0].CapturedAt),
             FormatRoiAxisTime(points[middle].CapturedAt),
             FormatRoiAxisTime(points[^1].CapturedAt),
-            epochSegmentCount);
+            epochSegmentCount,
+            RoiObservationTrace.Create(points, static p => p.MeasurementFlag, static p => p.RawMeanConductivity,
+                CanConnectSamples,
+                RealtimePreviewCanvasPadding));
     }
 
     internal static Geometry? CreateRoiEpochSegmentedGeometry(
@@ -463,54 +611,45 @@ internal static class RoiVisualizationEngine
         var geometry = new StreamGeometry();
         using (var context = geometry.Open())
         {
-            var segment = new List<Point>();
-            void FlushSegment()
-            {
-                if (segment.Count == 0)
-                {
-                    return;
-                }
-
-                context.BeginFigure(segment[0], isFilled: false, isClosed: false);
-                if (segment.Count > 1)
-                {
-                    context.PolyLineTo(segment.Skip(1).ToArray(), isStroked: true, isSmoothJoin: false);
-                }
-
-                segment.Clear();
-            }
-
+            var hasFigure = false;
             for (var index = 0; index < points.Count; index++)
             {
-                if (index > 0 && !IsSameRoiReferenceEpoch(points[index - 1], points[index]))
-                {
-                    FlushSegment();
-                }
-
                 var value = valueSelector(points[index]);
                 if (!double.IsFinite(value))
                 {
-                    FlushSegment();
+                    hasFigure = false;
                     continue;
                 }
-
                 var x = RealtimePreviewCanvasPadding + (index * xScale);
-                var y = RealtimePreviewCanvasHeight
-                    - RealtimePreviewCanvasPadding
-                    - ((value - min) * yScale);
-                segment.Add(new Point(
-                    x,
-                    Math.Clamp(
-                        y,
-                        RealtimePreviewCanvasPadding,
-                        RealtimePreviewCanvasHeight - RealtimePreviewCanvasPadding)));
+                var y = RealtimePreviewCanvasHeight - RealtimePreviewCanvasPadding - ((value - min) * yScale);
+                var point = new Point(x, Math.Clamp(y, RealtimePreviewCanvasPadding,
+                    RealtimePreviewCanvasHeight - RealtimePreviewCanvasPadding));
+                if (!hasFigure || !CanConnectSamples(points[index - 1], points[index]))
+                {
+                    var isolated = index + 1 == points.Count || !CanConnectSamples(points[index], points[index + 1])
+                        || !double.IsFinite(valueSelector(points[index + 1]));
+                    BeginRoiSegment(context, point, isolated);
+                    hasFigure = true;
+                }
+                else context.LineTo(point, isStroked: true, isSmoothJoin: false);
             }
-
-            FlushSegment();
         }
 
         geometry.Freeze();
         return geometry;
+    }
+
+    internal static void BeginRoiSegment(StreamGeometryContext context, Point point, bool isolated)
+    {
+        // WPF does not stroke a figure with no segments. Give a lone valid
+        // reading a tiny tick at its exact time, without drawing through a gap.
+        if (!isolated)
+        {
+            context.BeginFigure(point, isFilled: false, isClosed: false);
+            return;
+        }
+        context.BeginFigure(new Point(point.X, point.Y - 1), isFilled: false, isClosed: false);
+        context.LineTo(new Point(point.X, point.Y + 1), isStroked: true, isSmoothJoin: false);
     }
 
     internal static bool IsSameRoiReferenceEpoch(RoiCurvePoint left, RoiCurvePoint right)
@@ -519,12 +658,20 @@ internal static class RoiVisualizationEngine
             && string.Equals(left.ReferenceLockKind, right.ReferenceLockKind, StringComparison.Ordinal);
     }
 
-    internal static Geometry CreateRoiNoiseBandGeometry(
+    // The fixed-grid window retains old baseline and event frames when it rolls
+    // over. Their original frame indices distinguish them from adjacent samples.
+    private static bool CanConnectSamples(RoiCurvePoint left, RoiCurvePoint right) =>
+        right.FrameIndex == left.FrameIndex + 1 && IsSameRoiReferenceEpoch(left, right) &&
+        left.RoiSelection.Revision == right.RoiSelection.Revision;
+
+    private static Geometry CreateRoiNoiseBandGeometry(
         double center,
         double sigma,
         double sigmaMultiplier,
         double min,
-        double max)
+        double max,
+        double left,
+        double right)
     {
         var yScale = (RealtimePreviewCanvasHeight - (2.0 * RealtimePreviewCanvasPadding)) / (max - min);
         var upper = center + (sigmaMultiplier * sigma);
@@ -538,9 +685,9 @@ internal static class RoiVisualizationEngine
         top = Math.Clamp(top, RealtimePreviewCanvasPadding, RealtimePreviewCanvasHeight - RealtimePreviewCanvasPadding);
         bottom = Math.Clamp(bottom, RealtimePreviewCanvasPadding, RealtimePreviewCanvasHeight - RealtimePreviewCanvasPadding);
         var geometry = new RectangleGeometry(new Rect(
-            RealtimePreviewCanvasPadding,
+            left,
             Math.Min(top, bottom),
-            RealtimePreviewCanvasWidth - (2.0 * RealtimePreviewCanvasPadding),
+            Math.Max(0, right - left),
             Math.Max(1.0, Math.Abs(bottom - top))));
         if (geometry.CanFreeze)
         {
@@ -597,6 +744,11 @@ internal static class RoiVisualizationEngine
 
     internal static string FormatRoiTooltip(RoiCurvePoint point, bool epochBoundary = false)
     {
+        if (ContactImagingPolicy.IsGap(point.MeasurementFlag))
+            return $"时间 {point.CapturedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff} · block {point.BlockNumber}\n{ContactImagingPolicy.Describe(point.MeasurementFlag)}，曲线在此断开。";
+        if (point.MeasurementFlag is not null)
+            return $"时间 {point.CapturedAt.ToLocalTime():yyyy-MM-dd HH:mm:ss.fff} · block {point.BlockNumber}\n" +
+                $"{ContactImagingPolicy.Describe(point.MeasurementFlag)} · 仅供观察\n原始重构值 {point.RawMeanConductivity:F6} · 不计入趋势与事件分析";
         var noise = point.NoiseBandReady
             ? $"\n基线 {point.NoiseCenter:F6} · 噪声 σ {point.NoiseSigma:F6} · z {(point.MeanConductivity - point.NoiseCenter) / point.NoiseSigma:F2}"
             : "\n噪声带预热中";
@@ -619,7 +771,7 @@ internal static class RoiVisualizationEngine
             return $"{title}：当前 ROI 未选中任何重构单元。";
         }
 
-        var values = series.Select(point => point.MeanConductivity).ToArray();
+        var values = series.Where(p => p.MeasurementFlag is null).Select(point => point.MeanConductivity).ToArray();
         var filterSummary = FormatRoiFilterCountSummary(series);
         var noiseSummary = FormatRoiNoiseSummary(series);
         var epochCount = series
@@ -630,31 +782,49 @@ internal static class RoiVisualizationEngine
         var epochSummary = latest.ReferenceEpoch is { } epoch
             ? $" · 当前 e{epoch}/{latest.ReferenceLockKind} · epoch 分段 {epochCount}"
             : $" · 当前参考未记录/{latest.ReferenceLockKind}";
-        return $"{title}：{series.Count} 帧 · 重构值 {values.Min():F4} ~ {values.Max():F4} · 当前 {values[^1]:F4}{epochSummary}{filterSummary}{noiseSummary}";
+        var range = values.Length == 0 ? "暂无定量点" : $"重构值 {values.Min():F4} ~ {values.Max():F4}";
+        var current = ContactImagingPolicy.IsGap(latest.MeasurementFlag) ? ContactImagingPolicy.Describe(latest.MeasurementFlag) :
+            latest.MeasurementFlag is null ? $"当前 {latest.MeanConductivity:F4}" :
+            $"{ContactImagingPolicy.Describe(latest.MeasurementFlag)} · 原始值 {latest.RawMeanConductivity:F4}";
+        return $"{title}：{series.Count} 帧 · {range} · {current}{epochSummary}{filterSummary}{noiseSummary}";
     }
 
     internal static string FormatRoiFilterCountSummary(IReadOnlyList<RoiCurvePoint> series)
     {
-        var repairedCount = series.Count(point => point.FilterState is
-            EcdCwrRoiFilterState.RepairedIsolated or
-            EcdCwrRoiFilterState.RepairedShortBurst);
-        var pendingCount = series.Count(point => point.FilterState == EcdCwrRoiFilterState.ProvisionalHold);
-        return repairedCount > 0 || pendingCount > 0
-            ? $" · 去尖刺 {repairedCount} · 待确认 {pendingCount}"
-            : string.Empty;
+        int repairedCount = 0, pendingCount = 0, flagged = 0, missing = 0;
+        foreach (var point in series)
+        {
+            if (ContactImagingPolicy.IsGap(point.MeasurementFlag)) missing++;
+            else if (point.MeasurementFlag is not null) flagged++;
+            else if (point.FilterState is EcdCwrRoiFilterState.RepairedIsolated or
+                EcdCwrRoiFilterState.RepairedShortBurst) repairedCount++;
+            else if (point.FilterState == EcdCwrRoiFilterState.ProvisionalHold) pendingCount++;
+        }
+
+        return (flagged > 0 ? $" · 橙点 {flagged} 帧仅供观察" : string.Empty)
+            + (missing > 0 ? $" · 灰点 缺测 {missing} 处" : string.Empty)
+            + (repairedCount > 0 || pendingCount > 0 ? $" · 去尖刺 {repairedCount} · 待确认 {pendingCount}" : string.Empty);
     }
 
     internal static string FormatRoiNoiseSummary(IReadOnlyList<RoiCurvePoint> series)
     {
         var latest = series[^1];
+        if (latest.MeasurementFlag is not null) return string.Empty;
         if (!latest.NoiseBandReady)
         {
             return " · 噪声带预热";
         }
 
-        var currentEpoch = series.Skip(FindCurrentRoiEpochStart(series)).ToArray();
-        var outsideCount = currentEpoch.Count(point => point.NoiseBandReady && point.IsOutsideNoiseBand);
-        var sustainedCount = currentEpoch.Count(point => point.NoiseBandReady && point.IsSustainedEvent);
+        int outsideCount = 0, sustainedCount = 0;
+        for (var i = series.Count - 1; i >= 0; i--)
+        {
+            var point = series[i];
+            if (point.RoiSelection.Revision != latest.RoiSelection.Revision ||
+                !IsSameRoiReferenceEpoch(point, latest)) break;
+            if (!point.NoiseBandReady) continue;
+            if (point.IsOutsideNoiseBand) outsideCount++;
+            if (point.IsSustainedEvent) sustainedCount++;
+        }
         var currentEvent = latest.IsSustainedEvent ? " · 当前持续事件" : string.Empty;
         return $" · 噪声 σ {latest.NoiseSigma:F6} · 基线 ±{latest.NoiseSigmaMultiplier:F0}σ · 带外 {outsideCount} · 持续 {sustainedCount}{currentEvent}";
     }

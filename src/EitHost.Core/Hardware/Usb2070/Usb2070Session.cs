@@ -84,6 +84,16 @@ public sealed class Usb2070Session : IDisposable
         return checked((int)count);
     }
 
+    // A flat snapshot cannot describe a hole in its sample clock. Streaming
+    // callers that persist discontinuities continue to use Read directly.
+    public int ReadContiguous(ushort[] buffer, uint count)
+    {
+        var read = Read(buffer, count);
+        if (LastReadBufferOverflow)
+            throw new InvalidDataException("USB2070 缓冲区溢出，已丢弃本次不连续的读取。");
+        return read;
+    }
+
     public ushort[,] ReadRowsChunked(
         int rowCount,
         int channelCount = Usb2070Constants.RequiredMeasurementChannelCount,
@@ -100,7 +110,7 @@ public sealed class Usb2070Session : IDisposable
         {
             var chunkRows = Math.Min(maxRowsPerRead, rowCount - rowOffset);
             var valueCount = checked(chunkRows * channelCount);
-            var readCount = Read(buffer, checked((uint)valueCount));
+            var readCount = ReadContiguous(buffer, checked((uint)valueCount));
             if (readCount != valueCount)
             {
                 throw new InvalidDataException(

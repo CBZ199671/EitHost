@@ -16,6 +16,12 @@ internal static class RealtimeVisualizationProjection
     private const double CanvasWidth = VisualizationGeometry.DefaultPlotCanvasWidth;
     private const double CanvasHeight = 220.0;
     private const double CanvasPadding = 14.0;
+    private const double LowImageQualityThreshold = 0.65;
+
+    // A trusted neutral frame uses the reference as its target. Its fit score
+    // does not measure confidence in a reconstructed change.
+    internal static bool IsLowConfidence(double? imageQualityScore, bool renderNeutral) =>
+        !renderNeutral && imageQualityScore is < LowImageQualityThreshold;
 
     internal static string FormatImageRange(RealtimeReconstructionResult result)
     {

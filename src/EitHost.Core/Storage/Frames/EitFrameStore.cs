@@ -1859,4 +1859,5 @@ public sealed record ImagingFrameDetail(
     double[]? ImaginaryAdmittivity = null,
     double[]? RawImaginaryAdmittivity = null,
     double[]? NeuralRealContrast = null,
-    double[]? NeuralImaginaryContrast = null);
+    double[]? NeuralImaginaryContrast = null,
+    string? MeasurementFlag = null);

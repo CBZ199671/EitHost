@@ -1,35 +1,55 @@
 # EitHost
 
-<p align="right">
-  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
-</p>
+**[Download the Windows GUI installer](https://github.com/CBZ199671/EitHost/releases/download/v2.0.25-pyeidors.1.5.0/EitHost-2.0.25-PyEIDORS-1.5.0-Windows-x64-Setup.exe)** · [All paired downloads](https://github.com/CBZ199671/EitHost/releases/tag/v2.0.25-pyeidors.1.5.0) · [PyEIDORS CPU setup](https://github.com/CBZ199671/PyEIDORS/releases/download/v1.5.0/PyEIDORS-1.5.0-Windows-x64-CPU-Setup.exe)
 
-<p align="center">
-  <strong>Windows workstation for multi-set Electrical Impedance Tomography acquisition, data management, and real-time reconstruction.</strong>
-</p>
+[简体中文](README.zh-CN.md) · [Release notes](RELEASE.md) · [Install and update](packaging/public/README.md) · [Backend compatibility](docs/PyEIDORS-Compatibility.md)
 
-<p align="center">
-  <a href="https://github.com/CBZ199671/EitHost"><img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows"></a>
-  <a href="https://dotnet.microsoft.com/"><img alt=".NET 10" src="https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet"></a>
-  <a href="https://github.com/CBZ199671/EitHost/blob/main/LICENSE.txt"><img alt="License" src="https://img.shields.io/badge/license-MIT-green"></a>
-  <a href="https://github.com/CBZ199671/PyEIDORS"><img alt="Backend" src="https://img.shields.io/badge/backend-PyEIDORS-0B6FB8"></a>
-</p>
+EitHost is a Windows desktop application for electrical impedance tomography. It connects USB2070 acquisition cards and DDS controllers, stores recordings in HDF5 with an SQLite catalog, and supports real-time imaging, archive replay and export. This 2.0.25 build integrates a selectable PyEIDORS 1.5 backend. Look for **Help → PyEIDORS guide** to identify the paired build.
 
-EitHost is a Windows desktop application for multi-set Electrical Impedance Tomography (EIT) systems. It coordinates USB2070 data acquisition, DDS excitation, device pairing, HDF5/SQLite data management, real-time demodulation, and signal-quality diagnostics. When a compatible backend is available, EitHost connects to PyEIDORS through WSL2 for reconstruction and visualization.
+## Install on Windows
 
-> **Project scope:** EitHost is research and engineering software, not a medical device. Hardware control, synchronization accuracy, and reconstruction results must be independently validated on the target equipment and under the intended experimental conditions.
+1. Download the **Windows x64 Setup** from [EitHost Releases](https://github.com/CBZ199671/EitHost/releases). Run it as the current user. The Start menu entry opens the GUI. Alternatively, extract the complete portable ZIP and open `EitHost.App.exe`. Use a writable local folder.
+2. For physical reconstruction, install [PyEIDORS 1.5.0 Windows CPU](https://github.com/CBZ199671/PyEIDORS/releases/tag/v1.5.0) in a separate directory. Open **Help → PyEIDORS guide → Select backend folder**. Confirm `%LOCALAPPDATA%\Programs\PyEIDORS-1.5` or select the trusted folder with `pyeidors.backend.json`. The selection is saved after a successful self-test.
+3. For a quick hardware-free example, start **PyEIDORS.exe → Reconstruct → View result**. Round 549 includes the measurements and reference fields for both 2D planes and the five-layer pseudo-3D display. The three intermediate layers are interpolated. The separate 3D volume demonstration in the API uses simulated data.
 
-> **Backend release status:** EitHost currently integrates with the unreleased PyEIDORS v2 backend used by our laboratory. We are committed to open-sourcing PyEIDORS v2 after the associated manuscript has been completed. The current public [PyEIDORS repository](https://github.com/CBZ199671/PyEIDORS) represents an earlier public generation and does not include the worker required by this EitHost version.
+The GUI is self-contained for Windows 10/11 x64. Users of the native CPU package need no system Python, WSL or Docker. The optional profile `docker-pyeidors-1.5` uses the image bundle and Docker in Linux containers mode. See the [compatibility table](docs/PyEIDORS-Compatibility.md) before using an older WSL worker or developing another native worker. The optional neural worker uses a separately configured environment and model.
 
-## Highlights
+## Recordings and hardware
 
-- **Multi-set orchestration:** Each EIT set consists of one USB2070 acquisition card and one DDS serial controller. EitHost supports manual pairing, single-set operation, and synchronized multi-set startup.
-- **Real-time acquisition and demodulation:** Acquisition, demodulation, diagnostics, reconstruction, and UI rendering run as decoupled pipeline stages so slower work does not unnecessarily disturb acquisition cadence.
-- **Traceable data lifecycle:** Raw data and derived results are stored in HDF5; experiments and processing state are managed by a SQLite catalog, with CSV export and database replay support.
-- **PyEIDORS integration layer:** EitHost includes a configurable persistent WSL2 worker bridge and manifest/profile routing. The compatible PyEIDORS v2 backend currently used by the laboratory has not yet been publicly released.
-- **Visualization and analysis:** Live boundary voltages, reconstruction images, fixed-ROI temporal analysis, and a display-only pseudo-3D view built by quality-aware anisotropic universal kriging over two independent 2D inverse problems, reported together with a per-node relative variance.
-- **Field operations:** Device discovery, driver preflight, runtime logs, evidence export, and Chinese/English UI localization.
-- **Ready-to-run host package:** A self-contained Windows x64 build is published as a GitHub Release asset and does not require a separate .NET Runtime installation. Real-time reconstruction still requires a compatible PyEIDORS backend.
+Use the [published recordings](https://doi.org/10.17632/jpmshx9kkh.2) for archive work. Keep the experiment catalog with the corresponding recordings and preserve their relative layout. For a different dataset, check the stimulation pattern, frame order, mesh and reference settings before comparing outputs. No hardware is needed to view saved results. Live acquisition requires your vendor driver, port selection and calibration.
+
+Close acquisition before changing runtime or updating. Back up `Data`, any external experiment directory and `%LOCALAPPDATA%\EitHost`. A portable installation and a setup installation should use separate folders. If the solver moves, select it again. If a saved path points to another computer, check the per-user settings and `EITHOST_RECONSTRUCTION_CONFIG`. The shipped example JSON is a WSL template only. The [installation guide](packaging/public/README.md) covers recovery and the portable updater.
+
+## Build from an extracted source ZIP
+
+Open a terminal in the repository root on Windows x64 with the .NET 10 SDK selected by `global.json` (10.0.301 or a compatible later .NET 10 feature band). The first restore requires NuGet access or the corresponding cache. Source compilation requires the SDK. The published GUI already contains the runtime.
+
+```powershell
+dotnet --version
+dotnet build .\EitHost.slnx -c Release
+dotnet test .\tests\EitHost.Tests\EitHost.Tests.csproj
+```
+
+The tests cover backend selection, protocol handling and Unicode HDF5 I/O. Two optional integration checks use real backend installations. Set `EITHOST_TEST_CPU_ROOT` to an installed CPU folder, or `EITHOST_TEST_PYEIDORS15_ROOT` to the separate Windows ZIP with the Docker image and start Docker. Use only trusted workers.
+
+## Package an independent distribution
+
+Start in the source root. Each run needs a fresh output folder. The packaging script stages the self-contained GUI, verifies HDF5 and bundled font rendering, checks the ZIP and retests it after extraction. The optional installer compiler is [Inno Setup 7.1.1](https://jrsoftware.org/inno-setup/downloads) with English and Simplified Chinese messages.
+
+```powershell
+$artifacts = Join-Path $PWD 'dist\gui'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-eithost.ps1 -OutputDirectory $artifacts -ZipOnly
+if ($LASTEXITCODE) { throw 'GUI packaging failed' }
+$zip = (Get-ChildItem -LiteralPath $artifacts -Filter '*.zip' -File).FullName
+$iscc = (Get-Command ISCC.exe).Source
+& .\packaging\setup\build-setup.ps1 -Archive $zip -OutputDirectory $artifacts -Iscc $iscc
+```
+
+Set `$iscc` to the compiler path if it is outside PATH. Setup accepts `/PORTABLE=1` for isolated extraction into a fresh directory without shortcut or uninstall registration. Without `-OutputDirectory` the GUI packager maintains `release\EitHost-Windows-x64` in place. Keep that working installation, local verification logs and all user data out of public assets.
+
+## License
+
+See [LICENSE.txt](LICENSE.txt) for project code and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the vendor DLL, bundled font and runtime components. The USB2070 driver is obtained separately from the vendor. These builds are unsigned.
 
 ## Experiment recordings
 
@@ -64,98 +84,6 @@ locked reference, not as a calibrated absolute reading.
 The first recording is encoded with HEVC (H.265), which many browsers do not play; the
 copy under `media/` opens in a desktop player. The other two are H.264.
 
-## Architecture
-
-```mermaid
-flowchart LR
-    H[USB2070 + DDS hardware] --> A[EitHost WPF]
-    A --> C[EitHost.Core]
-    C --> H5[(HDF5 data)]
-    C --> DB[(SQLite catalog)]
-    C --> B[WSL2 backend bridge]
-    B --> P[Compatible PyEIDORS backend]
-    P --> V[2D / display-only pseudo-3D visualization]
-```
-
-EitHost owns the Windows-side hardware, experiment workflow, and data lifecycle. A compatible PyEIDORS backend owns finite-element forward and inverse solving. A defined backend configuration and data protocol keep both projects independently evolvable.
-
-## PyEIDORS v2 availability and open-source commitment
-
-PyEIDORS v2 is a major next-generation release with substantial new capabilities, architectural improvements, expanded solver workflows, and major enhancements in performance, robustness, and integration with real-time EIT systems.
-
-While the associated research manuscript is being prepared, the PyEIDORS v2 source code, worker implementation, backend manifest, and solver profiles are not yet publicly available. The current public [PyEIDORS repository](https://github.com/CBZ199671/PyEIDORS) corresponds to an earlier public generation and should not be assumed to implement the worker interface required by the current EitHost reconstruction pipeline.
-
-**We are committed to open-sourcing PyEIDORS v2 after the associated manuscript has been completed.** The planned release will include the source code, EitHost-compatible worker implementation, backend manifests and profiles, installation documentation, reproducible examples, and validation materials. This is a temporary publication-timing restriction, not a decision to keep PyEIDORS v2 permanently closed source.
-
-| Component | Public availability |
-|---|---|
-| EitHost acquisition, device management, storage, demodulation, diagnostics, replay, and visualization | Included in this repository |
-| EitHost Windows/WSL2 reconstruction integration layer | Included in this repository |
-| PyEIDORS v2 reconstruction backend used by the laboratory | Not yet public; planned for release after manuscript completion |
-| Complete public end-to-end real-time reconstruction workflow | Not reproducible until the compatible backend is released |
-
-## Quick start
-
-### Run the published Windows x64 build
-
-1. For live acquisition, install the USB2070 Windows driver supplied by the hardware vendor. For archive replay, start at step 2.
-2. Download `EitHost-<version>-Windows-x64.zip`, or the smaller `.7z`, from the [latest release](https://github.com/CBZ199671/EitHost/releases/latest). Running the application does not require cloning this repository.
-3. Extract the whole `EitHost-Windows-x64` folder to a writable, permanent location, then run:
-
-```powershell
-.\EitHost-Windows-x64\EitHost.App.exe
-```
-
-With a completed experiment’s SQLite catalog and HDF5 files, you can browse the experiment, export stored HDF5 data to CSV, and replay saved 2D images and paired pseudo-3D frames without acquisition hardware or PyEIDORS v2. Computing new images from voltage measurements requires the compatible PyEIDORS v2 worker.
-
-Do not run the application from inside the archive, and do not copy only the `.exe`. It requires `HDF.PInvoke.dll`, `HDF.PInvoke.dll.config`, `hdf5.dll`, `hdf5_hl.dll`, and `USB2070.dll` beside it. Startup performs a real HDF5 create/write/close/delete probe before hardware can open. The USB2070 kernel-driver package is not included.
-
-Every archive carries a `SHA256SUMS.txt` covering each packaged file, and every release publishes the archive's own SHA-256. See [`release/EitHost-Windows-x64/README.md`](release/EitHost-Windows-x64/README.md) for package usage and verification instructions.
-
-The copy of `release/EitHost-Windows-x64` in this repository holds the package's supporting files and checksums but not the executable: the self-contained EXE exceeds GitHub's 100 MiB file limit, so it ships as a release asset, and a source build reproduces it.
-
-After changes affecting the application, runtime configuration, or build/package workflow pass relevant checks, run `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-eithost.ps1`. It rebuilds the current source into the single `release/EitHost-Windows-x64` installation while preserving `Data`. The version comes from the application project; dated release directories are no longer created by default. Documentation, comment, and agent-instruction-only changes need only the checks appropriate to their impact. See the [project release policy](packaging/RELEASE-RULES.md).
-
-### Build from source
-
-Building from source requires an x64 edition of a [.NET 10-supported Windows release](https://learn.microsoft.com/en-us/dotnet/core/install/windows)—a supported Windows 11 release, or a supported Windows 10 Enterprise/LTSC release—and [.NET SDK 10.0.301](https://dotnet.microsoft.com/download/dotnet/10.0) or a later 10.0 feature band. The repository's `global.json` does not accept an earlier .NET 10 SDK.
-
-```powershell
-git clone https://github.com/CBZ199671/EitHost.git
-cd EitHost
-dotnet restore .\EitHost.slnx
-dotnet build .\EitHost.slnx --configuration Release --no-restore
-dotnet run --project .\src\EitHost.App\EitHost.App.csproj --configuration Release --no-build
-```
-
-## Configure the PyEIDORS backend
-
-Real-time reconstruction is optional and requires WSL2 plus a compatible PyEIDORS v2 backend. At present, this section applies only to collaborators who already have authorized access to that backend; the public PyEIDORS repository does not include the required worker implementation.
-
-EitHost reads the per-user configuration from `%LOCALAPPDATA%\EitHost\eithost.reconstruction.json`. Create it from the example with:
-
-```powershell
-$configDirectory = Join-Path $env:LOCALAPPDATA 'EitHost'
-$configPath = Join-Path $configDirectory 'eithost.reconstruction.json'
-New-Item -ItemType Directory -Force -Path $configDirectory | Out-Null
-Copy-Item `
-  .\src\EitHost.App\eithost.reconstruction.example.json `
-  $configPath
-notepad $configPath
-```
-
-Set `DistroName`, `BackendRepositoryPath`, and optionally `BackendProfile` for the authorized local backend environment. As an alternative, set `EITHOST_RECONSTRUCTION_CONFIG` to the absolute path of another configuration file before launching EitHost.
-
-## Repository layout
-
-| Path | Contents |
-|---|---|
-| `src/EitHost.App` | .NET 10 / WPF desktop application, workspace ViewModels, and real-time visualization |
-| `src/EitHost.Core` | Acquisition, hardware protocols, demodulation, diagnostics, storage, synchronization, and reconstruction bridge |
-| `scripts` | USB2070 driver-installation and elevated-launch helpers |
-| `release/EitHost-Windows-x64` | Windows x64 package payload, checksums, and package notes; the self-contained EXE ships as a release asset |
-| `media` | Experiment recordings shown on this page, with the setup for each run |
-
 ## Affiliation, Laboratory, and Funding
 
 | Item | Details |
@@ -168,9 +96,3 @@ Set `DistroName`, `BackendRepositoryPath`, and optionally `BackendProfile` for t
 455 Lab focuses on plant electrophysiological phenotyping, crop root phenotyping, and crop water-status monitoring. EitHost and PyEIDORS support real-time, in-situ, non-destructive EIT experiments in this research context.
 
 This work was supported by the National Natural Science Foundation of China (Grant No. 62271488).
-
-## License
-
-Original EitHost source code is released under the [MIT License](LICENSE.txt). Vendor runtimes, self-contained .NET components, and NuGet dependencies retain their respective license terms and are not relicensed by the repository's MIT license. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-The unreleased PyEIDORS v2 backend is a separate project: it is not included in this repository and is not licensed by EitHost's MIT License. Its open-source license will be stated when PyEIDORS v2 is released.

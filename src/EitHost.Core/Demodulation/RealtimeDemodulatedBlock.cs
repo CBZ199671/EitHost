@@ -23,6 +23,9 @@ public sealed record RealtimeDemodulatedBlock(
     double UniformIntegrationInstability = 0.0)
 {
     public Acquisition.Pseudo3dAcquisitionStamp? TimeDivision { get; init; }
+    // Captured before the centered temporal window. Never look up the latest
+    // diagnostic when a delayed result or writer finishes.
+    public string? MeasurementFlag { get; init; }
 
     // Average and the exposed vectors are publish-once/read-only. A with-expression
     // replacing Average gets a different cache, rather than inheriting stale vectors.

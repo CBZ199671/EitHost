@@ -20,6 +20,13 @@ public sealed record WslPyEidorsReconstructionOptions(
 
     public string? ComplexPrecision { get; internal init; }
 
+    // Derived from the selected manifest each time, never trusted from a saved launch command.
+    public bool UsesWindowsRuntime { get; internal init; }
+    public string? WindowsRuntime { get; internal init; }
+
+    internal string WorkerPath(string path) =>
+        UsesWindowsRuntime ? Path.GetFullPath(path) : WslPathMapper.ToWslPath(path);
+
     public string ResolveExchangeDirectory()
     {
         return string.IsNullOrWhiteSpace(ExchangeDirectory)
@@ -35,6 +42,8 @@ public sealed record WslPyEidorsReconstructionOptions(
         }
 
         var trimmed = BackendRepositoryPath.Trim();
+        if (UsesWindowsRuntime)
+            return Path.GetFullPath(trimmed);
         return Path.IsPathFullyQualified(trimmed)
             ? WslPathMapper.ToWslPath(trimmed)
             : trimmed.Replace('\\', '/');

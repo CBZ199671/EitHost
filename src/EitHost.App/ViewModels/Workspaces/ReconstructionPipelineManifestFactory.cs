@@ -97,12 +97,13 @@ internal static class ReconstructionPipelineManifestFactory
                 config.PersistAllDemodulatedBlocks),
             new ReconstructionReferencePolicy(
                 config.ReferenceScalePolicy,
-                "stable-candidate-window-v2",
+                config.UsesTimeDivisionPhysics
+                    ? EcdCwrRobustReferenceBuilder.TimeDivisionPhysicsPolicy : "stable-candidate-window-v2",
                 EcdCwrDiagnosticPolicy.CurrentVersion,
                 runConfig.ContactOperatingFingerprintJson ?? string.Empty,
                 match?.Profile?.ProfileId,
                 RealtimeContactDiagnosticController.CreateAdaptiveContactThresholdMode(match),
-                "raw_reference_dispersion-v1",
+                EcdCwrBoundaryNoiseModelBuilder.ShortTermResidualPolicy,
                 "boundary-noise-precision-v1",
                 PersistNoisePrecisionWeights: true),
             new ReconstructionWeightingPolicy(
@@ -111,7 +112,9 @@ internal static class ReconstructionPipelineManifestFactory
                 EcdCwrCenteredTemporalDespiker.WindowSize,
                 EcdCwrCenteredTemporalDespiker.CenterIndex,
                 EcdCwrCenteredTemporalDespiker.CreatePolicyVersion(temporalOptions),
-                "diagnostic+centered5+boundary-noise-precision-v1",
+                config.UsesTimeDivisionPhysics && config.EnableOutlierCompensation
+                    ? $"diagnostic+{TimeDivisionContactContinuity.Policy}+{ContactImagingPolicy.Version}+centered5+boundary-noise-precision-v1"
+                    : $"diagnostic+{ContactImagingPolicy.Version}+centered5+boundary-noise-precision-v1",
                 PersistPreTemporalWeights: config.PersistImagingFrames,
                 PersistFinalWeights: config.PersistImagingFrames,
                 AllowAllOneFallback: false),
@@ -149,7 +152,9 @@ internal static class ReconstructionPipelineManifestFactory
                 "blue-white-red-v1",
                 "robust-quantile-adaptive-v1",
                 "per-frame-persisted",
-                "boundary-change-neutral-overlay-v1",
+                config.UsesTimeDivisionPhysics
+                    ? EcdCwrBoundaryChangeReconstructionDisposition.MeasuredLayerPolicy
+                    : "boundary-change-neutral-overlay-v1",
                 PersistPerFramePresentation: config.PersistImagingFrames),
             new ReconstructionResetPolicy(
                 "reset-at-reference-epoch",

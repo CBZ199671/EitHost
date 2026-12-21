@@ -11,7 +11,7 @@ public sealed class RealtimePersistenceQueue<T> : IAsyncDisposable
     private readonly Action<T>? releaseUnprocessed;
     private readonly Action<int>? depthChanged;
     private readonly Task worker;
-    private ExceptionDispatchInfo? failure;
+    private volatile ExceptionDispatchInfo? failure;
     private int pendingCount;
     private int highWaterMark;
     private int completionStarted;
@@ -39,6 +39,8 @@ public sealed class RealtimePersistenceQueue<T> : IAsyncDisposable
     public int PendingCount => Math.Max(0, Volatile.Read(ref pendingCount));
 
     public int HighWaterMark => Volatile.Read(ref highWaterMark);
+
+    public Exception? CleanupFailure { get; private set; }
 
     public bool TryEnqueue(T item)
     {
@@ -117,6 +119,12 @@ public sealed class RealtimePersistenceQueue<T> : IAsyncDisposable
                 try
                 {
                     releaseUnprocessed?.Invoke(abandoned);
+                }
+                catch (Exception cleanup) when (cleanup is not OutOfMemoryException)
+                {
+                    // Keep the original writer exception for every waiting producer.
+                    // A bad lease must not strand the remaining pooled buffers.
+                    CleanupFailure ??= cleanup;
                 }
                 finally
                 {

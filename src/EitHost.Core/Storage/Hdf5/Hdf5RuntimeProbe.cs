@@ -29,6 +29,9 @@ public static class Hdf5RuntimeProbe
             {
                 throw new IOException("HDF5 runtime probe did not create a non-empty file.");
             }
+            using var reader = new Hdf5OfflineShardReader(filePath);
+            if (reader.ReadVector("/runtime_probe") is not [1.0, 2.0, 3.0])
+                throw new IOException("HDF5 runtime probe data changed after reopening the file.");
         }
         catch (Exception exception)
         {

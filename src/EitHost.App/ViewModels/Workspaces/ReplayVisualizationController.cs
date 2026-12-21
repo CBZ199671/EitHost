@@ -60,6 +60,12 @@ internal sealed class ReplayVisualizationController : IDisposable
     private IReadOnlyList<FixedRoiTemporalSample> replayFixedRoiSamples = [];
     private FixedRoiTemporalAnalysis? replayFixedRoiAnalysis;
     private IReadOnlyList<FixedRoiTemporalAnalysis> replayFixedRoiAnalyses = [];
+    private IReadOnlyDictionary<int, int> replayPointByBlock = new Dictionary<int, int>();
+    private IReadOnlyDictionary<int, (int EpochIndex, int FrameIndex)> replayFixedFrameByBlock =
+        new Dictionary<int, (int, int)>();
+    private IReadOnlySet<int> replayNeutralBlocks = new HashSet<int>();
+    private FixedRoiTemporalVisualization.PlaybackCache replayVisualCache = new();
+    private ReplayRoiCalculator? replayRoiCalculator;
     private long replayCurveRebuildVersion;
     private long replayTemporalRebuildVersion;
     private long replayRoiCalculationVersion;
@@ -138,8 +144,14 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.SetActiveReplayLane(null, null);
         RaiseLaneCommandAvailability();
         StopPlayback();
-        CancelReplayRoiCalculation();
         Clear();
+    }
+
+    internal void MarkOfflinePublished(Guid runId)
+    {
+        if (selectedCanonicalExperiment?.ExperimentRunId != runId) return;
+        workspace.SetReplayLaneAvailability(workspace.HasLiveReplay, true);
+        RaiseLaneCommandAvailability();
     }
 
     internal async Task ReleaseExperimentAsync(Guid experimentRunId)
@@ -165,13 +177,11 @@ internal sealed class ReplayVisualizationController : IDisposable
     internal void InvalidateRoi()
     {
         CancelReplayRoiCalculation();
-        replayRoiSeries = [];
-        replayFixedRoiSamples = [];
-        replayFixedRoiAnalysis = null;
-        replayFixedRoiAnalyses = [];
+        ResetComputedRoi();
         workspace.ReplayFixedRoiTemporal = FixedRoiTemporalVisualSnapshot.Empty;
         workspace.ReplayRoiCurveGeometry = null;
         workspace.ReplayRoiMarkers = [];
+        workspace.ReplayRoiObservation = null;
         workspace.ReplayRoiAxisStart = string.Empty;
         workspace.ReplayRoiAxisMiddle = string.Empty;
         workspace.ReplayRoiAxisEnd = string.Empty;
@@ -186,12 +196,21 @@ internal sealed class ReplayVisualizationController : IDisposable
 
     private void QueueRoiRebuild(bool includeCurve)
     {
-        var requestedBlockNumber = replayFrames.Count == 0
-            ? -1
-            : replayFrames[Math.Clamp(workspace.ReplayFrameIndex, 0, replayFrames.Count - 1)].BlockNumber;
-        var analysis = replayFixedRoiAnalyses.FirstOrDefault(candidate =>
-                candidate.Frames.Any(frame => frame.BlockNumber == requestedBlockNumber))
-            ?? replayFixedRoiAnalysis;
+        if (replayFixedRoiSamples.Count == 0 && replayFixedRoiAnalysis is null) return;
+        var requestedBlock = replayFrames.Count == 0 ? -1
+            : replayFrames[Math.Clamp(displayedReplayFrameIndex >= 0
+                ? displayedReplayFrameIndex : workspace.ReplayFrameIndex, 0, replayFrames.Count - 1)].BlockNumber;
+        FixedRoiTemporalAnalysis? analysis = null;
+        var frameIndex = 0;
+        if (replayFixedFrameByBlock.TryGetValue(requestedBlock, out var location))
+        {
+            analysis = replayFixedRoiAnalyses[location.EpochIndex];
+            frameIndex = location.FrameIndex;
+        }
+        else if (replayFrames.Count == 0)
+        {
+            analysis = replayFixedRoiAnalysis;
+        }
         var curveVersion = includeCurve
             ? Interlocked.Increment(ref replayCurveRebuildVersion)
             : Volatile.Read(ref replayCurveRebuildVersion);
@@ -204,63 +223,57 @@ internal sealed class ReplayVisualizationController : IDisposable
             workspace.SelectedFixedRoiCell,
             workspace.FixedRoiAngularRingNumber,
             workspace.FixedRoiTemporalMapMode,
-            requestedBlockNumber,
+            frameIndex,
             replayRunDetail?.SetLabel ?? "replay",
-            replayFixedRoiSamples.ToArray(),
+            replayFixedRoiSamples,
             analysis,
-            replayTrustedNeutralEvidence.Select(evidence => evidence.SourceBlockNumber).ToHashSet());
+            replayVisualCache,
+            replayNeutralBlocks);
         roiRebuildWorker.TryPost(request);
     }
 
     private ValueTask ProcessRoiRebuildAsync(ReplayRoiRebuildRequest request, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        List<RoiCurvePoint>? series = null;
-        RoiCurveChart? chart = null;
-        if (request.IncludeCurve && request.Samples.Count > 0)
+        ReplayRoiCurve? curve = null;
+        if (request.IncludeCurve && request.Samples.Count > 0 &&
+            request.CurveVersion == Volatile.Read(ref replayCurveRebuildVersion))
         {
-            series = RoiVisualizationEngine.CreateFixedRoiCurveSeries(
+            var series = RoiVisualizationEngine.CreateFixedRoiCurveSeries(
                 request.Grid,
                 request.SetLabel,
                 request.Samples,
                 request.Roi);
-            for (var index = 0; index < series.Count; index++)
-            {
-                if (request.TrustedNeutralBlocks.Contains(series[index].BlockNumber))
-                {
-                    series[index] = series[index] with { ValueSource = RoiValueSource.TrustedNeutral };
-                }
-            }
-
-            chart = RoiVisualizationEngine.BuildRoiCurveChart(series);
+            RoiVisualizationEngine.MarkTrustedNeutralPoints(series, request.TrustedNeutralBlocks);
+            curve = ReplayRoiCurve.Build(series);
         }
 
         var visual = FixedRoiTemporalVisualSnapshot.Empty;
-        if (request.Analysis is { Frames.Count: > 0 } analysis)
+        if (request.TemporalVersion == Volatile.Read(ref replayTemporalRebuildVersion) &&
+            request.Analysis is { Frames.Count: > 0 } analysis)
         {
-            var analysisFrameIndex = Enumerable.Range(0, analysis.Frames.Count)
-                .MinBy(index => Math.Abs(analysis.Frames[index].BlockNumber - request.RequestedBlockNumber));
             visual = FixedRoiTemporalVisualization.Build(
                 request.Grid,
                 analysis,
                 request.SelectedCell,
-                analysisFrameIndex,
+                request.AnalysisFrameIndex,
                 request.RingNumber,
                 request.MapMode,
                 request.Roi.CanvasSize,
-                VisualizationGeometry.PaddingFor(request.Roi.CanvasSize));
+                VisualizationGeometry.PaddingFor(request.Roi.CanvasSize),
+                request.Cache);
         }
 
-        postToUi(() => ApplyQueuedRoiRebuild(request, series, chart, visual));
+        postToUi(() => ApplyQueuedRoiRebuild(request, curve, visual));
         return ValueTask.CompletedTask;
     }
 
     private void ApplyQueuedRoiRebuild(
         ReplayRoiRebuildRequest request,
-        List<RoiCurvePoint>? series,
-        RoiCurveChart? chart,
+        ReplayRoiCurve? curve,
         FixedRoiTemporalVisualSnapshot visual)
     {
+        if (request.Roi.Revision != workspace.RoiDefinitionRevision) return;
         var applyCurve = request.IncludeCurve
             && request.CurveVersion == Volatile.Read(ref replayCurveRebuildVersion);
         var applyTemporal = request.TemporalVersion == Volatile.Read(ref replayTemporalRebuildVersion);
@@ -269,17 +282,7 @@ internal sealed class ReplayVisualizationController : IDisposable
             return;
         }
 
-        if (applyCurve && series is not null && chart is not null)
-        {
-            replayRoiSeries = series;
-            workspace.ReplayRoiCurveGeometry = chart.Geometry;
-            workspace.ReplayRoiMarkers = chart.Markers;
-            workspace.ReplayRoiAxisStart = chart.AxisStart;
-            workspace.ReplayRoiAxisMiddle = chart.AxisMiddle;
-            workspace.ReplayRoiAxisEnd = chart.AxisEnd;
-            workspace.ReplayRoiSummary = RoiVisualizationEngine.FormatRoiSeriesSummary("离线 ROI", series);
-            UpdateReplayRoiCursor();
-        }
+        if (applyCurve && curve is not null) ApplyReplayRoiChart(curve);
 
         if (applyTemporal)
         {
@@ -392,23 +395,18 @@ internal sealed class ReplayVisualizationController : IDisposable
     {
         var selectionVersion = Interlocked.Increment(ref replaySelectionVersion);
         Interlocked.Increment(ref replayLoadVersion);
-        Interlocked.Increment(ref replayFrameVersion);
         StopPlayback();
-        workspace.ReplayLoadStatus = "回放状态：正在打开所选实验…";
+        var drain = CancelAndCaptureReplayWork();
+        Clear();
         selectedCanonicalExperiment = item;
+        workspace.SetReplayLaneAvailability(false, false);
+        RaiseLaneCommandAvailability();
+        workspace.ReplayLoadStatus = "回放状态：正在打开所选实验…";
+        await DrainReplayWorkAsync(drain).ConfigureAwait(true);
+        if (selectionVersion != Volatile.Read(ref replaySelectionVersion)) return;
         if (!item.IsCanonicalTerminal)
         {
-            workspace.SetReplayLaneAvailability(false, false);
-            RaiseLaneCommandAvailability();
-            StopPlayback();
-            var version = Interlocked.Increment(ref replayLoadVersion);
-            await DrainReplayWorkAsync(CancelAndCaptureReplayWork()).ConfigureAwait(true);
-            if (version != Volatile.Read(ref replayLoadVersion))
-            {
-                return;
-            }
-
-            Clear();
+            workspace.ReplayLoadStatus = "回放状态：等待实验结束";
             StatusMessage = string.Equals(
                 item.Run?.Status,
                 ExperimentCatalog.RecordingStatus,
@@ -431,7 +429,8 @@ internal sealed class ReplayVisualizationController : IDisposable
         {
             if (selectionVersion == Volatile.Read(ref replaySelectionVersion))
             {
-                StatusMessage = $"读取回放线路失败：{ex.Message}";
+                workspace.ReplayLoadStatus = $"读取回放线路失败：{ex.Message}";
+                StatusMessage = workspace.ReplayLoadStatus;
             }
 
             return;
@@ -441,7 +440,8 @@ internal sealed class ReplayVisualizationController : IDisposable
         {
             return;
         }
-        workspace.SetReplayLaneAvailability(live?.IsComplete == true, offline?.IsComplete == true);
+        // A manual revision may have been published since this lookup began.
+        workspace.SetReplayLaneAvailability(live?.IsComplete == true, offline?.IsComplete == true || workspace.HasOfflineCompleteReplay);
         RaiseLaneCommandAvailability();
         var selected = live?.IsComplete == true ? live : offline?.IsComplete == true ? offline : null;
         if (selected is null)
@@ -487,7 +487,8 @@ internal sealed class ReplayVisualizationController : IDisposable
         {
             if (selectionVersion == Volatile.Read(ref replaySelectionVersion))
             {
-                StatusMessage = $"加载回放线路失败：{ex.Message}";
+                workspace.ReplayLoadStatus = $"加载回放线路失败：{ex.Message}";
+                StatusMessage = workspace.ReplayLoadStatus;
             }
         }
     }
@@ -533,7 +534,8 @@ internal sealed class ReplayVisualizationController : IDisposable
             return;
         }
 
-        if (replaySource is ReconstructionLaneReplaySource active &&
+        if (replayRunDetail?.ImagingRunId == item.ExperimentRunId &&
+            replaySource is ReconstructionLaneReplaySource active &&
             string.Equals(active.Lane, lane, StringComparison.Ordinal) &&
             string.Equals(active.RevisionId, revision.RevisionId, StringComparison.Ordinal))
         {
@@ -542,7 +544,10 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
 
         await LoadPublishedLaneAsync(item, revision, selectionVersion).ConfigureAwait(true);
-        if (replayFrames.Count > 0)
+        if (selectionVersion == Volatile.Read(ref replaySelectionVersion) &&
+            replayRunDetail?.ImagingRunId == item.ExperimentRunId &&
+            replaySource is ReconstructionLaneReplaySource loaded &&
+            loaded.Lane == lane && loaded.RevisionId == revision.RevisionId && replayFrames.Count > 0)
         {
             ToggleReplayPlayback();
         }
@@ -623,13 +628,11 @@ internal sealed class ReplayVisualizationController : IDisposable
                 epoch => epoch.ReferenceEpoch,
                 epoch => epoch.LockKind);
             replayReferenceEpochs = referenceEpochs.ToDictionary(epoch => epoch.ReferenceEpoch);
-            replayRoiSeries = [];
-            replayFixedRoiSamples = [];
-            replayFixedRoiAnalysis = null;
-            replayFixedRoiAnalyses = [];
+            ResetComputedRoi();
             workspace.ReplayFixedRoiTemporal = FixedRoiTemporalVisualSnapshot.Empty;
             workspace.ReplayRoiCurveGeometry = null;
             workspace.ReplayRoiMarkers = [];
+            workspace.ReplayRoiObservation = null;
             workspace.ReplayRoiAxisStart = string.Empty;
             workspace.ReplayRoiAxisMiddle = string.Empty;
             workspace.ReplayRoiAxisEnd = string.Empty;
@@ -1017,6 +1020,11 @@ internal sealed class ReplayVisualizationController : IDisposable
                             : $"{presentation.ContactSummary} · {presentation.ContactEvidencePolicy}"
                     };
             var nextContactSummary = FormatReplayContactSummary(contactFrame, replayContactStates);
+            if ((presentation?.MeasurementFlag ?? frame.MeasurementFlag) is { Length: > 0 } flag)
+            {
+                var status = ContactImagingPolicy.IsGap(flag) ? "缺测" : "仅供观察";
+                nextContactSummary = $"{ContactImagingPolicy.Describe(flag)} · {status} · {nextContactSummary}";
+            }
 
             if (version != Volatile.Read(ref replayFrameVersion))
             {
@@ -1146,10 +1154,10 @@ internal sealed class ReplayVisualizationController : IDisposable
     private async Task CalculateReplayRoiAsync()
     {
         var detail = replayRunDetail;
-        var frames = replayFrames.ToArray();
+        var frames = replayFrames;
         if (detail?.NodeCoords is null ||
             detail.CellConnectivity is null ||
-            (frames.Length == 0 && replayTrustedNeutralEvidence.Count == 0))
+            (frames.Count == 0 && replayTrustedNeutralEvidence.Count == 0))
         {
             workspace.ReplayRoiSummary = "ROI：当前成像记录缺少网格或帧。";
             return;
@@ -1164,9 +1172,11 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
 
         var calculationVersion = Interlocked.Increment(ref replayRoiCalculationVersion);
-        var replayFrameBlocks = frames.Select(frame => frame.BlockNumber).ToHashSet();
-        var roiSampleCount = frames.Length + replayTrustedNeutralEvidence.Count(evidence =>
-            !replayFrameBlocks.Contains(evidence.SourceBlockNumber));
+        // The immutable replay index already includes standalone neutral evidence.
+        var roiSampleCount = Math.Max(frames.Count, replayTrustedNeutralEvidence.Count);
+        var calculator = replayRoiCalculator ??= new ReplayRoiCalculator(
+            runSource, detail, frames, replayReferenceLockKinds, PublishDiagnostic);
+        var grid = workspace.FixedRoiGrid;
         using var cancellation = new CancellationTokenSource();
         var progress = new Progress<ReplayRoiProgress>(update =>
         {
@@ -1186,38 +1196,41 @@ internal sealed class ReplayVisualizationController : IDisposable
         ReplayDataChanged?.Invoke();
         try
         {
-            var calculationTask = Task.Run(
-                () => CalculateReplayRoiSeries(
-                    runSource,
-                    detail,
-                    frames,
-                    roi,
-                    replayReferenceLockKinds,
-                    progress,
-                    cancellation.Token),
-                cancellation.Token);
-            lock (replayRoiCalculationGate)
+            ReplayRoiCalculationResult calculation;
+            while (true)
             {
-                replayRoiCalculationCancellation = cancellation;
-                replayRoiCalculationTask = calculationTask;
+                var selection = roi;
+                var calculationTask = Task.Run(
+                    () => calculator.Calculate(selection, grid, progress, cancellation.Token),
+                    cancellation.Token);
+                lock (replayRoiCalculationGate)
+                {
+                    replayRoiCalculationCancellation = cancellation;
+                    replayRoiCalculationTask = calculationTask;
+                }
+
+                calculation = await calculationTask.ConfigureAwait(true);
+                if (calculationVersion != Volatile.Read(ref replayRoiCalculationVersion)) return;
+                if (selection.Revision == workspace.RoiDefinitionRevision) break;
+
+                // Fixed-grid calculations already cover every region. Project the
+                // latest click from those samples even during the very first read.
+                roi = RoiVisualizationEngine.CaptureSelection(workspace);
+                if (selection.FixedCell is null || roi.FixedCell is null ||
+                    !ReferenceEquals(grid, workspace.FixedRoiGrid)) return;
             }
 
-            var calculation = await calculationTask.ConfigureAwait(true);
-            if (calculationVersion != Volatile.Read(ref replayRoiCalculationVersion) ||
-                roi.Revision != workspace.RoiDefinitionRevision)
-            {
-                return;
-            }
-
-            replayRoiSeries = calculation.Series;
+            InvalidateQueuedRoiDraws();
             replayFixedRoiSamples = calculation.FixedSamples;
-            replayFixedRoiAnalyses = RoiVisualizationEngine.AnalyzeFixedRoiEpochSegments(workspace.FixedRoiGrid, calculation.FixedSamples);
+            replayFixedRoiAnalyses = calculation.Analyses;
             replayFixedRoiAnalysis = replayFixedRoiAnalyses.LastOrDefault();
-            ApplyReplayRoiChart(calculation.Series);
-            RebuildTemporalView();
-            workspace.ReplayRoiSummary = RoiVisualizationEngine.FormatRoiSeriesSummary("离线 ROI", calculation.Series);
+            replayFixedFrameByBlock = calculation.FixedFrameByBlock;
+            replayVisualCache = new();
+            replayNeutralBlocks = calculation.TrustedNeutralBlocks;
+            ApplyReplayRoiChart(calculation.Curve);
+            QueueTemporalViewRebuild();
             ReplayDataChanged?.Invoke();
-            StatusMessage = $"ROI 离线计算完成：{calculation.Series.Count} 点。";
+            StatusMessage = $"ROI 离线计算完成：{calculation.Curve.Series.Count} 点。";
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -1230,11 +1243,15 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
         catch (Exception ex)
         {
+            if (calculationVersion != Volatile.Read(ref replayRoiCalculationVersion) ||
+                roi.Revision != workspace.RoiDefinitionRevision) return;
             workspace.ReplayRoiSummary = $"ROI 离线计算失败：{ex.Message}";
             StatusMessage = workspace.ReplayRoiSummary;
         }
         finally
         {
+            // Progress<T> can have queued posts after the final worker result.
+            Interlocked.CompareExchange(ref replayRoiCalculationVersion, calculationVersion + 1, calculationVersion);
             lock (replayRoiCalculationGate)
             {
                 if (ReferenceEquals(replayRoiCalculationCancellation, cancellation))
@@ -1253,253 +1270,15 @@ internal sealed class ReplayVisualizationController : IDisposable
             && (replayFrames.Count > 0 || replayTrustedNeutralEvidence.Count > 0);
     }
 
-    private ReplayRoiCalculationResult CalculateReplayRoiSeries(
-        IImagingReplaySource runSource,
-        ImagingRunDetail detail,
-        IReadOnlyList<ImagingFrameIndexEntry> frames,
-        RoiSelectionSnapshot roi,
-        IReadOnlyDictionary<int, string> referenceLockKinds,
-        IProgress<ReplayRoiProgress>? progress,
-        CancellationToken cancellationToken)
+    private void ApplyReplayRoiChart(ReplayRoiCurve curve)
     {
-        var frameBlocks = frames.Select(frame => frame.BlockNumber).ToHashSet();
-        var evidenceSource = runSource as ReconstructionLaneReplaySource;
-        var allTrustedNeutralEvidence = evidenceSource is not null
-            ? evidenceSource.ListRealtimeRoiEvidence()
-            : [];
-        var trustedNeutralEvidenceByBlock = allTrustedNeutralEvidence.ToDictionary(
-            evidence => evidence.SourceBlockNumber);
-        var timeline = frames
-            .Select(frame => new ReplayRoiTimelineEntry(
-                frame,
-                evidenceSource?.HasPersistedLaneFrame(frame.BlockNumber) != true &&
-                trustedNeutralEvidenceByBlock.TryGetValue(frame.BlockNumber, out var evidence)
-                    ? evidence
-                    : null))
-            .Concat(allTrustedNeutralEvidence
-                .Where(evidence => !frameBlocks.Contains(evidence.SourceBlockNumber))
-                .Select(evidence => new ReplayRoiTimelineEntry(null, evidence)))
-            .OrderBy(item => item.CapturedAt)
-            .ThenBy(item => item.BlockNumber)
-            .ToArray();
-        var trustedNeutralEvidenceCount = timeline.Count(item => item.TrustedNeutralEvidence is not null);
-        var points = new List<RoiCurvePoint>(timeline.Length);
-        var fixedSamples = new List<FixedRoiTemporalSample>(timeline.Length);
-        var paddingFraction = VisualizationGeometry.ImagePaddingFraction;
-        var fixedCellIndex = roi.FixedCell is null
-            ? -1
-            : workspace.FixedRoiGrid.Cells
-                .Select((cell, index) => (cell, index))
-                .First(item => string.Equals(item.cell.Id, roi.FixedCell.Id, StringComparison.Ordinal))
-                .index;
-        IReadOnlyDictionary<int, ReconstructionLaneRoiFrame>? laneFrames = null;
-        if (runSource is ReconstructionLaneReplaySource laneSource)
-        {
-            var laneProgress = new CallbackProgress<ReconstructionLaneRoiReadProgress>(update =>
-                progress?.Report(new ReplayRoiProgress(
-                    "读取",
-                    Math.Min(timeline.Length, trustedNeutralEvidenceCount + update.CompletedFrameCount),
-                    timeline.Length)));
-            laneFrames = laneSource.ReadRoiFrames(
-                detail.ImagingRunId,
-                detail,
-                frames
-                    .Where(frame => frame.HasConductivity)
-                    .Select(frame => frame.BlockNumber)
-                    .ToArray(),
-                laneProgress,
-                cancellationToken).FramesByBlock;
-        }
-
-        var parameterEntity = detail.ReconstructionParameterEntity;
-        var neutralConductivity = Array.Empty<double>();
-        if (trustedNeutralEvidenceCount > 0)
-        {
-            parameterEntity = ReconstructionMeshIndexMetadata.FromPersisted(
-                detail.MeshIndexSchema,
-                detail.ReconstructionParameterEntity,
-                detail.LogicalMeshFingerprint,
-                detail.OrderedIndexFingerprint,
-                detail.MeshCoordinateDecimals,
-                detail.MeshCoordinateQuantizationStep).ParameterEntity;
-            neutralConductivity = Enumerable.Repeat(
-                1.0,
-                parameterEntity == ReconstructionParameterEntity.Node
-                    ? detail.NodeCoords!.GetLength(0)
-                    : detail.CellConnectivity!.GetLength(0)).ToArray();
-        }
-        IReadOnlyList<RoiConductivityMeasurement>? neutralFixedMeasurements = null;
-
-        for (var index = 0; index < timeline.Length; index++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var timelineEntry = timeline[index];
-            var entry = timelineEntry.Frame;
-            var evidence = timelineEntry.TrustedNeutralEvidence;
-            double[]? conductivity;
-            int? referenceEpoch;
-            string referenceLockKind;
-            DateTimeOffset capturedAt;
-            double qualityWeight;
-            int blockNumber;
-            var valueSource = RoiValueSource.InverseReconstruction;
-            if (evidence is not null)
-            {
-                conductivity = neutralConductivity;
-                referenceEpoch = evidence.ReferenceEpoch;
-                referenceLockKind = evidence.ReferenceLockKind;
-                capturedAt = evidence.AcquiredAt;
-                qualityWeight = evidence.QualityWeight;
-                blockNumber = evidence.SourceBlockNumber;
-                valueSource = RoiValueSource.TrustedNeutral;
-            }
-            else if (laneFrames is not null)
-            {
-                if (entry is null || !laneFrames.TryGetValue(entry.BlockNumber, out var laneFrame))
-                {
-                    ReportReplayRoiProgress(progress, "计算", index + 1, timeline.Length);
-                    continue;
-                }
-
-                conductivity = laneFrame.Conductivity;
-                referenceEpoch = laneFrame.ReferenceEpoch;
-                referenceLockKind = RoiVisualizationEngine.ResolveReferenceLockKind(
-                    referenceEpoch,
-                    referenceLockKinds);
-                capturedAt = entry.CapturedAt;
-                qualityWeight = entry.QualityWeight;
-                blockNumber = entry.BlockNumber;
-            }
-            else
-            {
-                if (entry is null)
-                {
-                    ReportReplayRoiProgress(progress, "计算", index + 1, timeline.Length);
-                    continue;
-                }
-
-                var frame = runSource.GetFrame(detail.ImagingRunId, entry.BlockNumber);
-                if (frame?.Conductivity is not { Length: > 0 } frameConductivity)
-                {
-                    ReportReplayRoiProgress(progress, "计算", index + 1, timeline.Length);
-                    continue;
-                }
-
-                conductivity = frameConductivity;
-                referenceEpoch = frame.ReferenceEpoch;
-                referenceLockKind = RoiVisualizationEngine.ResolveReferenceLockKind(
-                    referenceEpoch,
-                    referenceLockKinds);
-                capturedAt = frame.CapturedAt;
-                qualityWeight = frame.QualityWeight;
-                blockNumber = entry.BlockNumber;
-            }
-
-            if (conductivity is not { Length: > 0 })
-            {
-                continue;
-            }
-
-            RoiCurvePoint? point;
-            if (fixedCellIndex >= 0)
-            {
-                var measurements = evidence is not null && neutralFixedMeasurements is not null
-                    ? neutralFixedMeasurements
-                    : RoiConductivityAnalyzer.MeasureAll(
-                        workspace.FixedRoiGrid,
-                        detail.NodeCoords!,
-                        detail.CellConnectivity!,
-                        conductivity,
-                        paddingFraction,
-                        parameterEntity);
-                if (evidence is not null)
-                {
-                    neutralFixedMeasurements ??= measurements;
-                }
-
-                fixedSamples.Add(FixedRoiTemporalSample.FromMeasurements(
-                    index + 1,
-                    blockNumber,
-                    capturedAt,
-                    qualityWeight,
-                    measurements,
-                    referenceEpoch,
-                    referenceLockKind));
-                point = RoiVisualizationEngine.CreateRoiCurvePointFromMeasurement(
-                    detail.SetLabel,
-                    index + 1,
-                    blockNumber,
-                    capturedAt,
-                    qualityWeight,
-                    referenceEpoch,
-                    referenceLockKind,
-                    measurements[fixedCellIndex],
-                    roi,
-                    valueSource);
-            }
-            else
-            {
-                point = RoiVisualizationEngine.CreateRoiCurvePoint(
-                    detail.SetLabel,
-                    index + 1,
-                    blockNumber,
-                    capturedAt,
-                    qualityWeight,
-                    referenceEpoch,
-                    referenceLockKind,
-                    conductivity,
-                    detail.NodeCoords!,
-                    detail.CellConnectivity!,
-                    roi,
-                    parameterEntity);
-                if (point is not null && evidence is not null)
-                {
-                    point = point with { ValueSource = valueSource };
-                }
-            }
-            if (point is not null)
-            {
-                points.Add(point);
-            }
-
-            ReportReplayRoiProgress(progress, "计算", index + 1, timeline.Length);
-        }
-
-        return new ReplayRoiCalculationResult(points, fixedSamples);
-    }
-
-    internal void RebuildTemporalView()
-    {
-        var requestedBlockNumber = replayFrames.Count == 0
-            ? -1
-            : replayFrames[Math.Clamp(workspace.ReplayFrameIndex, 0, replayFrames.Count - 1)].BlockNumber;
-        var analysis = replayFixedRoiAnalyses.FirstOrDefault(candidate =>
-                candidate.Frames.Any(frame => frame.BlockNumber == requestedBlockNumber))
-            ?? replayFixedRoiAnalysis;
-        if (analysis is null || analysis.Frames.Count == 0)
-        {
-            workspace.ReplayFixedRoiTemporal = FixedRoiTemporalVisualSnapshot.Empty;
-            return;
-        }
-
-        var analysisFrameIndex = Enumerable.Range(0, analysis.Frames.Count)
-            .MinBy(index => Math.Abs(analysis.Frames[index].BlockNumber - requestedBlockNumber));
-        workspace.ReplayFixedRoiTemporal = FixedRoiTemporalVisualization.Build(
-            workspace.FixedRoiGrid,
-            analysis,
-            workspace.SelectedFixedRoiCell,
-            analysisFrameIndex,
-            workspace.FixedRoiAngularRingNumber,
-            workspace.FixedRoiTemporalMapMode,
-            workspace.RoiImageCanvasSize,
-            VisualizationGeometry.PaddingFor(workspace.RoiImageCanvasSize));
-    }
-
-    private void ApplyReplayRoiChart(IReadOnlyList<RoiCurvePoint> series)
-    {
-        var chart = RoiVisualizationEngine.BuildRoiCurveChart(series);
+        replayRoiSeries = curve.Series;
+        replayPointByBlock = curve.PointByBlock;
+        workspace.ReplayRoiSummary = curve.Summary;
+        var chart = curve.Chart;
         workspace.ReplayRoiCurveGeometry = chart.Geometry;
         workspace.ReplayRoiMarkers = chart.Markers;
+        workspace.ReplayRoiObservation = chart.Observation;
         workspace.ReplayRoiAxisStart = chart.AxisStart;
         workspace.ReplayRoiAxisMiddle = chart.AxisMiddle;
         workspace.ReplayRoiAxisEnd = chart.AxisEnd;
@@ -1607,8 +1386,7 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
 
         var block = replayFrames[displayedReplayFrameIndex].BlockNumber;
-        var pointIndex = replayRoiSeries.FindIndex(point => point.BlockNumber == block);
-        if (pointIndex < 0)
+        if (!replayPointByBlock.TryGetValue(block, out var pointIndex))
         {
             workspace.ReplayRoiCursorVisibility = Visibility.Collapsed;
             return;
@@ -1618,18 +1396,6 @@ internal sealed class ReplayVisualizationController : IDisposable
             pointIndex,
             replayRoiSeries.Count);
         workspace.ReplayRoiCursorVisibility = Visibility.Visible;
-    }
-
-    private static void ReportReplayRoiProgress(
-        IProgress<ReplayRoiProgress>? progress,
-        string phase,
-        int completed,
-        int total)
-    {
-        if (progress is not null && (completed == total || completed % 16 == 0))
-        {
-            progress.Report(new ReplayRoiProgress(phase, completed, total));
-        }
     }
 
     private void ToggleReplayPlayback()
@@ -1812,8 +1578,29 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
     }
 
+    private void InvalidateQueuedRoiDraws()
+    {
+        Interlocked.Increment(ref replayCurveRebuildVersion);
+        Interlocked.Increment(ref replayTemporalRebuildVersion);
+    }
+
+    private void ResetComputedRoi()
+    {
+        // Background redraws retain the old read-only snapshot. Replace these
+        // references rather than clearing collections still in use by a worker.
+        replayRoiSeries = [];
+        replayFixedRoiSamples = [];
+        replayFixedRoiAnalysis = null;
+        replayFixedRoiAnalyses = [];
+        replayPointByBlock = new Dictionary<int, int>();
+        replayFixedFrameByBlock = new Dictionary<int, (int, int)>();
+        replayNeutralBlocks = new HashSet<int>();
+        replayVisualCache = new();
+    }
+
     internal void Clear()
     {
+        CancelReplayRoiCalculation();
         Interlocked.Increment(ref replayFrameVersion);
         lock (replayFrameCacheGate)
         {
@@ -1829,6 +1616,8 @@ internal sealed class ReplayVisualizationController : IDisposable
         }
 
         replayImageRasterCache.ResetColorScale();
+        replayRoiCalculator?.Dispose();
+        replayRoiCalculator = null;
         replaySource = null;
         workspace.SetActiveReplayLane(null, null);
         replayRunDetail = null;
@@ -1844,6 +1633,7 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.ReplayCurveGeometry = null;
         workspace.ReplayRoiCurveGeometry = null;
         workspace.ReplayRoiMarkers = [];
+        workspace.ReplayRoiObservation = null;
         workspace.ReplayRoiAxisStart = string.Empty;
         workspace.ReplayRoiAxisMiddle = string.Empty;
         workspace.ReplayRoiAxisEnd = string.Empty;
@@ -1852,10 +1642,7 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.ReplayTimeNavigationMessage = "输入本地时间，定位最近的采集帧。";
         ResetReplayRoiNavigation();
         workspace.ReplayRoiSummary = "ROI：选择成像记录后可离线计算。";
-        replayRoiSeries = [];
-        replayFixedRoiSamples = [];
-        replayFixedRoiAnalysis = null;
-        replayFixedRoiAnalyses = [];
+        ResetComputedRoi();
         workspace.ReplayFixedRoiTemporal = FixedRoiTemporalVisualSnapshot.Empty;
         ReplayDataChanged?.Invoke();
         workspace.ReplayRunSummary = string.Empty;
@@ -1868,6 +1655,7 @@ internal sealed class ReplayVisualizationController : IDisposable
     private (Task FrameDrain, Task RoiDrain, Task ReadAheadDrain) CancelAndCaptureReplayWork()
     {
         Interlocked.Increment(ref replayRoiCalculationVersion);
+        InvalidateQueuedRoiDraws();
         Interlocked.Increment(ref replayFrameVersion);
         Task frameDrain;
         lock (replayFrameRequestGate)
@@ -1897,6 +1685,7 @@ internal sealed class ReplayVisualizationController : IDisposable
     private void CancelReplayRoiCalculation()
     {
         Interlocked.Increment(ref replayRoiCalculationVersion);
+        InvalidateQueuedRoiDraws();
         lock (replayRoiCalculationGate)
         {
             replayRoiCalculationCancellation?.Cancel();
@@ -1996,6 +1785,8 @@ internal sealed class ReplayVisualizationController : IDisposable
         workspace.ReplayRoiPointLeft -= LeaveReplayRoiCurve;
         replayTimer?.Stop();
         CancelReplayRoiCalculation();
+        replayRoiCalculator?.Dispose();
+        replayRoiCalculator = null;
         roiRebuildWorker.Cancel();
         roiRebuildWorker.DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
@@ -2009,29 +1800,6 @@ internal sealed class ReplayVisualizationController : IDisposable
         int Index,
         int Generation);
 
-    private sealed record ReplayRoiTimelineEntry(
-        ImagingFrameIndexEntry? Frame,
-        RealtimeRoiEvidenceCatalogRecord? TrustedNeutralEvidence)
-    {
-        internal int BlockNumber => Frame?.BlockNumber
-            ?? TrustedNeutralEvidence?.SourceBlockNumber
-            ?? throw new InvalidOperationException("Replay ROI timeline entry has no source block.");
-
-        internal DateTimeOffset CapturedAt => Frame?.CapturedAt
-            ?? TrustedNeutralEvidence?.AcquiredAt
-            ?? throw new InvalidOperationException("Replay ROI timeline entry has no timestamp.");
-    }
-
-    private sealed record ReplayRoiProgress(
-        string Phase,
-        int CompletedFrameCount,
-        int TotalFrameCount);
-
-    private sealed class CallbackProgress<T>(Action<T> callback) : IProgress<T>
-    {
-        public void Report(T value) => callback(value);
-    }
-
     private sealed record ReplayRoiRebuildRequest(
         long CurveVersion,
         long TemporalVersion,
@@ -2041,10 +1809,11 @@ internal sealed class ReplayVisualizationController : IDisposable
         FixedRoiCell SelectedCell,
         int RingNumber,
         string MapMode,
-        int RequestedBlockNumber,
+        int AnalysisFrameIndex,
         string SetLabel,
         IReadOnlyList<FixedRoiTemporalSample> Samples,
         FixedRoiTemporalAnalysis? Analysis,
+        FixedRoiTemporalVisualization.PlaybackCache Cache,
         IReadOnlySet<int> TrustedNeutralBlocks);
 
     private sealed record SegmentedImagingRun(string StorePath, ImagingRunSummary Summary);

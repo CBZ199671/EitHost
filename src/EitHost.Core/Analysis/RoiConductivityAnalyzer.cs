@@ -24,13 +24,14 @@ public sealed record RoiDefinition(
         };
     }
 
-    internal bool Contains(double x, double y)
+    internal bool Contains(double x, double y) => Normalize().ContainsNormalized(x, y);
+
+    internal bool ContainsNormalized(double x, double y)
     {
-        var normalized = Normalize();
-        var half = normalized.SizeFraction / 2.0;
-        var dx = x - normalized.CenterX;
-        var dy = y - normalized.CenterY;
-        return normalized.Shape == RoiSelectionShape.Circle
+        var half = SizeFraction / 2.0;
+        var dx = x - CenterX;
+        var dy = y - CenterY;
+        return Shape == RoiSelectionShape.Circle
             ? (dx * dx) + (dy * dy) <= half * half
             : Math.Abs(dx) <= half && Math.Abs(dy) <= half;
     }
@@ -51,7 +52,7 @@ public sealed record RoiConductivityMeasurement(
     public bool HasValue => SelectedCellCount > 0 && double.IsFinite(MeanConductivity);
 }
 
-public static class RoiConductivityAnalyzer
+public static partial class RoiConductivityAnalyzer
 {
     public static IReadOnlyList<RoiConductivityMeasurement> MeasureAll(
         FixedRoiGrid grid,
@@ -65,9 +66,8 @@ public static class RoiConductivityAnalyzer
         ArgumentNullException.ThrowIfNull(nodeCoords);
         ArgumentNullException.ThrowIfNull(cellConnectivity);
         ArgumentNullException.ThrowIfNull(conductivity);
-        var measurements = Enumerable.Range(0, grid.Cells.Count)
-            .Select(_ => Empty())
-            .ToArray();
+        var measurements = new RoiConductivityMeasurement[grid.Cells.Count];
+        Array.Fill(measurements, EmptyMeasurement);
         if (nodeCoords.GetLength(0) == 0
             || nodeCoords.GetLength(1) == 0
             || cellConnectivity.GetLength(0) == 0
@@ -85,27 +85,15 @@ public static class RoiConductivityAnalyzer
 
         var normalizedPadding = NormalizePadding(paddingFraction);
         var drawable = Math.Max(1.0e-9, 1.0 - (2.0 * normalizedPadding));
-        var indexById = grid.Cells
-            .Select((cell, index) => (cell.Id, index))
-            .ToDictionary(item => item.Id, item => item.index, StringComparer.Ordinal);
-        var selectedCounts = new int[grid.Cells.Count];
-        var weightedSums = new double[grid.Cells.Count];
-        var totalWeights = new double[grid.Cells.Count];
-        var minimums = Enumerable.Repeat(double.PositiveInfinity, grid.Cells.Count).ToArray();
-        var maximums = Enumerable.Repeat(double.NegativeInfinity, grid.Cells.Count).ToArray();
-        var meshCellCount = GetMeshCellCount(
-            nodeCoords,
-            cellConnectivity,
-            conductivity,
-            parameterEntity);
+        // The immutable ring layout already provides the result index. No string
+        // map or temporary arrays per frame, even for a long-running preview.
+        Span<CellAccumulator> totals = grid.Cells.Count <= 128
+            ? stackalloc CellAccumulator[grid.Cells.Count] : new CellAccumulator[grid.Cells.Count];
+        totals.Clear();
+        var meshCellCount = GetMeshCellCount(nodeCoords, cellConnectivity, conductivity, parameterEntity, out var nodeValues);
         for (var meshCell = 0; meshCell < meshCellCount; meshCell++)
         {
-            var value = GetCellValue(
-                meshCell,
-                nodeCoords,
-                cellConnectivity,
-                conductivity,
-                parameterEntity);
+            var value = GetCellValue(meshCell, nodeCoords, cellConnectivity, conductivity, nodeValues);
             if (!double.IsFinite(value))
             {
                 continue;
@@ -123,34 +111,16 @@ public static class RoiConductivityAnalyzer
 
             var centroidX = (p0.X + p1.X + p2.X) / 3.0;
             var centroidY = (p0.Y + p1.Y + p2.Y) / 3.0;
-            var fixedCell = grid.HitTestNormalizedDisplayPoint(centroidX, centroidY, normalizedPadding);
-            if (fixedCell is null || !indexById.TryGetValue(fixedCell.Id, out var fixedCellIndex))
-            {
-                continue;
-            }
+            var fixedCellIndex = grid.HitTestCellIndex(centroidX, centroidY, normalizedPadding);
+            if (fixedCellIndex < 0) continue;
 
             var area = TriangleArea(p0, p1, p2);
-            var weight = area > 1.0e-12 ? area : 1.0;
-            selectedCounts[fixedCellIndex]++;
-            weightedSums[fixedCellIndex] += value * weight;
-            totalWeights[fixedCellIndex] += weight;
-            minimums[fixedCellIndex] = Math.Min(minimums[fixedCellIndex], value);
-            maximums[fixedCellIndex] = Math.Max(maximums[fixedCellIndex], value);
+            totals[fixedCellIndex].Add(value, area > 1.0e-12 ? area : 1.0);
         }
 
         for (var index = 0; index < measurements.Length; index++)
         {
-            if (selectedCounts[index] == 0 || totalWeights[index] <= 0.0)
-            {
-                continue;
-            }
-
-            measurements[index] = new RoiConductivityMeasurement(
-                weightedSums[index] / totalWeights[index],
-                selectedCounts[index],
-                totalWeights[index],
-                minimums[index],
-                maximums[index]);
+            if (totals[index].Count > 0) measurements[index] = totals[index].Measurement();
         }
 
         return measurements;
@@ -167,7 +137,7 @@ public static class RoiConductivityAnalyzer
         ArgumentNullException.ThrowIfNull(roi);
         var normalizedRoi = roi.Normalize();
         return MeasureCore(
-            normalizedRoi.Contains,
+            normalizedRoi.ContainsNormalized,
             nodeCoords,
             cellConnectivity,
             conductivity,
@@ -228,20 +198,11 @@ public static class RoiConductivityAnalyzer
         var totalWeight = 0.0;
         var min = double.PositiveInfinity;
         var max = double.NegativeInfinity;
-        var cellCount = GetMeshCellCount(
-            nodeCoords,
-            cellConnectivity,
-            conductivity,
-            parameterEntity);
+        var cellCount = GetMeshCellCount(nodeCoords, cellConnectivity, conductivity, parameterEntity, out var nodeValues);
 
         for (var cell = 0; cell < cellCount; cell++)
         {
-            var value = GetCellValue(
-                cell,
-                nodeCoords,
-                cellConnectivity,
-                conductivity,
-                parameterEntity);
+            var value = GetCellValue(cell, nodeCoords, cellConnectivity, conductivity, nodeValues);
             if (!double.IsFinite(value))
             {
                 continue;
@@ -290,15 +251,18 @@ public static class RoiConductivityAnalyzer
         double[,] nodeCoords,
         int[,] cellConnectivity,
         IReadOnlyList<double> conductivity,
-        string? parameterEntity)
+        string? parameterEntity,
+        out bool nodeValues)
     {
         if (parameterEntity is null)
         {
+            nodeValues = false;
             return Math.Min(cellConnectivity.GetLength(0), conductivity.Count);
         }
 
         var normalized = ReconstructionParameterEntity.Normalize(parameterEntity);
-        var expected = normalized == ReconstructionParameterEntity.Node
+        nodeValues = normalized == ReconstructionParameterEntity.Node;
+        var expected = nodeValues
             ? nodeCoords.GetLength(0)
             : cellConnectivity.GetLength(0);
         if (conductivity.Count != expected)
@@ -316,18 +280,9 @@ public static class RoiConductivityAnalyzer
         double[,] nodeCoords,
         int[,] cellConnectivity,
         IReadOnlyList<double> conductivity,
-        string? parameterEntity)
+        bool nodeValues)
     {
-        if (parameterEntity is null)
-        {
-            return conductivity[cell];
-        }
-
-        var normalized = ReconstructionParameterEntity.Normalize(parameterEntity);
-        if (normalized == ReconstructionParameterEntity.Cell)
-        {
-            return conductivity[cell];
-        }
+        if (!nodeValues) return conductivity[cell];
 
         var sum = 0.0;
         for (var vertex = 0; vertex < cellConnectivity.GetLength(1); vertex++)
@@ -344,9 +299,27 @@ public static class RoiConductivityAnalyzer
         return sum / cellConnectivity.GetLength(1);
     }
 
-    private static RoiConductivityMeasurement Empty()
+    private static readonly RoiConductivityMeasurement EmptyMeasurement =
+        new(double.NaN, 0, 0.0, double.NaN, double.NaN);
+
+    private static RoiConductivityMeasurement Empty() => EmptyMeasurement;
+
+    private struct CellAccumulator
     {
-        return new RoiConductivityMeasurement(double.NaN, 0, 0.0, double.NaN, double.NaN);
+        internal int Count;
+        private double sum, weight, minimum, maximum;
+
+        internal void Add(double value, double area)
+        {
+            minimum = Count == 0 ? value : Math.Min(minimum, value);
+            maximum = Count == 0 ? value : Math.Max(maximum, value);
+            Count++;
+            sum += value * area;
+            weight += area;
+        }
+
+        internal readonly RoiConductivityMeasurement Measurement() =>
+            new(sum / weight, Count, weight, minimum, maximum);
     }
 
     private static double NormalizePadding(double paddingFraction)

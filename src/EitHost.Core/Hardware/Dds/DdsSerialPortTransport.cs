@@ -5,23 +5,21 @@ namespace EitHost.Core.Hardware.Dds;
 
 public sealed class DdsSerialPortTransport : IDdsSerialTransport, IDisposable
 {
-    private const int ReadSliceTimeoutMs = 50;
     private readonly object syncRoot = new();
-    private readonly SerialPort serialPort;
-    private readonly int responseTimeoutMs;
+    private readonly DdsSerialPortOptions options;
+    private readonly Func<DdsSerialPortOptions, IConnection> createConnection;
+    private IConnection? connection;
     private bool disposed;
 
     public DdsSerialPortTransport(DdsSerialPortOptions options)
+        : this(options, static settings => new PortConnection(settings))
     {
-        ArgumentNullException.ThrowIfNull(options);
+    }
 
-        responseTimeoutMs = options.ResponseTimeoutMs;
-        serialPort = new SerialPort(options.PortName, options.BaudRate, Parity.None, DdsProtocolConstants.DataBits, StopBits.One)
-        {
-            Handshake = Handshake.None,
-            WriteTimeout = options.WriteTimeoutMs,
-            ReadTimeout = Math.Min(ReadSliceTimeoutMs, options.ResponseTimeoutMs)
-        };
+    internal DdsSerialPortTransport(DdsSerialPortOptions options, Func<DdsSerialPortOptions, IConnection> createConnection)
+    {
+        this.options = options ?? throw new ArgumentNullException(nameof(options));
+        this.createConnection = createConnection ?? throw new ArgumentNullException(nameof(createConnection));
     }
 
     public DdsSerialPortTransport(string portName)
@@ -43,12 +41,31 @@ public sealed class DdsSerialPortTransport : IDdsSerialTransport, IDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 lock (syncRoot)
                 {
-                    ThrowIfDisposed();
-                    EnsureOpen();
-                    serialPort.DiscardInBuffer();
-                    serialPort.DiscardOutBuffer();
-                    serialPort.Write(bytes, 0, bytes.Length);
-                    return ReadResponseFrame(cancellationToken);
+                    ObjectDisposedException.ThrowIf(disposed, this);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    try
+                    {
+                        connection ??= createConnection(options);
+                        return connection.Exchange(bytes, cancellationToken);
+                    }
+                    catch (Exception error) when (error is IOException or TimeoutException or UnauthorizedAccessException or InvalidOperationException)
+                    {
+                        // A failed USB serial handle can still report IsOpen. Retire it under
+                        // the same lock as I/O. Never replay a possibly executed command here.
+                        var failed = connection;
+                        connection = null;
+                        try { failed?.Dispose(); }
+                        catch (Exception closeError) when (closeError is IOException or InvalidOperationException or UnauthorizedAccessException)
+                        {
+                            error.Data["DDS port cleanup"] = closeError.ToString();
+                        }
+                        if (error is DdsPortUnavailableException) throw;
+                        var command = bytes.Length > 1 ? ((DdsCommand)bytes[1]).ToString() : "?";
+                        var detail = $"DDS {options.PortName} {command} 串口通信失败（0x{error.HResult:X8}）：{error.Message}";
+                        if (error is TimeoutException) throw new TimeoutException(detail, error);
+                        if (error is UnauthorizedAccessException) throw new UnauthorizedAccessException(detail, error);
+                        throw new IOException(detail, error);
+                    }
                 }
             },
             cancellationToken);
@@ -63,51 +80,74 @@ public sealed class DdsSerialPortTransport : IDdsSerialTransport, IDisposable
                 return;
             }
 
-            serialPort.Dispose();
             disposed = true;
+            connection?.Dispose();
+            connection = null;
         }
     }
 
-    private byte[] ReadResponseFrame(CancellationToken cancellationToken)
+    internal interface IConnection : IDisposable
     {
-        var parser = new DdsResponseStreamParser();
-        var stopwatch = Stopwatch.StartNew();
+        byte[] Exchange(byte[] bytes, CancellationToken cancellationToken);
+    }
 
-        while (stopwatch.ElapsedMilliseconds < responseTimeoutMs)
+    internal static void OpenPort(Action open, string portName, DdsCommand command)
+    {
+        // Only an error from Open itself proves that this packet was never sent.
+        // The same Win32 code from a write/read must follow normal ACK recovery.
+        try { open(); }
+        catch (IOException error) when ((uint)error.HResult is 0x80070002 or 0x80070003 or 0x8007001F or 0x8007048F)
         {
+            throw new DdsPortUnavailableException(portName, command, error);
+        }
+    }
+
+    private sealed class PortConnection(DdsSerialPortOptions options) : IConnection
+    {
+        private readonly SerialPort port = new(options.PortName, options.BaudRate, Parity.None, DdsProtocolConstants.DataBits, StopBits.One)
+        {
+            Handshake = Handshake.None,
+            WriteTimeout = options.WriteTimeoutMs,
+            ReadTimeout = Math.Min(50, options.ResponseTimeoutMs)
+        };
+
+        public byte[] Exchange(byte[] bytes, CancellationToken cancellationToken)
+        {
+            if (!port.IsOpen) OpenPort(port.Open, port.PortName, bytes.Length > 1 ? (DdsCommand)bytes[1] : default);
+            port.DiscardInBuffer();
             cancellationToken.ThrowIfCancellationRequested();
-            int value;
-            try
+            port.Write(bytes, 0, bytes.Length);
+
+            var parser = new DdsResponseStreamParser();
+            var stopwatch = Stopwatch.StartNew();
+            while (stopwatch.ElapsedMilliseconds < options.ResponseTimeoutMs)
             {
-                value = serialPort.ReadByte();
-            }
-            catch (TimeoutException)
-            {
-                continue;
+                cancellationToken.ThrowIfCancellationRequested();
+                int value;
+                try { value = port.ReadByte(); }
+                catch (TimeoutException) { continue; }
+                if (parser.Feed(checked((byte)value)) is { } response)
+                    return response;
             }
 
-            if (parser.Feed(checked((byte)value)) is { } response)
-            {
-                return response;
-            }
+            throw new TimeoutException($"No valid DDS protocol v2 response within {options.ResponseTimeoutMs} ms.");
         }
 
-        throw new TimeoutException(
-            $"No valid DDS protocol v2 response within {responseTimeoutMs} ms. " +
-            "Check controller power, reset/run switch position, and the COM port before checking firmware compatibility. " +
-            "A detected COM port does not prove the controller is running.");
-    }
-
-    private void EnsureOpen()
-    {
-        if (!serialPort.IsOpen)
+        public void Dispose()
         {
-            serialPort.Open();
+            // A stalled driver may still have unsent bytes when SerialPort closes.
+            try { if (port.IsOpen) port.DiscardOutBuffer(); }
+            finally { port.Dispose(); }
         }
     }
+}
 
-    private void ThrowIfDisposed()
+/// <summary>The configured port could not be opened. No packet was written.</summary>
+public sealed class DdsPortUnavailableException : IOException
+{
+    internal DdsPortUnavailableException(string port, DdsCommand command, IOException error)
+        : base($"DDS {port} {command} 串口通信失败（0x{error.HResult:X8}）：无法打开串口。{error.Message}", error)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
+        HResult = error.HResult;
     }
 }

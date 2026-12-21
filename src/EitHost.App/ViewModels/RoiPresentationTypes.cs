@@ -14,7 +14,8 @@ internal sealed record RealtimeRoiPreviewSnapshot(
     string AxisMiddle,
     string AxisEnd,
     string Summary,
-    FixedRoiTemporalVisualSnapshot FixedTemporal);
+    FixedRoiTemporalVisualSnapshot FixedTemporal,
+    RoiObservationTrace? Observation = null);
 
 internal sealed record RealtimeRoiGeometry(
     double[,] NodeCoords,
@@ -26,7 +27,9 @@ internal sealed record RealtimeNeutralRoiSample(
     double QualityWeight,
     DateTimeOffset ObservedAt,
     int? ReferenceEpoch,
-    string ReferenceLockKind);
+    string ReferenceLockKind,
+    long StartSampleIndex,
+    long EndSampleIndex);
 
 internal static class RoiValueSource
 {
@@ -42,11 +45,31 @@ internal sealed record RoiCurveChart(
     string AxisStart,
     string AxisMiddle,
     string AxisEnd,
-    int EpochSegmentCount);
+    int EpochSegmentCount,
+    RoiObservationTrace? Observation = null);
+
+internal sealed record ReplayRoiCurve(
+    List<RoiCurvePoint> Series,
+    RoiCurveChart Chart,
+    string Summary,
+    IReadOnlyDictionary<int, int> PointByBlock)
+{
+    internal static ReplayRoiCurve Build(List<RoiCurvePoint> series)
+    {
+        var lookup = new Dictionary<int, int>(series.Count);
+        for (var i = 0; i < series.Count; i++)
+            lookup.TryAdd(series[i].BlockNumber, i);
+        return new(series, RoiVisualizationEngine.BuildRoiCurveChart(series),
+            RoiVisualizationEngine.FormatRoiSeriesSummary("离线 ROI", series), lookup);
+    }
+}
 
 internal sealed record ReplayRoiCalculationResult(
-    List<RoiCurvePoint> Series,
-    IReadOnlyList<FixedRoiTemporalSample> FixedSamples);
+    ReplayRoiCurve Curve,
+    IReadOnlyList<FixedRoiTemporalSample> FixedSamples,
+    IReadOnlyList<FixedRoiTemporalAnalysis> Analyses,
+    IReadOnlyDictionary<int, (int EpochIndex, int FrameIndex)> FixedFrameByBlock,
+    IReadOnlySet<int> TrustedNeutralBlocks);
 
 internal sealed record RoiSelectionSnapshot(
     int Revision,
@@ -82,4 +105,5 @@ internal sealed record RoiCurvePoint(
     double AreaWeight,
     double MinConductivity,
     double MaxConductivity,
-    RoiSelectionSnapshot RoiSelection);
+    RoiSelectionSnapshot RoiSelection,
+    string? MeasurementFlag = null);

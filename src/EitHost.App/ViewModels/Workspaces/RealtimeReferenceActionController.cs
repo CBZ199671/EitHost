@@ -1,3 +1,4 @@
+using EitHost.Core.Acquisition;
 using EitHost.Core.Application.Realtime;
 using EitHost.Core.Demodulation;
 using EitHost.Core.Diagnostics.ElectrodeContact;
@@ -33,6 +34,31 @@ internal sealed class RealtimeReferenceActionController
         this.sessions = sessions ?? throw new ArgumentNullException(nameof(sessions));
         this.synchronizedActionGate = synchronizedActionGate ?? throw new ArgumentNullException(nameof(synchronizedActionGate));
         this.callbacks = callbacks ?? throw new ArgumentNullException(nameof(callbacks));
+        sessions.StateCompleted += ReleaseIncompleteGroup;
+    }
+
+    private void ReleaseIncompleteGroup(RealtimeRunState departing)
+    {
+        var pending = departing.ReplacementReferenceActionGroupId;
+        var active = departing.ActiveReferenceActionGroupId;
+        if (pending is null && active is null) return;
+        var released = false;
+        lock (synchronizedActionGate)
+        {
+            foreach (var peer in sessions.States)
+            {
+                if (peer.ReplacementReferenceSynchronizedSetCount <= 1 ||
+                    peer.ReplacementReferenceActionGroupId is not { } group ||
+                    (group != pending && group != active)) continue;
+                peer.ClearReplacementPreparation();
+                released = true;
+            }
+        }
+        if (!released) return;
+        workspace.SynchronizedReferenceSummary =
+            $"{departing.SetLabel} 已停止，已取消本组尚未切换的参考。已生效的参考保持不变。";
+        RefreshWindowOptions();
+        callbacks.RefreshPresentation();
     }
 
     internal string ManualActionText
@@ -87,7 +113,7 @@ internal sealed class RealtimeReferenceActionController
         }
     }
 
-    internal bool ShouldShowSynchronizedControls => sessions.States.Count(state => state.IsActive) >= 2;
+    internal bool ShouldShowSynchronizedControls => sessions.States.Count(state => state.IsActive && !state.IsStopRequested) >= 2;
 
     internal void OnSelectedWindowChanged(RealtimeReferenceWindowOption? option)
     {
@@ -102,7 +128,11 @@ internal sealed class RealtimeReferenceActionController
 
     internal void RefreshWindowOptions(string? requestedLabel = null)
     {
-        var label = requestedLabel ?? callbacks.SelectedSetLabel();
+        var selected = callbacks.SelectedSetLabel();
+        // A background layer must not populate the visible device's selector.
+        if (requestedLabel is not null && selected is not null &&
+            !string.Equals(requestedLabel, selected, StringComparison.OrdinalIgnoreCase)) return;
+        var label = requestedLabel ?? selected;
         if (label is null ||
             !sessions.TryGetState(label, out var state) ||
             state.Config is null)
@@ -130,15 +160,15 @@ internal sealed class RealtimeReferenceActionController
         int candidateCount;
         lock (state.ReferenceCandidateGate)
         {
-            automaticWindow = state.ReferenceCandidateHistory.BuildAutomaticWindow(
+            automaticWindow = state.ReferenceCandidateContinuityBreakPending ? null : state.ReferenceCandidateHistory.BuildAutomaticWindow(
                 cutoff,
                 requiredFrameCount,
                 minimumSequenceExclusive: minimumSequenceExclusive,
                 maximumFrameCount: preparingReplacement ? ReplacementReferenceFrames : null);
-            windows = state.ReferenceCandidateHistory.BuildRepresentativeWindows(
+            windows = automaticWindow is null ? [] : state.ReferenceCandidateHistory.BuildRepresentativeWindows(
                 requiredFrameCount,
                 minimumSequenceExclusive: minimumSequenceExclusive);
-            candidateCount = preparingReplacement
+            candidateCount = state.ReferenceCandidateContinuityBreakPending ? 0 : preparingReplacement
                 ? state.ReferenceCandidateHistory.CountLatestContiguousCandidates(
                     cutoff,
                     minimumSequenceExclusive)
@@ -193,6 +223,8 @@ internal sealed class RealtimeReferenceActionController
 
         if (state.ReplacementPreparedReference is { } prepared)
         {
+            if (state.ReplacementReferenceSynchronizedSetCount > 1)
+                return "多集合同步参考已准备，尚未切换，请统一确认或全部取消。";
             return $"重锁：新参考已准备（{prepared.FrameCount} 帧），旧 e{state.ReferenceEpoch} 仍在运行；请确认切换或取消。";
         }
 
@@ -220,7 +252,7 @@ internal sealed class RealtimeReferenceActionController
         var label = callbacks.SelectedSetLabel();
         return label is not null &&
             sessions.TryGetState(label, out var state) &&
-            state.IsActive &&
+            state.IsActive && !state.IsStopRequested && !state.ReferenceCandidateContinuityBreakPending &&
             (state.ReferenceVoltage208 is null || state.ReferenceIsProvisional || state.ReplacementReferenceCollecting) &&
             state.ReplacementReferenceSynchronizedSetCount <= 1 &&
             state.AutomaticReferenceWindow is not null &&
@@ -233,7 +265,7 @@ internal sealed class RealtimeReferenceActionController
         var label = callbacks.SelectedSetLabel();
         return label is not null &&
             sessions.TryGetState(label, out var state) &&
-            state.IsActive &&
+            state.IsActive && !state.IsStopRequested && !state.ReferenceCandidateContinuityBreakPending &&
             (state.ReferenceVoltage208 is null || state.ReferenceIsProvisional || state.ReplacementReferenceCollecting) &&
             state.ReplacementReferenceSynchronizedSetCount <= 1 &&
             state.SelectedReferenceWindow is not null &&
@@ -246,7 +278,7 @@ internal sealed class RealtimeReferenceActionController
         var label = callbacks.SelectedSetLabel();
         if (label is null ||
             !sessions.TryGetState(label, out var state) ||
-            !state.IsActive ||
+            !state.IsActive || state.IsStopRequested || state.ReplacementReferenceCollecting ||
             state.ReferenceVoltage208 is null)
         {
             callbacks.PublishStatus("当前没有可在后台重锁的有效实时参考。");
@@ -282,7 +314,7 @@ internal sealed class RealtimeReferenceActionController
         var label = callbacks.SelectedSetLabel();
         return label is not null &&
             sessions.TryGetState(label, out var state) &&
-            state.IsActive &&
+            state.IsActive && !state.IsStopRequested &&
             state.ReferenceVoltage208 is not null &&
             !state.ReplacementReferenceCollecting;
     }
@@ -290,7 +322,7 @@ internal sealed class RealtimeReferenceActionController
     internal void ConfirmReferenceSwitch()
     {
         var label = callbacks.SelectedSetLabel();
-        if (label is null || !sessions.TryGetState(label, out var state))
+        if (label is null || !sessions.TryGetState(label, out var state) || state.IsStopRequested || !state.IsActive)
         {
             return;
         }
@@ -329,7 +361,7 @@ internal sealed class RealtimeReferenceActionController
         var label = callbacks.SelectedSetLabel();
         return label is not null &&
             sessions.TryGetState(label, out var state) &&
-            state.IsActive &&
+            state.IsActive && !state.IsStopRequested &&
             state.ReplacementReferenceCollecting &&
             state.ReplacementPreparedReference is not null &&
             state.ReplacementReferenceSynchronizedSetCount <= 1 &&
@@ -400,7 +432,7 @@ internal sealed class RealtimeReferenceActionController
         }
 
         var blocked = activeStates
-            .Where(state => state.Config is null ||
+            .Where(state => state.Config is null || state.IsStopRequested ||
                 state.ReferenceVoltage208 is null ||
                 state.ReferenceInvalidated ||
                 state.ReplacementReferenceCollecting)
@@ -419,29 +451,48 @@ internal sealed class RealtimeReferenceActionController
         var windowsBySet = new Dictionary<string, IReadOnlyList<EcdCwrReferenceWindow>>(StringComparer.OrdinalIgnoreCase);
         var snapshots = new Dictionary<string, SynchronizedReferenceSnapshot>(StringComparer.OrdinalIgnoreCase);
         var preparingSet = "";
+        void FreezeWindow(RealtimeRunState state, EcdCwrReferenceWindow? window)
+        {
+            preparingSet = state.SetLabel;
+            windowsBySet[state.SetLabel] = window is null ? [] : [window];
+            if (window is null) return;
+            snapshots[state.SetLabel] = new SynchronizedReferenceSnapshot(
+                state, state.ReferenceCandidateHistory.ResolveObservations(window).ToArray(),
+                window.SourceCandidateIds.Select(sourceId =>
+                    state.ReferenceCandidateFrameBySourceId.TryGetValue(sourceId, out var frame)
+                        ? frame
+                        : throw new InvalidOperationException($"Reference frame '{sourceId}' is unavailable."))
+                    .ToArray());
+        }
+
         try
         {
-            foreach (var state in activeStates)
+            if (activeStates.Length == 2 && activeStates[0].Config!.TimeDivisionGroup is { } group &&
+                activeStates[1].Config!.TimeDivisionGroup == group)
             {
-                preparingSet = state.SetLabel;
-                lock (state.ReferenceCandidateGate)
+                var first = activeStates[0];
+                var second = activeStates[1];
+                // Lock by set label. Copy both payloads now; robust fitting stays outside the locks.
+                lock (first.ReferenceCandidateGate)
+                lock (second.ReferenceCandidateGate)
                 {
-                    var automaticWindow = state.ReferenceCandidateHistory.BuildAutomaticWindow(
-                        actionAt,
-                        MinimumReferenceFrames);
-                    windowsBySet[state.SetLabel] = automaticWindow is null ? [] : [automaticWindow];
-                    if (automaticWindow is null) continue;
-
-                    // Freeze each window and its payload together, before another set's preparation
-                    // lets acquisition evict these source IDs from the rolling candidate history.
-                    snapshots[state.SetLabel] = new SynchronizedReferenceSnapshot(
-                        state,
-                        state.ReferenceCandidateHistory.ResolveObservations(automaticWindow).ToArray(),
-                        automaticWindow.SourceCandidateIds.Select(sourceId =>
-                            state.ReferenceCandidateFrameBySourceId.TryGetValue(sourceId, out var frame)
-                                ? frame
-                                : throw new InvalidOperationException($"Reference frame '{sourceId}' is unavailable."))
-                            .ToArray());
+                    var pair = first.ReferenceCandidateContinuityBreakPending || second.ReferenceCandidateContinuityBreakPending
+                        ? null : EcdCwrReferenceCandidateHistory.BuildTimeDivisionWindows(
+                            first.ReferenceCandidateHistory, second.ReferenceCandidateHistory, actionAt,
+                            MinimumReferenceFrames, Pseudo3dAcquisitionProfile.FramesPerBlock);
+                    FreezeWindow(first, pair?.First);
+                    FreezeWindow(second, pair?.Second);
+                }
+            }
+            else
+            {
+                foreach (var state in activeStates)
+                {
+                    lock (state.ReferenceCandidateGate)
+                    {
+                        FreezeWindow(state, state.ReferenceCandidateContinuityBreakPending ? null :
+                            state.ReferenceCandidateHistory.BuildAutomaticWindow(actionAt, MinimumReferenceFrames));
+                    }
                 }
             }
         }
@@ -474,13 +525,15 @@ internal sealed class RealtimeReferenceActionController
                 preparingSet = selection.SetLabel;
                 var snapshot = snapshots[selection.SetLabel];
 
-                prepared.Add(new SynchronizedPreparedReference(
-                    snapshot.State,
-                    selection,
-                    new EcdCwrRobustReferenceBuilder().CreateFromObservations(
-                        snapshot.Observations,
-                        RealtimeReferenceLifecycleController.CreateRobustReferenceOptions(snapshot.State.Config!)),
-                    snapshot.Frames));
+                var reference = new EcdCwrRobustReferenceBuilder().CreateFromObservations(
+                    snapshot.Observations,
+                    RealtimeReferenceLifecycleController.CreateRobustReferenceOptions(snapshot.State.Config!));
+                var window = selection.Window.WithReferenceTime(reference);
+                prepared.Add(new SynchronizedPreparedReference(snapshot.State, selection with
+                {
+                    Window = window,
+                    WindowSkewMilliseconds = (window.EffectiveReferenceAt - plan.CommonActionAt).TotalMilliseconds
+                }, reference, snapshot.Frames));
             }
         }
         catch (InvalidOperationException ex)
@@ -493,7 +546,8 @@ internal sealed class RealtimeReferenceActionController
 
         lock (synchronizedActionGate)
         {
-            if (prepared.Any(item => !item.State.IsActive ||
+            if (prepared.Any(item => !item.State.IsActive || item.State.IsStopRequested ||
+                item.State.ReferenceCandidateContinuityBreakPending ||
                 item.State.ReferenceVoltage208 is null ||
                 item.State.ReferenceInvalidated ||
                 item.State.ReplacementReferenceCollecting))
@@ -524,15 +578,17 @@ internal sealed class RealtimeReferenceActionController
             }
         }
 
+        var drift = prepared.Any(item => item.Reference.UsesWindowEnd);
         workspace.SynchronizedReferenceSummary =
             $"多集合同步待确认 · action {plan.ActionGroupId[..8]} · {plan.CommonActionAt.ToLocalTime():HH:mm:ss.fff}\n" +
+            (drift ? "检测到参考窗口漂移，已估计窗口末端的参考。\n" : "") +
             string.Join(
                 "\n",
                 prepared.Select(item =>
                     $"{item.State.SetLabel}: {item.Selection.Window.StartedAt.ToLocalTime():HH:mm:ss.fff}–" +
                     $"{item.Selection.Window.EndedAt.ToLocalTime():HH:mm:ss.fff} · " +
                     $"输入 {item.Selection.Window.FrameCount} / 保留 {item.Reference.FrameCount} / 剔除 {item.Reference.RejectedFrameCount} 帧 · " +
-                    $"窗口 skew {item.Selection.WindowSkewMilliseconds / 1000.0:+0.000;-0.000;0.000}s"));
+                    $"{(item.Reference.UsesWindowEnd ? "末段拟合" : "整窗统计")} · 窗口 skew {item.Selection.WindowSkewMilliseconds / 1000.0:+0.000;-0.000;0.000}s"));
         workspace.ReferenceRelockStateText =
             $"多集合同步：{prepared.Count} 个集合均已准备；尚未切换，请统一确认或取消。";
         callbacks.PublishStatus($"多集合同步参考已准备：{prepared.Count} 个集合，尚未切换。");
@@ -544,11 +600,12 @@ internal sealed class RealtimeReferenceActionController
     {
         var activeStates = sessions.States.Where(state => state.IsActive).ToArray();
         return activeStates.Length >= 2 &&
-            activeStates.All(state => state.Config is not null &&
+            activeStates.All(state => state.Config is not null && !state.IsStopRequested &&
+                !state.ReferenceCandidateContinuityBreakPending &&
                 state.ReferenceVoltage208 is not null &&
                 !state.ReferenceInvalidated &&
                 !state.ReplacementReferenceCollecting) &&
-            !sessions.States.Any(state => state.ReplacementReferenceActionGroupId is not null);
+            !activeStates.Any(state => state.ReplacementReferenceActionGroupId is not null);
     }
 
     internal void ConfirmSynchronizedReferenceSwitch()
@@ -563,7 +620,7 @@ internal sealed class RealtimeReferenceActionController
                 callbacks.PublishStatus("多集合同步确认失败：准备组不完整，未切换任何集合。");
                 return;
             }
-            if (states.Any(state => state.ReferenceInvalidated))
+            if (states.Any(state => state.ReferenceInvalidated || state.IsStopRequested))
             {
                 callbacks.PublishStatus("多集合同步确认失败：参考失效；请重新开始重锁。");
                 return;
@@ -593,7 +650,7 @@ internal sealed class RealtimeReferenceActionController
         {
             var states = GetPreparedSynchronizedReferenceStates();
             return IsCompleteSynchronizedReferenceGroup(states) &&
-                states.All(state => !state.ReferenceInvalidated) &&
+                states.All(state => !state.ReferenceInvalidated && !state.IsStopRequested) &&
                 states.All(state => Volatile.Read(ref state.ReplacementSwitchRequested) == 0);
         }
     }
@@ -652,7 +709,7 @@ internal sealed class RealtimeReferenceActionController
     private void UseReference(bool useSelectedWindow)
     {
         var label = callbacks.SelectedSetLabel();
-        if (label is null || !sessions.TryGetState(label, out var state) || !state.IsActive)
+        if (label is null || !sessions.TryGetState(label, out var state) || !state.IsActive || state.IsStopRequested)
         {
             callbacks.PublishStatus("当前没有可锁定参考的实时采集。");
             return;
@@ -705,7 +762,7 @@ internal sealed class RealtimeReferenceActionController
         {
             lock (state.ReferenceCandidateGate)
             {
-                selectedWindow = state.ReferenceCandidateHistory.BuildAutomaticWindow(
+                selectedWindow = state.ReferenceCandidateContinuityBreakPending ? null : state.ReferenceCandidateHistory.BuildAutomaticWindow(
                     actionAt,
                     requiredFrameCount,
                     minimumSequenceExclusive: minimumSequenceExclusive,
@@ -730,6 +787,8 @@ internal sealed class RealtimeReferenceActionController
         {
             lock (state.ReferenceCandidateGate)
             {
+                if (state.ReferenceCandidateContinuityBreakPending)
+                    throw new InvalidOperationException("候选数据已中断，请等待新的连续参考窗口。");
                 if (preparingReplacement &&
                     (selectedWindow.FrameCount != ReplacementReferenceFrames ||
                      !state.ReferenceCandidateHistory.IsWindowAfterSequence(
@@ -762,6 +821,7 @@ internal sealed class RealtimeReferenceActionController
                 preparedReference = new EcdCwrRobustReferenceBuilder().CreateFromObservations(
                     observations,
                     RealtimeReferenceLifecycleController.CreateRobustReferenceOptions(config));
+                selectedWindow = selectedWindow.WithReferenceTime(preparedReference);
             }
             catch (InvalidOperationException ex)
             {
@@ -838,7 +898,8 @@ internal sealed class RealtimeReferenceActionController
     private RealtimeRunState[] GetPreparedSynchronizedReferenceStates()
     {
         var groups = sessions.States
-            .Where(state => state.ReplacementReferenceCollecting && state.ReplacementReferenceActionGroupId is not null)
+            .Where(state => state.IsActive && state.ReplacementReferenceCollecting &&
+                state.ReplacementReferenceSynchronizedSetCount > 1 && state.ReplacementReferenceActionGroupId is not null)
             .GroupBy(state => state.ReplacementReferenceActionGroupId!, StringComparer.Ordinal)
             .OrderByDescending(group => group.Count())
             .ToArray();

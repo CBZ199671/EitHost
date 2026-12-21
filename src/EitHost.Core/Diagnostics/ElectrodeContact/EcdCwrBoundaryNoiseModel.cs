@@ -27,6 +27,9 @@ public sealed record EcdCwrBoundaryNoiseModel(
     int ReferenceFrameCount,
     string NoiseEstimationPolicy = "raw_reference_dispersion-v1")
 {
+    // Measured during preparation only. Never used to raise the detection threshold.
+    public double ReferenceDriftScore { get; init; }
+
     public double CalculateGlobalScore(IReadOnlyList<double> voltage208)
     {
         ValidateVoltage(voltage208);
@@ -314,7 +317,19 @@ public sealed record EcdCwrBoundaryChangeDecision(
     double GlobalScore,
     double Threshold,
     int ExcursionCount,
-    int ConsecutiveChangeCount);
+    int ConsecutiveChangeCount)
+{
+    public string Component { get; init; } = "amplitude";
+    public int RequiredConsecutiveChanges { get; init; } = 3;
+    public double ReferenceDriftScore { get; init; }
+    // The score and Action still describe this observation. This separate
+    // bit only applies after a confirmed image under the same reference.
+    public bool IsMeasuredContinuation { get; init; }
+}
+
+public sealed record EcdCwrComplexBoundaryNoise(
+    EcdCwrBoundaryNoiseModel Real,
+    EcdCwrBoundaryNoiseModel Imaginary);
 
 public sealed record EcdCwrBoundaryChangeReconstructionDisposition(
     bool ScheduleInverseReconstruction,
@@ -322,17 +337,21 @@ public sealed record EcdCwrBoundaryChangeReconstructionDisposition(
     bool HoldDynamicState,
     bool UseZeroDifferenceInput)
 {
+    public const string MeasuredLayerPolicy = "tdm-measured-after-confirmation-v2";
+
     public static EcdCwrBoundaryChangeReconstructionDisposition FromDecision(
         EcdCwrBoundaryChangeDecision decision,
         bool requireCurrentNeutralLayer = false)
     {
         ArgumentNullException.ThrowIfNull(decision);
-        var trustedChange = decision.Action == EcdCwrBoundaryChangeAction.Change;
+        // Keep the initial neutral plane. Once imaging has started, a quiet
+        // observation must not reset the solver or replace the ROI with 1.
+        var useMeasurement = decision.IsMeasuredContinuation || decision.Action == EcdCwrBoundaryChangeAction.Change;
         return new EcdCwrBoundaryChangeReconstructionDisposition(
-            ScheduleInverseReconstruction: trustedChange || requireCurrentNeutralLayer,
-            RenderNeutralTrustedImage: !trustedChange,
-            HoldDynamicState: !trustedChange,
-            UseZeroDifferenceInput: !trustedChange);
+            ScheduleInverseReconstruction: useMeasurement || requireCurrentNeutralLayer,
+            RenderNeutralTrustedImage: !useMeasurement,
+            HoldDynamicState: !useMeasurement,
+            UseZeroDifferenceInput: !useMeasurement);
     }
 
     public double[] CreateTrustedTarget(
@@ -360,17 +379,55 @@ public sealed class EcdCwrBoundaryChangeGate
 {
     private readonly EcdCwrBoundaryNoiseModel model;
     private readonly EcdCwrBoundaryNoiseModelOptions options;
+    private readonly EcdCwrComplexBoundaryNoise? complexNoise;
     private int consecutiveChanges;
+    private int consecutiveRealChanges;
+    private int consecutiveImaginaryChanges;
 
     public EcdCwrBoundaryChangeGate(
         EcdCwrBoundaryNoiseModel model,
-        EcdCwrBoundaryNoiseModelOptions? options = null)
+        EcdCwrBoundaryNoiseModelOptions? options = null,
+        EcdCwrComplexBoundaryNoise? complexNoise = null)
     {
         this.model = model ?? throw new ArgumentNullException(nameof(model));
         this.options = options ?? new EcdCwrBoundaryNoiseModelOptions();
+        this.complexNoise = complexNoise;
     }
 
-    public EcdCwrBoundaryChangeDecision Evaluate(IReadOnlyList<double> targetVoltage208)
+    public bool SupportsComplex => complexNoise is not null;
+
+    public EcdCwrBoundaryChangeDecision Evaluate(IReadOnlyList<double> targetVoltage208) =>
+        EvaluateComponent(model, targetVoltage208, ref consecutiveChanges);
+
+    // A phase-only signal can be strong with exactly zero amplitude change. Keep
+    // independent persistence counters so unrelated excursions cannot add up.
+    public EcdCwrBoundaryChangeDecision EvaluateComplex(
+        IReadOnlyList<double> amplitude, IReadOnlyList<double> real, IReadOnlyList<double> imaginary)
+    {
+        if (complexNoise is null)
+            throw new InvalidOperationException("Complex change detection requires both reference noise models.");
+        try
+        {
+            var a = Evaluate(amplitude);
+            var r = EvaluateComponent(complexNoise.Real, real, ref consecutiveRealChanges) with { Component = "real" };
+            var i = EvaluateComponent(complexNoise.Imaginary, imaginary, ref consecutiveImaginaryChanges) with { Component = "imaginary" };
+            return Stronger(Stronger(a, r), i);
+        }
+        catch (ArgumentException)
+        {
+            // A malformed component breaks the whole observation, including
+            // components which were already counted before the failure.
+            Reset();
+            throw;
+        }
+
+        static EcdCwrBoundaryChangeDecision Stronger(EcdCwrBoundaryChangeDecision left, EcdCwrBoundaryChangeDecision right) =>
+            right.Action > left.Action || (right.Action == left.Action &&
+                right.GlobalScore / right.Threshold > left.GlobalScore / left.Threshold) ? right : left;
+    }
+
+    private EcdCwrBoundaryChangeDecision EvaluateComponent(
+        EcdCwrBoundaryNoiseModel model, IReadOnlyList<double> targetVoltage208, ref int consecutiveChanges)
     {
         var score = model.CalculateGlobalScore(targetVoltage208);
         var excursions = model.CountExcursions(targetVoltage208, options.ChannelExcursionThreshold);
@@ -397,11 +454,17 @@ public sealed class EcdCwrBoundaryChangeGate
             score,
             model.GlobalScoreThreshold,
             excursions,
-            consecutiveChanges);
+            consecutiveChanges)
+        {
+            ReferenceDriftScore = model.ReferenceDriftScore,
+            RequiredConsecutiveChanges = options.RequiredConsecutiveChanges
+        };
     }
 
     public void Reset()
     {
         consecutiveChanges = 0;
+        consecutiveRealChanges = 0;
+        consecutiveImaginaryChanges = 0;
     }
 }

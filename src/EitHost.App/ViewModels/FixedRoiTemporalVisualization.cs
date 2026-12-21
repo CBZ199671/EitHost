@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using EitHost.Core.Analysis;
+using EitHost.Core.Diagnostics.ElectrodeContact;
 
 namespace EitHost.App.ViewModels;
 
@@ -72,6 +73,8 @@ public sealed record FixedRoiTemporalVisualSnapshot(
     string MetricsSummary,
     string AngularSummary)
 {
+    public RoiObservationTrace? Observation { get; init; }
+
     public Visibility CentroidVisibility => HasCentroid ? Visibility.Visible : Visibility.Collapsed;
 
     public static FixedRoiTemporalVisualSnapshot Empty { get; } = new(
@@ -94,6 +97,8 @@ public static class FixedRoiTemporalVisualization
 {
     public const string ActivityMapMode = "activity";
     public const string ArrivalMapMode = "arrival";
+    public const string QualityLegend = "紫色为告警实测，灰色为缺测或无基线";
+    public const string AngularLegend = "蓝负、白零、橙正（z ±5） · " + QualityLegend;
 
     private const int HeatmapMaximumWidth = VisualizationGeometry.HeatmapMaximumWidth;
     private const double CurveCanvasWidth = VisualizationGeometry.DefaultPlotCanvasWidth;
@@ -102,6 +107,7 @@ public static class FixedRoiTemporalVisualization
     private static readonly Color PositiveColor = Color.FromRgb(249, 115, 22);
     private static readonly Color NeutralColor = Color.FromRgb(248, 250, 252);
     private static readonly Color MissingColor = Color.FromRgb(100, 116, 139);
+    private static readonly Color ObservationColor = Color.FromRgb(139, 80, 200);
     private static readonly ConcurrentDictionary<uint, SolidColorBrush> BrushCache = new();
     private static readonly object MapGeometryCacheGate = new();
     private const int MapGeometryCacheCapacity = 8;
@@ -116,7 +122,27 @@ public static class FixedRoiTemporalVisualization
         int angularRingNumber,
         string? mapMode,
         double canvasSize,
-        double paddingPixels)
+        double paddingPixels) =>
+        Build(grid, analysis, selectedCell, requestedFrameIndex, angularRingNumber, mapMode, canvasSize, paddingPixels, null);
+
+    // One instance per published playback calculation. Only the serial render
+    // worker accesses it. Never share mutable WPF map items between frames.
+    internal sealed class PlaybackCache
+    {
+        internal FixedRoiGrid? Grid;
+        internal FixedRoiTemporalAnalysis? Analysis;
+        internal string? Cell;
+        internal int Ring;
+        internal IReadOnlyList<FixedRoiContextCurveVisual>? Context;
+        internal ImageSource? Radial;
+        internal ImageSource? Angular;
+        internal RoiObservationTrace? Observation;
+    }
+
+    internal static FixedRoiTemporalVisualSnapshot Build(
+        FixedRoiGrid grid, FixedRoiTemporalAnalysis analysis, FixedRoiCell selectedCell,
+        int requestedFrameIndex, int angularRingNumber, string? mapMode,
+        double canvasSize, double paddingPixels, PlaybackCache? cache)
     {
         ArgumentNullException.ThrowIfNull(grid);
         ArgumentNullException.ThrowIfNull(analysis);
@@ -130,10 +156,16 @@ public static class FixedRoiTemporalVisualization
         var frame = analysis.Frames[frameIndex];
         var arrivalMode = string.Equals(mapMode, ArrivalMapMode, StringComparison.OrdinalIgnoreCase);
         var mapCells = BuildMapCells(grid, analysis, frame, arrivalMode, canvasSize, paddingPixels);
-        var contextCurves = BuildContextCurves(grid, analysis, selectedCell);
-        var radialHeatmap = BuildRadialHeatmap(grid, analysis);
         var normalizedRing = Math.Clamp(angularRingNumber, 1, grid.RingCount);
-        var angularHeatmap = BuildAngularHeatmap(grid, analysis, normalizedRing);
+        var sameAnalysis = cache is not null && ReferenceEquals(cache.Grid, grid) &&
+            ReferenceEquals(cache.Analysis, analysis);
+        var sameCell = sameAnalysis && cache!.Cell == selectedCell.Id;
+        var contextCurves = sameCell ? cache!.Context! : BuildContextCurves(grid, analysis, selectedCell);
+        var sameRing = sameAnalysis && cache!.Ring == normalizedRing;
+        var columns = sameRing ? [] : HeatmapColumns(analysis.Frames);
+        var radialHeatmap = sameAnalysis ? cache!.Radial : BuildHeatmap(grid, analysis, columns);
+        var angularHeatmap = sameRing ? cache!.Angular :
+            BuildHeatmap(grid, analysis, columns, grid.GetRingCells(normalizedRing));
         var trajectory = BuildCentroidTrajectory(
             analysis,
             frameIndex,
@@ -143,6 +175,20 @@ public static class FixedRoiTemporalVisualization
             out var centroidLeft,
             out var centroidTop);
         var axis = FormatTimeAxis(analysis.Frames);
+        var selectedIndex = analysis.GetCellIndex(selectedCell.Id);
+        var observation = sameCell ? cache!.Observation : RoiObservationTrace.Create(analysis.Frames,
+            static f => f.MeasurementFlag, f => f.RawMeanConductivity[selectedIndex], CanConnectFrames, padding: 0);
+        if (cache is not null)
+        {
+            cache.Grid = grid;
+            cache.Analysis = analysis;
+            cache.Cell = selectedCell.Id;
+            cache.Ring = normalizedRing;
+            cache.Context = contextCurves;
+            cache.Radial = radialHeatmap;
+            cache.Angular = angularHeatmap;
+            cache.Observation = observation;
+        }
         var metrics = FormatMetricsSummary(grid, analysis, frame, selectedCell, arrivalMode);
         var angularSummary = $"第 {normalizedRing} 环 · {grid.GetRingCells(normalizedRing).Count} 区 · 上=S01，向下按逆时针递增";
         return new FixedRoiTemporalVisualSnapshot(
@@ -158,7 +204,10 @@ public static class FixedRoiTemporalVisualization
             axis.Middle,
             axis.End,
             metrics,
-            angularSummary);
+            angularSummary)
+        {
+            Observation = observation
+        };
     }
 
     public static Geometry CreateCellGeometry(
@@ -214,11 +263,13 @@ public static class FixedRoiTemporalVisualization
         double canvasSize,
         double paddingPixels)
     {
-        var arrived = analysis.Cells
-            .Where(cell => cell.ArrivalSecondsAfterBaseline is not null)
-            .Select(cell => cell.ArrivalSecondsAfterBaseline!.Value)
-            .ToArray();
-        var maximumArrivalSeconds = arrived.Length == 0 ? 1.0 : Math.Max(1.0e-9, arrived.Max());
+        var maximumArrivalSeconds = 1.0e-9;
+        if (arrivalMode)
+            foreach (var cell in analysis.Cells)
+                if (cell.ArrivalSecondsAfterBaseline is { } seconds)
+                    maximumArrivalSeconds = Math.Max(maximumArrivalSeconds, seconds);
+        var observing = frame.MeasurementFlag is not null && !ContactImagingPolicy.IsGap(frame.MeasurementFlag);
+        var flagText = ContactImagingPolicy.Describe(frame.MeasurementFlag);
         var geometries = GetMapCellGeometries(grid, canvasSize, paddingPixels);
         var visuals = new FixedRoiMapCellVisual[grid.Cells.Count];
         for (var index = 0; index < grid.Cells.Count; index++)
@@ -240,6 +291,13 @@ public static class FixedRoiTemporalVisualization
                     opacity = cell.IsCenter ? 0.20 : 0.34;
                 }
             }
+            else if (observing && HasReading(frame, index))
+            {
+                // No quantitative z is defined for an alarm. Leave the measured
+                // reconstruction visible beneath the interactive cell outline.
+                fill = Brushes.Transparent;
+                opacity = 0;
+            }
             else
             {
                 var z = frame.ZScores[index];
@@ -255,7 +313,7 @@ public static class FixedRoiTemporalVisualization
                 geometries[index],
                 fill,
                 opacity,
-                FormatCellTooltip(cell, frame, summary, index));
+                FormatCellTooltip(cell, frame, summary, index, flagText));
         }
 
         return visuals;
@@ -269,7 +327,7 @@ public static class FixedRoiTemporalVisualization
         var selectedIndex = analysis.GetCellIndex(selectedCell.Id);
         var context = new List<NamedSeries>
         {
-            new($"选中 {selectedCell.Id}", analysis.Frames.Select(frame => frame.ZScores[selectedIndex]).ToArray(), SeriesKind.Selected)
+            new($"选中 {selectedCell.Id}", frame => frame.ZScores[selectedIndex], SeriesKind.Selected)
         };
         var neighborCells = FindContextNeighbors(grid, selectedCell);
         foreach (var neighbor in neighborCells.Take(4))
@@ -277,17 +335,17 @@ public static class FixedRoiTemporalVisualization
             var index = analysis.GetCellIndex(neighbor.Id);
             context.Add(new NamedSeries(
                 $"邻近 {neighbor.Id}",
-                analysis.Frames.Select(frame => frame.ZScores[index]).ToArray(),
+                frame => frame.ZScores[index],
                 SeriesKind.Neighbor));
         }
 
         if (context.Count < 6)
         {
             context.Add(selectedCell.IsCenter
-                ? new NamedSeries("全域均值", analysis.Frames.Select(frame => frame.GlobalMeanZScore).ToArray(), SeriesKind.Mean)
+                ? new NamedSeries("全域均值", frame => frame.GlobalMeanZScore, SeriesKind.Mean)
                 : new NamedSeries(
                     $"第 {selectedCell.RingNumber} 环均值",
-                    analysis.Frames.Select(frame => frame.RingMeanZScores[selectedCell.RingNumber - 1]).ToArray(),
+                    frame => frame.RingMeanZScores[selectedCell.RingNumber - 1],
                     SeriesKind.Mean));
         }
 
@@ -316,7 +374,7 @@ public static class FixedRoiTemporalVisualization
             };
             visuals.Add(new FixedRoiContextCurveVisual(
                 series.Label,
-                BuildCurveGeometry(series.Values, analysis.Options.ZDisplayLimit),
+                BuildCurveGeometry(series.ValueAt, analysis.Frames, analysis.Options.ZDisplayLimit),
                 CreateBrush(color),
                 series.Kind == SeriesKind.Selected ? 2.8 : series.Kind == SeriesKind.Mean ? 2.0 : 1.35,
                 dash));
@@ -363,68 +421,57 @@ public static class FixedRoiTemporalVisualization
         return Math.Min(distance, (2.0 * Math.PI) - distance);
     }
 
-    private static ImageSource? BuildRadialHeatmap(FixedRoiGrid grid, FixedRoiTemporalAnalysis analysis)
+    private static bool HasReading(FixedRoiTemporalFrame frame, int index) =>
+        frame.SelectedMeshCellCounts[index] > 0 && double.IsFinite(frame.RawMeanConductivity[index]);
+
+    private static int[] HeatmapColumns(IReadOnlyList<FixedRoiTemporalFrame> frames)
     {
-        if (analysis.Frames.Count == 0)
-        {
-            return null;
-        }
+        var width = Math.Min(HeatmapMaximumWidth, frames.Count);
+        var columns = new int[width];
+        for (var x = 0; x < width; x++)
+            columns[x] = width == 1 ? 0 : (int)(((long)x * (frames.Count - 1) + (width - 1) / 2) / (width - 1));
+        if (width >= frames.Count || width < 3) return columns;
 
-        var values = new double[grid.RingCount, analysis.Frames.Count];
-        for (var row = 0; row < grid.RingCount; row++)
+        // Preserve the two endpoints. Inside each compressed time interval,
+        // show an outage ahead of a warning, and a warning ahead of normal data.
+        for (var i = 1; i < frames.Count - 1; i++)
         {
-            var ringIndex = grid.RingCount - row - 1;
-            for (var frame = 0; frame < analysis.Frames.Count; frame++)
-            {
-                values[row, frame] = analysis.Frames[frame].RingMeanZScores[ringIndex];
-            }
+            var flag = frames[i].MeasurementFlag;
+            if (flag is null) continue;
+            var x = Math.Clamp((int)(((long)i * (width - 1) + (frames.Count - 1) / 2) / (frames.Count - 1)),
+                1, width - 2);
+            if (!ContactImagingPolicy.IsGap(frames[columns[x]].MeasurementFlag)) columns[x] = i;
         }
-
-        return BuildHeatmap(values, analysis.Options.ZDisplayLimit, lowConfidenceLastRow: true);
+        return columns;
     }
 
-    private static ImageSource? BuildAngularHeatmap(
-        FixedRoiGrid grid,
-        FixedRoiTemporalAnalysis analysis,
-        int ringNumber)
+    private static ImageSource BuildHeatmap(FixedRoiGrid grid, FixedRoiTemporalAnalysis analysis, int[] columns,
+        IReadOnlyList<FixedRoiCell>? angularCells = null)
     {
-        if (analysis.Frames.Count == 0)
-        {
-            return null;
-        }
-
-        var cells = grid.GetRingCells(ringNumber);
-        var values = new double[cells.Count, analysis.Frames.Count];
-        for (var row = 0; row < cells.Count; row++)
-        {
-            var cellIndex = analysis.GetCellIndex(cells[row].Id);
-            for (var frame = 0; frame < analysis.Frames.Count; frame++)
-            {
-                values[row, frame] = analysis.Frames[frame].ZScores[cellIndex];
-            }
-        }
-
-        return BuildHeatmap(values, analysis.Options.ZDisplayLimit, lowConfidenceLastRow: ringNumber == 1);
-    }
-
-    private static ImageSource BuildHeatmap(double[,] values, double zLimit, bool lowConfidenceLastRow)
-    {
-        var rowCount = Math.Max(1, values.GetLength(0));
-        var frameCount = Math.Max(1, values.GetLength(1));
-        var width = Math.Min(HeatmapMaximumWidth, frameCount);
+        var width = columns.Length;
+        var rowCount = angularCells?.Count ?? grid.RingCount;
         var pixels = new int[checked(width * rowCount)];
-        for (var row = 0; row < rowCount; row++)
+        var lowConfidenceLastRow = angularCells is null || angularCells[0].IsCenter;
+        var cellIndexes = angularCells?.Select(cell => analysis.GetCellIndex(cell.Id)).ToArray();
+        var ringHasReading = new bool[grid.RingCount];
+        for (var x = 0; x < width; x++)
         {
-            for (var x = 0; x < width; x++)
+            var frame = analysis.Frames[columns[x]];
+            var observed = frame.MeasurementFlag is not null && !ContactImagingPolicy.IsGap(frame.MeasurementFlag);
+            if (observed && cellIndexes is null)
             {
-                var sourceFrame = Math.Min(frameCount - 1, (int)((long)x * frameCount / width));
-                var color = ColorForZ(values[row, sourceFrame], zLimit);
-                if (lowConfidenceLastRow && row == rowCount - 1)
-                {
-                    color = Interpolate(color, MissingColor, 0.45);
-                }
+                Array.Clear(ringHasReading);
+                for (var i = 0; i < grid.Cells.Count; i++)
+                    if (HasReading(frame, i)) ringHasReading[grid.Cells[i].RingNumber - 1] = true;
+            }
 
-                pixels[(row * width) + x] = ToArgb(color);
+            for (var row = 0; row < rowCount; row++)
+            {
+                var index = cellIndexes is null ? rowCount - row - 1 : cellIndexes[row];
+                var value = cellIndexes is null ? frame.RingMeanZScores[index] : frame.ZScores[index];
+                var warning = observed && (cellIndexes is null ? ringHasReading[index] : HasReading(frame, index));
+                pixels[(row * width) + x] = HeatmapPixel(value, analysis.Options.ZDisplayLimit,
+                    warning, lowConfidenceLastRow && row == rowCount - 1);
             }
         }
 
@@ -453,6 +500,9 @@ public static class FixedRoiTemporalVisualization
         hasCentroid = false;
         centroidLeft = 0.0;
         centroidTop = 0.0;
+        // Warning frames are skipped by the baseline estimator. The last usable
+        // baseline frame can therefore occur well after the nominal frame count.
+        if (currentFrameIndex <= analysis.BaselineEndSeriesIndex) return null;
         var center = new Point(canvasSize / 2.0, canvasSize / 2.0);
         var radius = (canvasSize / 2.0) - paddingPixels;
         var geometry = new StreamGeometry();
@@ -460,7 +510,7 @@ public static class FixedRoiTemporalVisualization
         var previousSign = FixedRoiActivitySign.None;
         using (var context = geometry.Open())
         {
-            for (var index = analysis.BaselineFrameCount; index <= currentFrameIndex; index++)
+            for (var index = analysis.BaselineEndSeriesIndex + 1; index <= currentFrameIndex; index++)
             {
                 var metrics = analysis.Frames[index].Propagation;
                 if (!metrics.HasValue)
@@ -474,7 +524,8 @@ public static class FixedRoiTemporalVisualization
                     center,
                     metrics.CentroidRadiusFraction * radius,
                     metrics.CentroidAngleRadians);
-                if (!hasFigure || previousSign != metrics.DominantSign)
+                if (!hasFigure || previousSign != metrics.DominantSign ||
+                    !CanConnectFrames(analysis.Frames[index - 1], analysis.Frames[index]))
                 {
                     context.BeginFigure(point, isFilled: false, isClosed: false);
                     hasFigure = true;
@@ -513,6 +564,15 @@ public static class FixedRoiTemporalVisualization
         var modeText = arrivalMode ? "到达时间图" : "动态 z 图";
         var selectedText = double.IsFinite(selectedZ) ? $"{selectedZ:+0.00;-0.00;0.00}" : "无值";
         var confidence = selectedCell.IsCenter ? " · 中心低置信度" : string.Empty;
+        if (frame.MeasurementFlag is not null)
+        {
+            var reason = ContactImagingPolicy.Describe(frame.MeasurementFlag);
+            if (ContactImagingPolicy.IsGap(frame.MeasurementFlag))
+                return $"{reason} · 本帧缺测 · 未更新基线、到达及峰值";
+            var reading = HasReading(frame, selectedIndex)
+                ? $"原始值 {FormatValue(frame.RawMeanConductivity[selectedIndex])}" : "分区无有效读数";
+            return $"{reason} · {selectedCell.Id} {reading} · 仅供观察，不计入基线、到达及峰值";
+        }
         if (!metrics.HasValue)
         {
             return $"{modeText} · 基线 {analysis.BaselineFrameCount}/10 帧 · {selectedCell.Id} z={selectedText} · 尚无连续 3 帧 |z|≥3 活动{confidence}";
@@ -533,9 +593,16 @@ public static class FixedRoiTemporalVisualization
         FixedRoiCell cell,
         FixedRoiTemporalFrame frame,
         FixedRoiTemporalCellSummary summary,
-        int index)
+        int index,
+        string flagText)
     {
+        if (ContactImagingPolicy.IsGap(frame.MeasurementFlag))
+            return $"{cell.Id} · 本帧缺测 · {flagText}";
+        if (!HasReading(frame, index))
+            return $"{cell.Id} · 分区无有效读数" + (flagText.Length == 0 ? "" : $" · {flagText}");
         var raw = FormatValue(frame.RawMeanConductivity[index]);
+        if (frame.MeasurementFlag is not null)
+            return $"{cell.Id} · 原始值 {raw} · {flagText} · 仅供观察";
         var delta = FormatSigned(frame.BaselineDelta[index]);
         var z = FormatSigned(frame.ZScores[index]);
         var arrival = summary.ArrivalSecondsAfterBaseline is { } seconds
@@ -545,28 +612,35 @@ public static class FixedRoiTemporalVisualization
         return $"{cell.Id} · 重构值={raw} · Δ={delta} · z={z} · 到达={arrival}{confidence}";
     }
 
-    private static Geometry BuildCurveGeometry(IReadOnlyList<double> values, double zLimit)
+    private static bool CanConnectFrames(FixedRoiTemporalFrame left, FixedRoiTemporalFrame right) =>
+        right.FrameIndex == left.FrameIndex + 1 && left.ReferenceEpoch == right.ReferenceEpoch &&
+        left.ReferenceLockKind == right.ReferenceLockKind;
+
+    private static Geometry BuildCurveGeometry(Func<FixedRoiTemporalFrame, double> valueAt,
+        IReadOnlyList<FixedRoiTemporalFrame> frames, double zLimit)
     {
         var geometry = new StreamGeometry();
         var hasFigure = false;
         using (var context = geometry.Open())
         {
-            for (var index = 0; index < values.Count; index++)
+            for (var index = 0; index < frames.Count; index++)
             {
-                var value = values[index];
+                var value = valueAt(frames[index]);
                 if (!double.IsFinite(value))
                 {
                     hasFigure = false;
                     continue;
                 }
 
-                var x = values.Count <= 1 ? 0.0 : index * CurveCanvasWidth / (values.Count - 1.0);
+                var x = frames.Count <= 1 ? 0.0 : index * CurveCanvasWidth / (frames.Count - 1.0);
                 var clamped = Math.Clamp(value, -zLimit, zLimit);
                 var y = (zLimit - clamped) * CurveCanvasHeight / (2.0 * zLimit);
                 var point = new Point(x, y);
-                if (!hasFigure)
+                if (!hasFigure || !CanConnectFrames(frames[index - 1], frames[index]))
                 {
-                    context.BeginFigure(point, isFilled: false, isClosed: false);
+                    var isolated = index + 1 == frames.Count || !CanConnectFrames(frames[index], frames[index + 1])
+                        || !double.IsFinite(valueAt(frames[index + 1]));
+                    RoiVisualizationEngine.BeginRoiSegment(context, point, isolated);
                     hasFigure = true;
                 }
                 else
@@ -609,11 +683,11 @@ public static class FixedRoiTemporalVisualization
     private static Color Interpolate(Color start, Color end, double amount)
     {
         var t = Math.Clamp(double.IsFinite(amount) ? amount : 0.0, 0.0, 1.0);
-        return Color.FromRgb(
-            (byte)Math.Round(start.R + ((end.R - start.R) * t)),
-            (byte)Math.Round(start.G + ((end.G - start.G) * t)),
-            (byte)Math.Round(start.B + ((end.B - start.B) * t)));
+        return Color.FromRgb(Blend(start.R, end.R, t), Blend(start.G, end.G, t), Blend(start.B, end.B, t));
     }
+
+    private static byte Blend(byte start, byte end, double amount) =>
+        (byte)Math.Round(start + ((end - start) * amount));
 
     private static Point CreatePoint(Point center, double radius, double angleRadians)
     {
@@ -702,9 +776,24 @@ public static class FixedRoiTemporalVisualization
         return freezable;
     }
 
-    private static int ToArgb(Color color)
+    // Bgra32 stores the interpolated sRGB bytes directly. Avoid converting every
+    // pixel to WPF's linear scRGB channels and then discarding those channels.
+    private static int HeatmapPixel(double value, double zLimit, bool warning, bool fade)
     {
-        return unchecked((int)(0xFF000000u | ((uint)color.R << 16) | ((uint)color.G << 8) | color.B));
+        var target = warning ? ObservationColor : !double.IsFinite(value) ? MissingColor
+            : value < 0 ? NegativeColor : PositiveColor;
+        var t = warning || !double.IsFinite(value) ? 1.0 : Math.Min(1.0, Math.Abs(value / zLimit));
+        var red = Blend(NeutralColor.R, target.R, t);
+        var green = Blend(NeutralColor.G, target.G, t);
+        var blue = Blend(NeutralColor.B, target.B, t);
+        if (fade)
+        {
+            red = Blend(red, MissingColor.R, 0.45);
+            green = Blend(green, MissingColor.G, 0.45);
+            blue = Blend(blue, MissingColor.B, 0.45);
+        }
+
+        return unchecked((int)(0xFF000000u | ((uint)red << 16) | ((uint)green << 8) | blue));
     }
 
     private static string FormatValue(double value)
@@ -719,7 +808,7 @@ public static class FixedRoiTemporalVisualization
             : "NaN";
     }
 
-    private sealed record NamedSeries(string Label, IReadOnlyList<double> Values, SeriesKind Kind);
+    private sealed record NamedSeries(string Label, Func<FixedRoiTemporalFrame, double> ValueAt, SeriesKind Kind);
 
     private sealed record MapGeometryCacheKey(
         string ProfileId,

@@ -296,6 +296,18 @@ public sealed class DerivedArtifactHdf5Writer
             };
             if (block.TimeDivision is { } stamp)
                 demod["time_division_json"] = JsonSerializer.Serialize(stamp);
+            if (!string.IsNullOrEmpty(block.MeasurementFlag))
+                demod["measurement_flag"] = block.MeasurementFlag;
+            if (!block.IsHighQuality && block.UniformIntegrationStable &&
+                block.TimeDivision is not { Qualified: false } &&
+                block.TrustedPartialAverage is { IncludesRejectedWindows: false,
+                    FiniteMeasurementCount: >= EcdCwrDegradedDemodulationSelector.MinimumTrustedMeasurementCount } trusted)
+            {
+                demod["trusted_amplitude_208"] = trusted.FlattenAmplitudesRowMajor();
+                demod["trusted_real_208"] = trusted.FlattenRealRowMajor();
+                demod["trusted_imaginary_208"] = trusted.FlattenImaginaryRowMajor();
+                demod["trusted_count_208"] = trusted.FlattenSampleCountsRowMajor();
+            }
             snapshot.Content["demod"] = demod;
             snapshot.Content["quality"] = new H5Group
             {
@@ -491,6 +503,15 @@ public sealed class DerivedArtifactHdf5Writer
             };
             if (file.LinkExists("/demod/time_division_json"))
                 demod["time_division_json"] = file.Dataset("/demod/time_division_json").Read<string>();
+            if (file.LinkExists("/demod/measurement_flag"))
+                demod["measurement_flag"] = file.Dataset("/demod/measurement_flag").Read<string>();
+            if (file.LinkExists("/demod/trusted_count_208"))
+            {
+                demod["trusted_amplitude_208"] = file.Dataset("/demod/trusted_amplitude_208").Read<double[]>();
+                demod["trusted_real_208"] = file.Dataset("/demod/trusted_real_208").Read<double[]>();
+                demod["trusted_imaginary_208"] = file.Dataset("/demod/trusted_imaginary_208").Read<double[]>();
+                demod["trusted_count_208"] = file.Dataset("/demod/trusted_count_208").Read<int[]>();
+            }
             snapshot.Content["demod"] = demod;
             snapshot.Content["quality"] = new H5Group
             {
@@ -684,6 +705,11 @@ public sealed class DerivedArtifactHdf5Writer
             "/demod/mean_full_real_256",
             "/demod/mean_full_imaginary_256",
             "/demod/time_division_json",
+            "/demod/measurement_flag",
+            "/demod/trusted_amplitude_208",
+            "/demod/trusted_real_208",
+            "/demod/trusted_imaginary_208",
+            "/demod/trusted_count_208",
             "/quality/weight",
             "/quality/is_high_quality",
             "/quality/accepted_frames",

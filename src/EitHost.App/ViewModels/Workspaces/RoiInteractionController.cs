@@ -25,6 +25,7 @@ internal sealed class RoiInteractionController : IDisposable
     private readonly RoiInteractionCallbacks callbacks;
     private readonly LatestOnlyAsyncWorker<RoiInteractionRebuildRequest> rebuildWorker;
     private long rebuildVersion;
+    private bool pendingCurveRebuild;
 
     internal RoiInteractionController(
         VisualizationWorkspaceViewModel workspace,
@@ -71,6 +72,8 @@ internal sealed class RoiInteractionController : IDisposable
 
     private void QueueRebuild(bool includeCurve)
     {
+        // Coalescing a ring/map redraw must not discard a pending cell selection.
+        pendingCurveRebuild |= includeCurve;
         var roi = RoiVisualizationEngine.CaptureSelection(workspace) with
         {
             CanvasSize = workspace.RoiImageCanvasSize
@@ -78,7 +81,7 @@ internal sealed class RoiInteractionController : IDisposable
         var version = Interlocked.Increment(ref rebuildVersion);
         rebuildWorker.TryPost(new RoiInteractionRebuildRequest(
             version,
-            includeCurve,
+            pendingCurveRebuild,
             roi,
             workspace.FixedRoiGrid,
             workspace.SelectedFixedRoiCell,
@@ -101,13 +104,14 @@ internal sealed class RoiInteractionController : IDisposable
         foreach (var item in realtimeSamples)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (request.Version != Volatile.Read(ref rebuildVersion)) return ValueTask.CompletedTask;
             var analysis = RoiVisualizationEngine.AnalyzeLatestFixedRoiEpoch(request.Grid, item.Samples);
             var series = request.IncludeCurve
                 ? RoiVisualizationEngine.CreateFixedRoiCurveSeries(
                     request.Grid,
                     item.SetLabel,
                     item.Samples,
-                    request.Roi)
+                    request.Roi, applyRealtimeFiltering: true)
                 : [];
             RoiCurveChart? chart = request.IncludeCurve
                 ? RoiVisualizationEngine.BuildRoiCurveChart(series)
@@ -124,6 +128,7 @@ internal sealed class RoiInteractionController : IDisposable
             rebuilt.Add(new RebuiltRoi(
                 item.SetLabel,
                 item.History,
+                item.Samples[^1].FrameIndex,
                 series,
                 new RealtimeRoiPreviewSnapshot(
                     chart?.Geometry,
@@ -134,10 +139,12 @@ internal sealed class RoiInteractionController : IDisposable
                     chart?.AxisMiddle ?? string.Empty,
                     chart?.AxisEnd ?? string.Empty,
                     request.IncludeCurve ? RoiVisualizationEngine.FormatRoiSeriesSummary("ROI 实时", series) : string.Empty,
-                    visual)));
+                    visual,
+                    chart?.Observation)));
         }
 
-        callbacks.PostToUi(() => ApplyRebuild(request, rebuilt));
+        if (request.Version == Volatile.Read(ref rebuildVersion) && !cancellationToken.IsCancellationRequested)
+            callbacks.PostToUi(() => ApplyRebuild(request, rebuilt));
         return ValueTask.CompletedTask;
     }
 
@@ -145,11 +152,13 @@ internal sealed class RoiInteractionController : IDisposable
         RoiInteractionRebuildRequest request,
         IReadOnlyList<RebuiltRoi> rebuilt)
     {
-        if (request.Version != Volatile.Read(ref rebuildVersion))
+        if (request.Version != Volatile.Read(ref rebuildVersion) ||
+            request.Roi.Revision != workspace.RoiDefinitionRevision)
         {
             return;
         }
 
+        pendingCurveRebuild = false;
         lock (previewState.Gate)
         {
             foreach (var item in rebuilt)
@@ -161,11 +170,41 @@ internal sealed class RoiInteractionController : IDisposable
                 }
 
                 var cache = previewState.GetOrCreateUnsafe(item.SetLabel);
+                if (history.Count == 0) continue;
+                var advanced = history[^1].FrameIndex != item.LastFrameIndex;
                 if (request.IncludeCurve)
                 {
+                    if (advanced)
+                    {
+                        // The rolling window keeps baseline and arrival frames.
+                        // Matching only by count drops those and revives evicted points.
+                        var cursor = 0;
+                        item.Series.RemoveAll(point =>
+                        {
+                            while (cursor < history.Count && history[cursor].FrameIndex < point.FrameIndex) cursor++;
+                            return cursor == history.Count || history[cursor].FrameIndex != point.FrameIndex;
+                        });
+                        if (previewState.RoiSeriesBySet.TryGetValue(item.SetLabel, out var current))
+                        {
+                            foreach (var point in current)
+                            {
+                                if (point.FrameIndex <= item.LastFrameIndex ||
+                                    point.RoiSelection.Revision != request.Roi.Revision) continue;
+                                item.Series.Add(point);
+                                RoiVisualizationEngine.ApplyRealtimeRoiFilteringUnsafe(item.Series);
+                            }
+                        }
+                    }
                     previewState.RoiSeriesBySet[item.SetLabel] = item.Series;
+                    if (item.Series.FindLast(point => point.NoiseBandReady && point.MeasurementFlag is null) is { } anchor)
+                        previewState.RoiNoiseAnchorsBySet[item.SetLabel] = anchor;
+                    else
+                        previewState.RoiNoiseAnchorsBySet.Remove(item.SetLabel);
+
+                    if (advanced) continue; // A fresher drawing is already queued.
                     cache.Roi = item.Snapshot;
                 }
+                else if (advanced) continue;
                 else if (cache.Roi is { } existing)
                 {
                     cache.Roi = existing with { FixedTemporal = item.Snapshot.FixedTemporal };
@@ -193,13 +232,16 @@ internal sealed class RoiInteractionController : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Increment(ref rebuildVersion);
         rebuildWorker.Cancel();
+        previewState.ClearAllRoi();
         rebuildWorker.DisposeAsync().AsTask().GetAwaiter().GetResult();
     }
 
     private sealed record RebuiltRoi(
         string SetLabel,
         List<FixedRoiTemporalSample> History,
+        int LastFrameIndex,
         List<RoiCurvePoint> Series,
         RealtimeRoiPreviewSnapshot Snapshot);
 
@@ -212,20 +254,21 @@ internal sealed class RoiInteractionController : IDisposable
         int RingNumber,
         string MapMode);
 
-    internal async Task SaveAsync()
+    internal async Task SaveAsync(object? sourcePage)
     {
         try
         {
-            var replayAnalyses = workspace.RoiMode == FixedNominalMode
+            var fromReplay = sourcePage is "replay" || sourcePage is null && HasReplayData();
+            var replayAnalyses = fromReplay && workspace.RoiMode == FixedNominalMode
                 ? replay.FixedRoiAnalyses.ToArray()
                 : [];
-            var realtimeSamples = workspace.RoiMode == FixedNominalMode && replayAnalyses.Length == 0
-                ? GetSelectedRealtimeFixedSamples()
-                : [];
-            if (replayAnalyses.Length > 0 || realtimeSamples.Count > 0)
+            var currentLabel = callbacks.SelectedSetLabel() ?? "realtime";
+            using var fixedSnapshot = !fromReplay && workspace.RoiMode == FixedNominalMode
+                ? previewState.CaptureFixed(currentLabel) : null;
+            if (replayAnalyses.Length > 0 || fixedSnapshot is { Count: > 0 })
             {
                 var isReplay = replayAnalyses.Length > 0;
-                var label = isReplay ? replay.ReplaySetLabel : callbacks.SelectedSetLabel() ?? "realtime";
+                var label = isReplay ? replay.ReplaySetLabel : currentLabel;
                 var source = isReplay ? replay.ReplayExportSource : label;
                 var grid = workspace.FixedRoiGrid;
                 var lane = isReplay ? replay.ReplayLane : null;
@@ -237,26 +280,30 @@ internal sealed class RoiInteractionController : IDisposable
 
                 var rows = await Task.Run(() =>
                 {
-                    var analyses = isReplay
-                        ? replayAnalyses
-                        : RoiVisualizationEngine.AnalyzeFixedRoiEpochSegments(grid, realtimeSamples);
-                    File.WriteAllText(path, RoiCsvExporter.BuildFixedTemporal(
-                        grid, label, analyses, lane, revision), Encoding.UTF8);
-                    return analyses.Sum(item => item.Frames.Count) * grid.Cells.Count;
+                    var frames = isReplay
+                        ? RoiCsvExporter.FromAnalyses(replayAnalyses)
+                        : FixedRoiTemporalAnalyzer.ForExport(grid, fixedSnapshot!.Read);
+                    WriteCsvAtomic(path, output =>
+                        RoiCsvExporter.WriteFixedTemporal(output, grid, label, frames, lane, revision));
+                    var count = isReplay ? replayAnalyses.Sum(item => item.Frames.Count) : fixedSnapshot!.Count;
+                    return (long)count * grid.Cells.Count;
                 }).ConfigureAwait(true);
                 callbacks.PublishStatus($"固定 ROI 时空长表已保存：{path}");
                 callbacks.LogExport($"{DateTime.Now:HH:mm:ss} fixed ROI temporal CSV saved {rows} rows {path}");
                 return;
             }
 
-            var (series, curveSource) = GetCurrentSeriesForSave();
-            if (series.Count == 0)
+            var replayCurve = fromReplay ? replay.RoiSeries.ToArray() : [];
+            var isReplayCurve = fromReplay;
+            using var curveSnapshot = isReplayCurve ? null : previewState.CaptureCurve(currentLabel);
+            var curveSource = isReplayCurve ? replay.ReplayExportSource : currentLabel;
+            var curveCount = isReplayCurve ? replayCurve.Length : curveSnapshot?.Count ?? 0;
+            if (curveCount == 0)
             {
                 callbacks.PublishStatus("当前没有可保存的 ROI 曲线。");
                 return;
             }
 
-            var isReplayCurve = replay.RoiSeries.Count > 0;
             var curveLane = isReplayCurve ? replay.ReplayLane : null;
             var curveRevision = isReplayCurve ? replay.ReplayRevisionId : null;
             if (callbacks.PromptSaveFile(CreateDefaultPath(curveSource), "CSV 文件 (*.csv)|*.csv|所有文件 (*.*)|*.*", ".csv") is not { } csvPath)
@@ -264,11 +311,11 @@ internal sealed class RoiInteractionController : IDisposable
                 return;
             }
 
-            await Task.Run(() => File.WriteAllText(
-                csvPath, RoiCsvExporter.BuildCurve(series, curveLane, curveRevision), Encoding.UTF8))
+            await Task.Run(() => WriteCsvAtomic(csvPath, output => RoiCsvExporter.WriteCurve(
+                output, isReplayCurve ? replayCurve : curveSnapshot!.Read(), curveLane, curveRevision)))
                 .ConfigureAwait(true);
             callbacks.PublishStatus($"ROI 曲线已保存：{csvPath}");
-            callbacks.LogExport($"{DateTime.Now:HH:mm:ss} ROI curve saved {series.Count} rows {csvPath}");
+            callbacks.LogExport($"{DateTime.Now:HH:mm:ss} ROI curve saved {curveCount} rows {csvPath}");
         }
         catch (Exception ex)
         {
@@ -277,12 +324,21 @@ internal sealed class RoiInteractionController : IDisposable
         }
     }
 
-    internal bool CanSave()
+    private bool HasReplayData() => workspace.RoiMode == FixedNominalMode
+        ? replay.FixedRoiAnalyses.Count > 0
+        : replay.RoiSeries.Count > 0;
+
+    internal bool CanSave(object? sourcePage)
     {
-        return replay.RoiSeries.Count > 0 ||
-            replay.FixedRoiSamples.Count > 0 ||
-            GetSelectedRealtimeSeries().Count > 0 ||
-            GetSelectedRealtimeFixedSamples().Count > 0;
+        if (sourcePage is "replay") return HasReplayData();
+        if (sourcePage is null && HasReplayData()) return true;
+        if (callbacks.SelectedSetLabel() is not { Length: > 0 } label) return false;
+        lock (previewState.Gate)
+        {
+            return workspace.RoiMode == FixedNominalMode
+                ? previewState.FixedRoiSamplesBySet.TryGetValue(label, out var samples) && samples.Count > 0
+                : previewState.RoiSeriesBySet.TryGetValue(label, out var curve) && curve.Count > 0;
+        }
     }
 
     internal void Clear()
@@ -293,11 +349,14 @@ internal sealed class RoiInteractionController : IDisposable
 
     private void Clear(bool resetSummary)
     {
+        Interlocked.Increment(ref rebuildVersion);
+        pendingCurveRebuild = false;
         previewState.ClearAllRoi();
         workspace.RealtimeRoiCurveGeometry = null;
         workspace.RealtimeRoiRawCurveGeometry = null;
         workspace.RealtimeRoiNoiseBandGeometry = null;
         workspace.RealtimeRoiMarkers = [];
+        workspace.RealtimeRoiObservation = null;
         workspace.RealtimeRoiAxisStart = string.Empty;
         workspace.RealtimeRoiAxisMiddle = string.Empty;
         workspace.RealtimeRoiAxisEnd = string.Empty;
@@ -308,38 +367,25 @@ internal sealed class RoiInteractionController : IDisposable
         workspace.SaveRoiCurveCommand.RaiseCanExecuteChanged();
     }
 
-    private (IReadOnlyList<RoiCurvePoint> Series, string Source) GetCurrentSeriesForSave()
+    internal static void WriteCsvAtomic(string path, Action<TextWriter> write)
     {
-        return replay.RoiSeries.Count > 0
-            ? (replay.RoiSeries.ToArray(), replay.ReplayExportSource)
-            : (GetSelectedRealtimeSeries(), callbacks.SelectedSetLabel() ?? "realtime");
-    }
-
-    private IReadOnlyList<RoiCurvePoint> GetSelectedRealtimeSeries()
-    {
-        var setLabel = callbacks.SelectedSetLabel();
-        if (string.IsNullOrWhiteSpace(setLabel))
+        var destination = Path.GetFullPath(path);
+        var temporary = Path.Combine(Path.GetDirectoryName(destination)!, $".EitHost.{Guid.NewGuid():N}.tmp");
+        var created = false;
+        try
         {
-            return [];
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                using var output = new StreamWriter(stream, Encoding.UTF8, bufferSize: 64 * 1024);
+                write(output);
+            }
+            File.Move(temporary, destination, overwrite: true);
+            created = false;
         }
-
-        lock (previewState.Gate)
+        finally
         {
-            return previewState.RoiSeriesBySet.TryGetValue(setLabel, out var series) ? series.ToArray() : [];
-        }
-    }
-
-    private IReadOnlyList<FixedRoiTemporalSample> GetSelectedRealtimeFixedSamples()
-    {
-        var setLabel = callbacks.SelectedSetLabel();
-        if (string.IsNullOrWhiteSpace(setLabel))
-        {
-            return [];
-        }
-
-        lock (previewState.Gate)
-        {
-            return previewState.FixedRoiSamplesBySet.TryGetValue(setLabel, out var samples) ? samples.ToArray() : [];
+            if (created) File.Delete(temporary);
         }
     }
 

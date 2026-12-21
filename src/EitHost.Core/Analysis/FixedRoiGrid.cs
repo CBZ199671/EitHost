@@ -102,6 +102,7 @@ public sealed record FixedRoiCell(
 public sealed class FixedRoiGrid
 {
     private readonly IReadOnlyList<IReadOnlyList<FixedRoiCell>> cellsByRing;
+    private readonly int[] ringStarts;
 
     public FixedRoiGrid()
     {
@@ -115,11 +116,13 @@ public sealed class FixedRoiGrid
 
         var allCells = new List<FixedRoiCell>();
         var ringCells = new List<IReadOnlyList<FixedRoiCell>>(ringSpecifications.Count);
+        ringStarts = new int[ringSpecifications.Count];
         var innerRadiusFraction = 0.0;
         for (var ringIndex = 0; ringIndex < ringSpecifications.Count; ringIndex++)
         {
             var specification = ringSpecifications[ringIndex];
             ValidateRing(specification, innerRadiusFraction, ringIndex, ringSpecifications.Count);
+            ringStarts[ringIndex] = allCells.Count;
             var sectorWidth = 2.0 * Math.PI / specification.SectorCount;
             var currentRing = new FixedRoiCell[specification.SectorCount];
             for (var sectorIndex = 0; sectorIndex < specification.SectorCount; sectorIndex++)
@@ -175,6 +178,12 @@ public sealed class FixedRoiGrid
         double normalizedY,
         double paddingFraction = 0.05)
     {
+        var index = HitTestCellIndex(normalizedX, normalizedY, paddingFraction);
+        return index < 0 ? null : Cells[index];
+    }
+
+    internal int HitTestCellIndex(double normalizedX, double normalizedY, double paddingFraction)
+    {
         if (!FixedRoiCoordinates.TryMapDisplayPoint(
                 normalizedX,
                 normalizedY,
@@ -182,7 +191,7 @@ public sealed class FixedRoiGrid
                 out var radiusFraction,
                 out var angleRadians))
         {
-            return null;
+            return -1;
         }
 
         var ringIndex = -1;
@@ -198,20 +207,20 @@ public sealed class FixedRoiGrid
 
         if (ringIndex < 0)
         {
-            return null;
+            return -1;
         }
 
         var candidates = cellsByRing[ringIndex];
         if (candidates.Count == 1)
         {
-            return candidates[0];
+            return ringStarts[ringIndex];
         }
 
         var sectorWidth = 2.0 * Math.PI / candidates.Count;
         var sectorIndex = Math.Min(
             candidates.Count - 1,
             (int)Math.Floor(FixedRoiCoordinates.NormalizeAngle(angleRadians + (sectorWidth / 2.0)) / sectorWidth));
-        return candidates[sectorIndex];
+        return ringStarts[ringIndex] + sectorIndex;
     }
 
     private static void ValidateRing(

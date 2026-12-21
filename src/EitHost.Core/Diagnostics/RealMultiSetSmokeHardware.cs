@@ -119,7 +119,7 @@ public sealed class RealMultiSetSmokeHardware : IMultiSetSmokeHardware
 
             var valueCount = checked(options.SampleRows * Usb2070Constants.RequiredMeasurementChannelCount);
             var values = new ushort[valueCount];
-            var readCount = session.Read(values, checked((uint)valueCount));
+            var readCount = session.ReadContiguous(values, checked((uint)valueCount));
             var matrix = new ushort[options.SampleRows, Usb2070Constants.RequiredMeasurementChannelCount];
             for (var row = 0; row < options.SampleRows; row++)
             {

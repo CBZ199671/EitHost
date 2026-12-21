@@ -33,7 +33,8 @@ public partial class App : Application
         // long before the main window exists, so they have no other source for it.
         UiLanguageContext.Set(UiLanguagePreference.LoadOrSystemDefault());
 
-        if (Hdf5SmokeTestCommand.TryRun(e.Args, out var smokeTestExitCode))
+        if (Hdf5SmokeTestCommand.TryRun(e.Args, out var smokeTestExitCode) ||
+            NeuralSmokeTestCommand.TryRun(e.Args, out smokeTestExitCode))
         {
             Shutdown(smokeTestExitCode);
             return;

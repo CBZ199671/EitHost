@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace EitHost.Core.Analysis;
 
 public sealed record FixedRoiTemporalOptions(
@@ -34,8 +36,16 @@ public sealed record FixedRoiTemporalSample(
     IReadOnlyList<double> AreaWeights,
     IReadOnlyList<int> SelectedMeshCellCounts,
     int? ReferenceEpoch = null,
-    string ReferenceLockKind = "legacy_unknown")
+    string ReferenceLockKind = "legacy_unknown",
+    string? MeasurementFlag = null)
 {
+    // A later selection can ask for the local range of any grid region.
+    // Older samples may only have retained the means.
+    public IReadOnlyList<double>? MinConductivity { get; init; }
+    public IReadOnlyList<double>? MaxConductivity { get; init; }
+    // The same numeric value can also be produced by a real inversion.
+    public bool TrustedNeutral { get; init; }
+
     public static FixedRoiTemporalSample FromMeasurements(
         int frameIndex,
         int blockNumber,
@@ -43,19 +53,39 @@ public sealed record FixedRoiTemporalSample(
         double qualityWeight,
         IReadOnlyList<RoiConductivityMeasurement> measurements,
         int? referenceEpoch = null,
-        string referenceLockKind = "legacy_unknown")
+        string referenceLockKind = "legacy_unknown",
+        string? measurementFlag = null)
     {
         ArgumentNullException.ThrowIfNull(measurements);
+        var means = new double[measurements.Count];
+        var weights = new double[means.Length];
+        var counts = new int[means.Length];
+        var minima = new double[means.Length];
+        var maxima = new double[means.Length];
+        for (var i = 0; i < means.Length; i++)
+        {
+            var measurement = measurements[i];
+            means[i] = measurement.MeanConductivity;
+            weights[i] = measurement.AreaWeight;
+            counts[i] = measurement.SelectedCellCount;
+            minima[i] = measurement.MinConductivity;
+            maxima[i] = measurement.MaxConductivity;
+        }
         return new FixedRoiTemporalSample(
             frameIndex,
             blockNumber,
             capturedAt,
             double.IsFinite(qualityWeight) ? qualityWeight : 0.0,
-            measurements.Select(measurement => measurement.MeanConductivity).ToArray(),
-            measurements.Select(measurement => measurement.AreaWeight).ToArray(),
-            measurements.Select(measurement => measurement.SelectedCellCount).ToArray(),
+            means,
+            weights,
+            counts,
             referenceEpoch,
-            referenceLockKind);
+            referenceLockKind,
+            measurementFlag)
+        {
+            MinConductivity = minima,
+            MaxConductivity = maxima
+        };
     }
 }
 
@@ -101,7 +131,8 @@ public sealed record FixedRoiTemporalFrame(
     double GlobalMeanZScore,
     FixedRoiPropagationMetrics Propagation,
     int? ReferenceEpoch = null,
-    string ReferenceLockKind = "legacy_unknown");
+    string ReferenceLockKind = "legacy_unknown",
+    string? MeasurementFlag = null);
 
 public sealed record FixedRoiTemporalCellSummary(
     string CellId,
@@ -114,6 +145,12 @@ public sealed record FixedRoiTemporalCellSummary(
     double PeakAbsoluteZ,
     double Confidence);
 
+public sealed record FixedRoiExportFrame(
+    FixedRoiTemporalSample Sample,
+    int Position,
+    bool EpochBoundary,
+    IReadOnlyList<FixedRoiTemporalCellSummary> Cells);
+
 public sealed class FixedRoiTemporalAnalysis
 {
     private readonly IReadOnlyDictionary<string, int> indexByCellId;
@@ -121,12 +158,14 @@ public sealed class FixedRoiTemporalAnalysis
     internal FixedRoiTemporalAnalysis(
         FixedRoiTemporalOptions options,
         int baselineFrameCount,
+        int baselineEndSeriesIndex,
         DateTimeOffset? baselineEndedAt,
         IReadOnlyList<FixedRoiTemporalFrame> frames,
         IReadOnlyList<FixedRoiTemporalCellSummary> cells)
     {
         Options = options;
         BaselineFrameCount = baselineFrameCount;
+        BaselineEndSeriesIndex = baselineEndSeriesIndex;
         BaselineEndedAt = baselineEndedAt;
         Frames = frames;
         Cells = cells;
@@ -138,6 +177,8 @@ public sealed class FixedRoiTemporalAnalysis
     public FixedRoiTemporalOptions Options { get; }
 
     public int BaselineFrameCount { get; }
+
+    public int BaselineEndSeriesIndex { get; }
 
     public DateTimeOffset? BaselineEndedAt { get; }
 
@@ -159,10 +200,40 @@ public static class FixedRoiTemporalAnalyzer
     private const double MinimumRobustScale = 1.0e-9;
     private const double MadConsistencyScale = 1.4826;
 
+    /// <summary>
+    /// One previous display window, owned by a single live visualization worker.
+    /// Derived per-frame measurements may be shared. Event state is never shared.
+    /// </summary>
+    public sealed class RollingWindow
+    {
+        private FixedRoiGrid? lastGrid;
+        private FixedRoiTemporalAnalysis? previous;
+
+        public FixedRoiTemporalAnalysis Analyze(
+            FixedRoiGrid grid,
+            IReadOnlyList<FixedRoiTemporalSample> samples,
+            FixedRoiTemporalOptions? options = null)
+        {
+            var result = AnalyzeCore(grid, samples, options,
+                ReferenceEquals(grid, lastGrid) ? previous : null, snapshotInputs: true);
+            lastGrid = grid;
+            previous = result;
+            return result;
+        }
+    }
+
     public static FixedRoiTemporalAnalysis Analyze(
         FixedRoiGrid grid,
         IReadOnlyList<FixedRoiTemporalSample> samples,
-        FixedRoiTemporalOptions? options = null)
+        FixedRoiTemporalOptions? options = null) =>
+        AnalyzeCore(grid, samples, options, previous: null, snapshotInputs: false);
+
+    private static FixedRoiTemporalAnalysis AnalyzeCore(
+        FixedRoiGrid grid,
+        IReadOnlyList<FixedRoiTemporalSample> samples,
+        FixedRoiTemporalOptions? options,
+        FixedRoiTemporalAnalysis? previous,
+        bool snapshotInputs)
     {
         ArgumentNullException.ThrowIfNull(grid);
         ArgumentNullException.ThrowIfNull(samples);
@@ -173,6 +244,7 @@ public static class FixedRoiTemporalAnalyzer
             return new FixedRoiTemporalAnalysis(
                 normalizedOptions,
                 0,
+                -1,
                 null,
                 [],
                 grid.Cells.Select(cell => new FixedRoiTemporalCellSummary(
@@ -189,7 +261,7 @@ public static class FixedRoiTemporalAnalyzer
 
         var baselineSampleIndexes = samples
             .Select((sample, index) => (sample, index))
-            .Where(item => item.sample.MeanConductivity.Any(double.IsFinite))
+            .Where(item => IsBaselineCandidate(item.sample))
             .Take(normalizedOptions.BaselineFrameCount)
             .Select(item => item.index)
             .ToArray();
@@ -199,185 +271,291 @@ public static class FixedRoiTemporalAnalyzer
             ? samples[baselineEndSeriesIndex].CapturedAt
             : (DateTimeOffset?)null;
         var medians = new double[grid.Cells.Count];
-        var localScales = new double[grid.Cells.Count];
+        var robustScales = new double[grid.Cells.Count];
+        // Reuse one scratch buffer for the finite readings, absolute deviations
+        // and positive cell scales. Sorting must never mutate the source samples.
+        var scratch = new double[Math.Max(grid.Cells.Count, baselineFrameCount)];
         for (var cellIndex = 0; cellIndex < grid.Cells.Count; cellIndex++)
         {
-            var values = baselineSampleIndexes
-                .Select(index => samples[index].MeanConductivity[cellIndex])
-                .Where(double.IsFinite)
-                .ToArray();
-            medians[cellIndex] = Median(values);
-            localScales[cellIndex] = values.Length == 0 || !double.IsFinite(medians[cellIndex])
-                ? double.NaN
-                : MadConsistencyScale * Median(values
-                    .Select(value => Math.Abs(value - medians[cellIndex]))
-                    .ToArray());
+            var count = 0;
+            foreach (var index in baselineSampleIndexes)
+            {
+                var value = samples[index].MeanConductivity[cellIndex];
+                if (double.IsFinite(value)) scratch[count++] = value;
+            }
+            var median = medians[cellIndex] = MedianInPlace(scratch.AsSpan(0, count));
+            var deviations = 0;
+            for (var j = 0; j < count; j++)
+            {
+                var deviation = Math.Abs(scratch[j] - median);
+                if (double.IsFinite(deviation)) scratch[deviations++] = deviation;
+            }
+            robustScales[cellIndex] = MadConsistencyScale * MedianInPlace(scratch.AsSpan(0, deviations));
         }
 
-        var positiveScales = localScales
-            .Where(scale => double.IsFinite(scale) && scale > MinimumRobustScale)
-            .ToArray();
-        var globalScaleFloor = positiveScales.Length == 0
+        var positiveCount = 0;
+        foreach (var scale in robustScales)
+            if (double.IsFinite(scale) && scale > MinimumRobustScale) scratch[positiveCount++] = scale;
+        var globalScaleFloor = positiveCount == 0
             ? MinimumRobustScale
-            : Math.Max(MinimumRobustScale, Median(positiveScales));
-        var robustScales = localScales
-            .Select(scale => Math.Max(
-                globalScaleFloor,
-                double.IsFinite(scale) && scale > 0.0 ? scale : MinimumRobustScale))
-            .ToArray();
-
-        var frameDrafts = new List<FrameDraft>(samples.Count);
-        foreach (var sample in samples)
+            : Math.Max(MinimumRobustScale, MedianInPlace(scratch.AsSpan(0, positiveCount)));
+        for (var i = 0; i < robustScales.Length; i++)
         {
-            var deltas = new double[grid.Cells.Count];
-            var zScores = new double[grid.Cells.Count];
-            for (var cellIndex = 0; cellIndex < grid.Cells.Count; cellIndex++)
+            var scale = robustScales[i];
+            robustScales[i] = double.IsFinite(scale) ? Math.Max(globalScaleFloor, scale) : globalScaleFloor;
+        }
+
+        // Geometry stays fixed across all samples. Accumulate ring and whole-grid
+        // means in grid order to preserve the weight and rounding conventions.
+        var geometry = new CellGeometry[grid.Cells.Count];
+        var events = new CellEvents[geometry.Length];
+        for (int i = 0; i < geometry.Length; i++)
+        {
+            var cell = grid.Cells[i];
+            var radius = (cell.InnerRadiusFraction + cell.OuterRadiusFraction) / 2.0;
+            var angle = CellCenterAngle(cell);
+            geometry[i] = new CellGeometry(cell.RingNumber - 1, ConfidenceFor(cell, normalizedOptions),
+                radius, -Math.Sin(angle) * radius, -Math.Cos(angle) * radius);
+            events[i] = new CellEvents();
+        }
+
+        var prior = previous is not null && previous.Options == normalizedOptions &&
+            SameBaseline(previous.Cells, medians, robustScales) ? previous.Frames : null;
+        var cursor = 0;
+        var ringWeights = new double[grid.RingCount];
+        var frames = new FixedRoiTemporalFrame[samples.Count];
+        for (int position = 0; position < samples.Count; position++)
+        {
+            var sample = samples[position];
+            if (prior is not null)
             {
-                var raw = sample.MeanConductivity[cellIndex];
-                if (!double.IsFinite(raw) || !double.IsFinite(medians[cellIndex]))
+                while (cursor < prior.Count && prior[cursor].FrameIndex < sample.FrameIndex) cursor++;
+                if (cursor < prior.Count && Matches(prior[cursor], sample))
                 {
-                    deltas[cellIndex] = double.NaN;
-                    zScores[cellIndex] = double.NaN;
+                    var reused = frames[position] = prior[cursor++];
+                    // Window positions, breaks and the time since baseline can all change
+                    // when older samples leave the display window.
+                    if (position > baselineEndSeriesIndex)
+                        for (var i = 0; i < events.Length; i++)
+                            events[i].Observe(position, sample, reused.ZScores[i], normalizedOptions);
                     continue;
                 }
-
-                deltas[cellIndex] = raw - medians[cellIndex];
-                zScores[cellIndex] = deltas[cellIndex] / robustScales[cellIndex];
             }
 
-            var ringMeans = CalculateRingMeans(grid, zScores, sample.AreaWeights);
-            var globalMean = WeightedMean(zScores, sample.AreaWeights, Enumerable.Repeat(1.0, grid.Cells.Count));
-            frameDrafts.Add(new FrameDraft(sample, deltas, zScores, ringMeans, globalMean));
+            var deltas = new double[geometry.Length];
+            var zScores = new double[geometry.Length];
+            var ringMeans = new double[grid.RingCount];
+            Array.Clear(ringWeights);
+            double globalWeightedSum = 0, globalWeight = 0;
+            for (var i = 0; i < geometry.Length; i++)
+            {
+                var raw = sample.MeanConductivity[i];
+                var delta = sample.MeasurementFlag is null && double.IsFinite(raw) && double.IsFinite(medians[i])
+                    ? raw - medians[i] : double.NaN;
+                var z = delta / robustScales[i];
+                deltas[i] = delta;
+                zScores[i] = z;
+                if (position > baselineEndSeriesIndex)
+                    events[i].Observe(position, sample, z, normalizedOptions);
+
+                var weight = sample.AreaWeights[i];
+                if (!double.IsFinite(z) || !double.IsFinite(weight) || weight <= 0) continue;
+                var weighted = z * weight;
+                var ring = geometry[i].Ring;
+                ringMeans[ring] += weighted;
+                ringWeights[ring] += weight;
+                globalWeightedSum += weighted;
+                globalWeight += weight;
+            }
+
+            for (int ring = 0; ring < ringMeans.Length; ring++)
+                ringMeans[ring] = ringWeights[ring] > 0 ? ringMeans[ring] / ringWeights[ring] : double.NaN;
+            frames[position] = new FixedRoiTemporalFrame(
+                sample.FrameIndex, sample.BlockNumber, sample.CapturedAt, sample.QualityWeight,
+                snapshotInputs ? sample.MeanConductivity.ToArray() : sample.MeanConductivity,
+                deltas, zScores,
+                snapshotInputs ? sample.AreaWeights.ToArray() : sample.AreaWeights,
+                snapshotInputs ? sample.SelectedMeshCellCounts.ToArray() : sample.SelectedMeshCellCounts,
+                ringMeans, globalWeight > 0 ? globalWeightedSum / globalWeight : double.NaN,
+                CalculatePropagation(geometry, zScores, sample.AreaWeights, normalizedOptions),
+                sample.ReferenceEpoch, sample.ReferenceLockKind, sample.MeasurementFlag);
         }
 
-        var cellSummaries = CalculateCellSummaries(
-            grid,
-            samples,
-            frameDrafts,
-            medians,
-            robustScales,
-            baselineEndSeriesIndex,
-            baselineEndedAt,
-            normalizedOptions);
-        var frames = frameDrafts
-            .Select(draft => new FixedRoiTemporalFrame(
-                draft.Sample.FrameIndex,
-                draft.Sample.BlockNumber,
-                draft.Sample.CapturedAt,
-                draft.Sample.QualityWeight,
-                draft.Sample.MeanConductivity,
-                draft.Deltas,
-                draft.ZScores,
-                draft.Sample.AreaWeights,
-                draft.Sample.SelectedMeshCellCounts,
-                draft.RingMeans,
-                draft.GlobalMean,
-                CalculatePropagation(grid, draft, normalizedOptions),
-                draft.Sample.ReferenceEpoch,
-                draft.Sample.ReferenceLockKind))
-            .ToArray();
-        return new FixedRoiTemporalAnalysis(
-            normalizedOptions,
-            baselineFrameCount,
-            baselineEndedAt,
-            frames,
-            cellSummaries);
+        var summaries = new FixedRoiTemporalCellSummary[geometry.Length];
+        for (var i = 0; i < summaries.Length; i++)
+            summaries[i] = events[i].Summary(
+                grid.Cells[i], medians[i], robustScales[i], baselineEndedAt, normalizedOptions);
+        return new FixedRoiTemporalAnalysis(normalizedOptions, baselineFrameCount, baselineEndSeriesIndex,
+            baselineEndedAt, frames, summaries);
     }
 
-    private static IReadOnlyList<FixedRoiTemporalCellSummary> CalculateCellSummaries(
-        FixedRoiGrid grid,
-        IReadOnlyList<FixedRoiTemporalSample> samples,
-        IReadOnlyList<FrameDraft> frames,
-        IReadOnlyList<double> medians,
-        IReadOnlyList<double> robustScales,
-        int baselineEndSeriesIndex,
-        DateTimeOffset? baselineEndedAt,
-        FixedRoiTemporalOptions options)
+    private static bool SameBaseline(
+        IReadOnlyList<FixedRoiTemporalCellSummary> cells, double[] medians, double[] scales)
     {
-        var summaries = new FixedRoiTemporalCellSummary[grid.Cells.Count];
-        for (var cellIndex = 0; cellIndex < grid.Cells.Count; cellIndex++)
+        if (cells.Count != medians.Length) return false;
+        for (var i = 0; i < cells.Count; i++)
         {
-            int? arrivalSeriesIndex = null;
-            var runLength = 0;
-            var runStartIndex = -1;
-            int? previousFrameIndex = null;
-            for (var frameIndex = baselineEndSeriesIndex + 1; frameIndex < frames.Count; frameIndex++)
+            if (!SameBits(cells[i].BaselineMedian, medians[i]) || !SameBits(cells[i].RobustScale, scales[i]))
+                return false;
+        }
+        return true;
+    }
+
+    // Samples expose IReadOnlyList but may be backed by mutable arrays. Compare
+    // against our own copy so replacing a value in place invalidates just that frame.
+    private static bool Matches(FixedRoiTemporalFrame frame, FixedRoiTemporalSample sample) =>
+        frame.FrameIndex == sample.FrameIndex && frame.BlockNumber == sample.BlockNumber &&
+        frame.CapturedAt.EqualsExact(sample.CapturedAt) && SameBits(frame.QualityWeight, sample.QualityWeight) &&
+        frame.ReferenceEpoch == sample.ReferenceEpoch && frame.ReferenceLockKind == sample.ReferenceLockKind &&
+        frame.MeasurementFlag == sample.MeasurementFlag &&
+        SameArray(frame.RawMeanConductivity, sample.MeanConductivity) &&
+        SameArray(frame.AreaWeights, sample.AreaWeights) &&
+        SameArray(frame.SelectedMeshCellCounts, sample.SelectedMeshCellCounts);
+
+    private static bool SameBits(double left, double right) =>
+        BitConverter.DoubleToInt64Bits(left) == BitConverter.DoubleToInt64Bits(right);
+
+    private static bool SameArray<T>(IReadOnlyList<T> left, IReadOnlyList<T> right) where T : unmanaged =>
+        left is T[] a && right is T[] b &&
+        MemoryMarshal.AsBytes(a.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(b.AsSpan()));
+
+    public static bool IsBaselineCandidate(FixedRoiTemporalSample sample) =>
+        sample.MeasurementFlag is null && sample.MeanConductivity.Any(double.IsFinite);
+
+    private sealed class CellEvents
+    {
+        private int runLength;
+        private int? previousFrame;
+        private int? arrivalPosition;
+        private int startFrame;
+        private DateTimeOffset startTime;
+        private double peak = double.NaN;
+
+        internal void Observe(int position, FixedRoiTemporalSample sample, double z, FixedRoiTemporalOptions options)
+        {
+            var magnitude = Math.Abs(z);
+            if (double.IsFinite(magnitude) && (!double.IsFinite(peak) || magnitude > peak)) peak = magnitude;
+            if (arrivalPosition.HasValue) return;
+            if (previousFrame != sample.FrameIndex - 1) runLength = 0;
+            previousFrame = sample.FrameIndex;
+            if (!double.IsFinite(magnitude) || magnitude < options.ArrivalZThreshold)
             {
-                if (previousFrameIndex is { } previous
-                    && samples[frameIndex].FrameIndex != previous + 1)
-                {
-                    runLength = 0;
-                    runStartIndex = -1;
-                }
-
-                var z = frames[frameIndex].ZScores[cellIndex];
-                if (double.IsFinite(z) && Math.Abs(z) >= options.ArrivalZThreshold)
-                {
-                    if (runLength == 0)
-                    {
-                        runStartIndex = frameIndex;
-                    }
-
-                    runLength++;
-                    if (runLength >= options.ArrivalConsecutiveFrames)
-                    {
-                        arrivalSeriesIndex = runStartIndex;
-                        break;
-                    }
-                }
-                else
-                {
-                    runLength = 0;
-                    runStartIndex = -1;
-                }
-
-                previousFrameIndex = samples[frameIndex].FrameIndex;
+                runLength = 0;
+                return;
             }
 
-            var arrivalSample = arrivalSeriesIndex is { } index ? samples[index] : null;
-            var peakAbsoluteZ = frames
-                .Skip(Math.Max(0, baselineEndSeriesIndex + 1))
-                .Select(frame => frame.ZScores[cellIndex])
-                .Where(double.IsFinite)
-                .Select(Math.Abs)
-                .DefaultIfEmpty(double.NaN)
-                .Max();
-            summaries[cellIndex] = new FixedRoiTemporalCellSummary(
-                grid.Cells[cellIndex].Id,
-                medians[cellIndex],
-                robustScales[cellIndex],
-                arrivalSeriesIndex,
-                arrivalSample?.FrameIndex,
-                arrivalSample?.CapturedAt,
-                arrivalSample is null || baselineEndedAt is null
-                    ? null
-                    : Math.Max(0.0, (arrivalSample.CapturedAt - baselineEndedAt.Value).TotalSeconds),
-                peakAbsoluteZ,
-                ConfidenceFor(grid.Cells[cellIndex], options));
+            if (runLength++ == 0)
+            {
+                startFrame = sample.FrameIndex;
+                startTime = sample.CapturedAt;
+            }
+            if (runLength >= options.ArrivalConsecutiveFrames) arrivalPosition = position - runLength + 1;
         }
 
-        return summaries;
+        internal FixedRoiTemporalCellSummary Summary(
+            FixedRoiCell cell, double median, double scale, DateTimeOffset? baselineEnd, FixedRoiTemporalOptions options) =>
+            new(cell.Id, median, scale, arrivalPosition,
+                arrivalPosition.HasValue ? startFrame : null,
+                arrivalPosition.HasValue ? startTime : null,
+                arrivalPosition.HasValue && baselineEnd.HasValue
+                    ? Math.Max(0, (startTime - baselineEnd.Value).TotalSeconds) : null,
+                peak, ConfidenceFor(cell, options));
+    }
+
+    // The CSV repeats final arrival and peak information on every row. Compute it in
+    // one scan, then read the immutable snapshot again without retaining all frames.
+    public static IEnumerable<FixedRoiExportFrame> ForExport(
+        FixedRoiGrid grid,
+        Func<IEnumerable<FixedRoiTemporalSample>> read,
+        FixedRoiTemporalOptions? options = null)
+    {
+        var settings = (options ?? new FixedRoiTemporalOptions()).Normalize();
+        var epochs = new List<(int Count, FixedRoiTemporalCellSummary[] Cells)>();
+        var first = new List<FixedRoiTemporalSample>(settings.BaselineFrameCount);
+        FixedRoiTemporalSample? previous = null;
+        FixedRoiTemporalAnalysis? baseline = null;
+        var events = new CellEvents[grid.Cells.Count];
+        var count = 0;
+
+        void CompleteEpoch()
+        {
+            if (count == 0) return;
+            baseline ??= Analyze(grid, first, settings);
+            var cells = new FixedRoiTemporalCellSummary[grid.Cells.Count];
+            for (var i = 0; i < cells.Length; i++)
+            {
+                var cell = baseline.Cells[i];
+                cells[i] = events[i]?.Summary(grid.Cells[i], cell.BaselineMedian, cell.RobustScale,
+                    baseline.BaselineEndedAt, settings) ?? cell;
+            }
+
+            epochs.Add((count, cells));
+            first.Clear();
+            Array.Clear(events);
+            count = 0;
+            baseline = null;
+        }
+
+        foreach (var sample in read())
+        {
+            if (previous is not null && (previous.ReferenceEpoch != sample.ReferenceEpoch ||
+                !string.Equals(previous.ReferenceLockKind, sample.ReferenceLockKind, StringComparison.Ordinal)))
+                CompleteEpoch();
+            previous = sample;
+
+            if (first.Count < settings.BaselineFrameCount)
+            {
+                if (IsBaselineCandidate(sample)) first.Add(sample);
+            }
+            else
+            {
+                baseline ??= Analyze(grid, first, settings);
+                for (var i = 0; i < events.Length; i++)
+                {
+                    var cell = baseline.Cells[i];
+                    var z = sample.MeasurementFlag is null
+                        ? (sample.MeanConductivity[i] - cell.BaselineMedian) / cell.RobustScale : double.NaN;
+                    (events[i] ??= new CellEvents()).Observe(count, sample, z, settings);
+                }
+            }
+
+            count++;
+        }
+        CompleteEpoch();
+
+        using var iterator = read().GetEnumerator();
+        for (var epoch = 0; epoch < epochs.Count; epoch++)
+        {
+            var (length, cells) = epochs[epoch];
+            for (var index = 0; index < length; index++)
+            {
+                if (!iterator.MoveNext()) throw new InvalidOperationException("ROI 快照缺少帧。");
+                yield return new FixedRoiExportFrame(iterator.Current, index, epoch > 0 && index == 0, cells);
+            }
+        }
+        if (iterator.MoveNext()) throw new InvalidOperationException("ROI 快照帧数已改变。");
     }
 
     private static FixedRoiPropagationMetrics CalculatePropagation(
-        FixedRoiGrid grid,
-        FrameDraft frame,
+        CellGeometry[] geometry,
+        double[] zScores,
+        IReadOnlyList<double> areaWeights,
         FixedRoiTemporalOptions options)
     {
         var positiveWeight = 0.0;
         var negativeWeight = 0.0;
         var activeCellCount = 0;
-        for (var index = 0; index < grid.Cells.Count; index++)
+        for (var index = 0; index < geometry.Length; index++)
         {
-            var z = frame.ZScores[index];
-            var area = frame.Sample.AreaWeights[index];
+            var z = zScores[index];
+            var area = areaWeights[index];
             if (!double.IsFinite(z) || !double.IsFinite(area) || area <= 0.0 || Math.Abs(z) < options.ArrivalZThreshold)
             {
                 continue;
             }
 
             activeCellCount++;
-            var weight = Math.Abs(z) * area * ConfidenceFor(grid.Cells[index], options);
+            var weight = Math.Abs(z) * area * geometry[index].Confidence;
             if (z > 0.0)
             {
                 positiveWeight += weight;
@@ -402,10 +580,10 @@ public static class FixedRoiTemporalAnalyzer
         var xWeighted = 0.0;
         var yWeighted = 0.0;
         var radiusWeighted = 0.0;
-        for (var index = 0; index < grid.Cells.Count; index++)
+        for (var index = 0; index < geometry.Length; index++)
         {
-            var z = frame.ZScores[index];
-            var area = frame.Sample.AreaWeights[index];
+            var z = zScores[index];
+            var area = areaWeights[index];
             if (!double.IsFinite(z)
                 || !double.IsFinite(area)
                 || area <= 0.0
@@ -416,13 +594,12 @@ public static class FixedRoiTemporalAnalyzer
                 continue;
             }
 
-            var cell = grid.Cells[index];
-            var radius = (cell.InnerRadiusFraction + cell.OuterRadiusFraction) / 2.0;
-            var angle = CellCenterAngle(cell);
-            var weight = Math.Abs(z) * area * ConfidenceFor(cell, options);
+            ref readonly var cell = ref geometry[index];
+            var radius = cell.Radius;
+            var weight = Math.Abs(z) * area * cell.Confidence;
             totalWeight += weight;
-            xWeighted += -Math.Sin(angle) * radius * weight;
-            yWeighted += -Math.Cos(angle) * radius * weight;
+            xWeighted += cell.X * weight;
+            yWeighted += cell.Y * weight;
             radiusWeighted += radius * weight;
         }
 
@@ -437,10 +614,10 @@ public static class FixedRoiTemporalAnalyzer
         var centroidAngle = FixedRoiCoordinates.NormalizeAngle(Math.Atan2(-centroidX, -centroidY));
         var radialMean = radiusWeighted / totalWeight;
         var spreadWeighted = 0.0;
-        for (var index = 0; index < grid.Cells.Count; index++)
+        for (var index = 0; index < geometry.Length; index++)
         {
-            var z = frame.ZScores[index];
-            var area = frame.Sample.AreaWeights[index];
+            var z = zScores[index];
+            var area = areaWeights[index];
             if (!double.IsFinite(z)
                 || !double.IsFinite(area)
                 || area <= 0.0
@@ -451,9 +628,9 @@ public static class FixedRoiTemporalAnalyzer
                 continue;
             }
 
-            var cell = grid.Cells[index];
-            var radius = (cell.InnerRadiusFraction + cell.OuterRadiusFraction) / 2.0;
-            var weight = Math.Abs(z) * area * ConfidenceFor(cell, options);
+            ref readonly var cell = ref geometry[index];
+            var radius = cell.Radius;
+            var weight = Math.Abs(z) * area * cell.Confidence;
             spreadWeighted += (radius - radialMean) * (radius - radialMean) * weight;
         }
 
@@ -464,60 +641,6 @@ public static class FixedRoiTemporalAnalyzer
             centroidAngle,
             Math.Sqrt(spreadWeighted / totalWeight),
             totalWeight);
-    }
-
-    private static double[] CalculateRingMeans(
-        FixedRoiGrid grid,
-        IReadOnlyList<double> values,
-        IReadOnlyList<double> areaWeights)
-    {
-        var ringMeans = new double[grid.RingCount];
-        for (var ringNumber = 1; ringNumber <= grid.RingCount; ringNumber++)
-        {
-            var indexes = grid.Cells
-                .Select((cell, index) => (cell, index))
-                .Where(item => item.cell.RingNumber == ringNumber)
-                .Select(item => item.index)
-                .ToArray();
-            ringMeans[ringNumber - 1] = WeightedMean(
-                indexes.Select(index => values[index]).ToArray(),
-                indexes.Select(index => areaWeights[index]).ToArray(),
-                Enumerable.Repeat(1.0, indexes.Length));
-        }
-
-        return ringMeans;
-    }
-
-    private static double WeightedMean(
-        IEnumerable<double> values,
-        IEnumerable<double> areaWeights,
-        IEnumerable<double> confidenceWeights)
-    {
-        var weightedSum = 0.0;
-        var totalWeight = 0.0;
-        using var valueEnumerator = values.GetEnumerator();
-        using var areaEnumerator = areaWeights.GetEnumerator();
-        using var confidenceEnumerator = confidenceWeights.GetEnumerator();
-        while (valueEnumerator.MoveNext() && areaEnumerator.MoveNext() && confidenceEnumerator.MoveNext())
-        {
-            var value = valueEnumerator.Current;
-            var area = areaEnumerator.Current;
-            var confidence = confidenceEnumerator.Current;
-            if (!double.IsFinite(value)
-                || !double.IsFinite(area)
-                || !double.IsFinite(confidence)
-                || area <= 0.0
-                || confidence <= 0.0)
-            {
-                continue;
-            }
-
-            var weight = area * confidence;
-            weightedSum += value * weight;
-            totalWeight += weight;
-        }
-
-        return totalWeight > 0.0 ? weightedSum / totalWeight : double.NaN;
     }
 
     private static double CellCenterAngle(FixedRoiCell cell)
@@ -532,14 +655,10 @@ public static class FixedRoiTemporalAnalyzer
         return cell.IsCenter ? options.CenterConfidence : 1.0;
     }
 
-    private static double Median(IReadOnlyList<double> values)
+    private static double MedianInPlace(Span<double> finite)
     {
-        var finite = values.Where(double.IsFinite).OrderBy(value => value).ToArray();
-        if (finite.Length == 0)
-        {
-            return double.NaN;
-        }
-
+        if (finite.IsEmpty) return double.NaN;
+        finite.Sort();
         var middle = finite.Length / 2;
         return finite.Length % 2 == 0
             ? (finite[middle - 1] + finite[middle]) / 2.0
@@ -560,10 +679,5 @@ public static class FixedRoiTemporalAnalyzer
         }
     }
 
-    private sealed record FrameDraft(
-        FixedRoiTemporalSample Sample,
-        IReadOnlyList<double> Deltas,
-        IReadOnlyList<double> ZScores,
-        IReadOnlyList<double> RingMeans,
-        double GlobalMean);
+    private readonly record struct CellGeometry(int Ring, double Confidence, double Radius, double X, double Y);
 }

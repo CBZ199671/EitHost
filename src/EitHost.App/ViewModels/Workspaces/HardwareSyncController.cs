@@ -90,6 +90,11 @@ internal sealed class HardwareSyncController : IEitSetSyncController
 
     public string Label => pairing.Title;
 
+    internal Task PendingStop
+    {
+        get { lock (lifecycleGate) return stoppingSessionTask ?? Task.CompletedTask; }
+    }
+
     public DdsCommandResult? StartExcitationResult { get; private set; }
 
     public Task StartAcquisitionAsync(CancellationToken cancellationToken = default)

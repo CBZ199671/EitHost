@@ -38,6 +38,10 @@ public sealed record LayeredPseudo3dVolume(
 
     public int DisplayLayerCount => DisplayLayerZ.Length;
 
+    // The triangle means are retained for legacy readers. Re-projecting them to
+    // nodes is lossy, so keep the solver's node values for rendering and replay.
+    public double[,]? DisplayLayerNodalConductivity { get; init; }
+
     public double? MeanRelativeVariance
     {
         get
@@ -66,7 +70,7 @@ public static class LayeredPseudo3dInterpolator
         double normalizedHeight = 2.0,
         double axialRangeFactor = 1.0,
         double spatialRangeFactor = 2.5,
-        int neighborhoodSize = 8)
+        int neighborhoodSize = Pseudo3dKrigingRequest.DefaultNeighborhoodSize)
     {
         ArgumentNullException.ThrowIfNull(lower);
         ArgumentNullException.ThrowIfNull(upper);
@@ -91,6 +95,10 @@ public static class LayeredPseudo3dInterpolator
         {
             throw new ArgumentOutOfRangeException(nameof(axialRangeFactor));
         }
+        if (!double.IsFinite(spatialRangeFactor) || spatialRangeFactor <= 0.0)
+            throw new ArgumentOutOfRangeException(nameof(spatialRangeFactor));
+        if (neighborhoodSize < 1)
+            throw new ArgumentOutOfRangeException(nameof(neighborhoodSize));
 
         ValidateResult(lower.Result, nameof(lower));
         ValidateResult(upper.Result, nameof(upper));
@@ -145,6 +153,7 @@ public static class LayeredPseudo3dInterpolator
             display_only = true,
             true_3d_cem_inverse = false,
             synthetic_cross_plane_voltage = false,
+            neighborhood_size = neighborhoodSize,
             quality_policy = "image_quality_then_fit_and_dynamic_kalman_diagnostics_v1"
         });
         return new Pseudo3dKrigingRequest(
@@ -187,7 +196,7 @@ public static class LayeredPseudo3dInterpolator
         var nodeCoords3d = includeExportVolume ? ExtrudeNodes(request.NodeCoords, request.DisplayZ) : new double[0, 3];
         var tetraConnectivity = includeExportVolume ? ExtrudeTriangles(
             request.CellConnectivity,
-            request.NodeCoords.GetLength(0),
+            request.NodeCoords,
             request.DisplayZ.Length) : new int[0, 4];
         var conductivity = !includeExportVolume ? Array.Empty<double>() : valuesAreNodal
             ? FlattenRows(displayValues)
@@ -217,7 +226,10 @@ public static class LayeredPseudo3dInterpolator
             lower.Result.ReconstructionScaleProvenance,
             LayeredPseudo3dVolume.KrigingAlgorithmId,
             triangleDisplayVariance,
-            result.MetadataJson);
+            result.MetadataJson)
+        {
+            DisplayLayerNodalConductivity = valuesAreNodal ? displayValues : null
+        };
     }
 
     private static void ValidateKrigingResult(
@@ -499,8 +511,9 @@ public static class LayeredPseudo3dInterpolator
         return output;
     }
 
-    private static int[,] ExtrudeTriangles(int[,] triangles, int nodeCount, int displayLayers)
+    private static int[,] ExtrudeTriangles(int[,] triangles, double[,] nodes, int displayLayers)
     {
+        var nodeCount = nodes.GetLength(0);
         var triangleCount = triangles.GetLength(0);
         var output = new int[checked((displayLayers - 1) * triangleCount * 3), 4];
         var cursor = 0;
@@ -510,29 +523,31 @@ public static class LayeredPseudo3dInterpolator
             var upperOffset = (slab + 1) * nodeCount;
             for (var triangle = 0; triangle < triangleCount; triangle++)
             {
-                var a0 = triangles[triangle, 0] + lowerOffset;
-                var b0 = triangles[triangle, 1] + lowerOffset;
-                var c0 = triangles[triangle, 2] + lowerOffset;
-                var a1 = triangles[triangle, 0] + upperOffset;
-                var b1 = triangles[triangle, 1] + upperOffset;
-                var c1 = triangles[triangle, 2] + upperOffset;
-
-                output[cursor, 0] = a0;
-                output[cursor, 1] = b0;
-                output[cursor, 2] = c0;
-                output[cursor++, 3] = a1;
-                output[cursor, 0] = b0;
-                output[cursor, 1] = b1;
-                output[cursor, 2] = c1;
-                output[cursor++, 3] = a1;
-                output[cursor, 0] = b0;
-                output[cursor, 1] = c0;
-                output[cursor, 2] = c1;
-                output[cursor++, 3] = a1;
+                // Each shared vertical face must pick the same diagonal from both
+                // prisms, independent of the triangle winding or local vertex order.
+                int a = triangles[triangle, 0], b = triangles[triangle, 1], c = triangles[triangle, 2];
+                if (b < a) (a, b) = (b, a);
+                if (c < b) (b, c) = (c, b);
+                if (b < a) (a, b) = (b, a);
+                var area = (nodes[b, 0] - nodes[a, 0]) * (nodes[c, 1] - nodes[a, 1])
+                    - (nodes[b, 1] - nodes[a, 1]) * (nodes[c, 0] - nodes[a, 0]);
+                if (!double.IsFinite(area) || area == 0)
+                    throw new InvalidDataException("Cannot extrude a degenerate pseudo-3D triangle.");
+                Add(a + lowerOffset, b + lowerOffset, c + lowerOffset, c + upperOffset, area < 0);
+                Add(a + lowerOffset, b + lowerOffset, c + upperOffset, b + upperOffset, area < 0);
+                Add(a + lowerOffset, a + upperOffset, b + upperOffset, c + upperOffset, area < 0);
             }
         }
 
         return output;
+
+        void Add(int first, int second, int third, int fourth, bool reverse)
+        {
+            output[cursor, 0] = reverse ? second : first;
+            output[cursor, 1] = reverse ? first : second;
+            output[cursor, 2] = third;
+            output[cursor++, 3] = fourth;
+        }
     }
 
     private static double[] CreateTetraConductivity(double[,] displayValues)

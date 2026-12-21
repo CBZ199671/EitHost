@@ -71,7 +71,7 @@ public sealed class Hdf5RawDatasetReader
     private (long TotalRows, int ChannelCount) ReadShape(string fullPath)
     {
         var file = Hdf5IncrementalStageAppender.OpenFileWithStrongClose(
-            access => H5F.open(fullPath, H5F.ACC_RDONLY, access),
+            access => Hdf5NativeFile.Open(fullPath, H5F.ACC_RDONLY, access),
             $"open raw HDF5 '{fullPath}' for shape read",
             leaseProbePath: fullPath,
             leaseProbeAccess: FileAccess.Read);
@@ -116,7 +116,7 @@ public sealed class Hdf5RawDatasetReader
     {
         var chunks = new List<Hdf5RawDatasetChunk>(MaximumChunksPerFileLease);
         var file = Hdf5IncrementalStageAppender.OpenFileWithStrongClose(
-            access => H5F.open(fullPath, H5F.ACC_RDONLY, access),
+            access => Hdf5NativeFile.Open(fullPath, H5F.ACC_RDONLY, access),
             $"open raw HDF5 '{fullPath}' for chunk-lease read",
             leaseProbePath: fullPath,
             leaseProbeAccess: FileAccess.Read);

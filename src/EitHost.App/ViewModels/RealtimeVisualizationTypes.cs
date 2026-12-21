@@ -102,7 +102,10 @@ internal sealed record RealtimeImagePresentationEvidence(
     string Stats,
     string? ImageComponent = null,
     double? OtherComponentScaleCenter = null,
-    double? OtherComponentScaleRange = null);
+    double? OtherComponentScaleRange = null,
+    string? MeasurementFlag = null,
+    string? ContactSummary = null,
+    string[]? ElectrodeStates = null);
 
 internal sealed record RealtimeLiveFrameCommit(
     RealtimePersistedLiveFrameEvidence Frame,
@@ -126,8 +129,15 @@ internal sealed record RealtimeVisualizationWorkItem(
     bool NonReplaceable = false,
     RealtimePersistedLiveFrameEvidence? PersistedLiveEvidence = null);
 
-internal sealed record RealtimeNeutralImagePresentation(string Stats, string Activity,
-    string Notice = "中性基线 · 尚未检出可信变化");
+internal sealed record RealtimeNeutralImagePresentation(string Stats, string Activity, string Notice)
+{
+    internal static string Describe(EcdCwrBoundaryChangeDecision decision) =>
+        decision.Action == EcdCwrBoundaryChangeAction.PendingChange
+            ? $"候选变化 {decision.ConsecutiveChangeCount}/{decision.RequiredConsecutiveChanges}"
+            : "尚未检出可信变化";
+
+    internal static string NoticeFor(EcdCwrBoundaryChangeDecision decision) => $"中性基线 · {Describe(decision)}";
+}
 
 internal sealed class RealtimeDevicePreviewCache
 {

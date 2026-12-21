@@ -25,6 +25,13 @@ public partial class ApplicationCoordinatorViewModel
     private string realtimePseudo3dColorScale = "";
     public string RealtimePseudo3dWarning => realtimePseudo3dWarning;
     public string RealtimePseudo3dColorScale => realtimePseudo3dColorScale;
+    private (double Center, double Range)? pseudo3dScale;
+    public string Pseudo3dScaleMinimum => ScaleTick(-1);
+    public string Pseudo3dScaleCenter => ScaleTick(0);
+    public string Pseudo3dScaleMaximum => ScaleTick(1);
+    private string ScaleTick(int direction) => pseudo3dScale is { } scale
+        ? Pseudo3dRenderSession.ScaleTick(scale, direction)
+        : "";
     private ImageSource? pseudo3dLowerImage;
     private ImageSource? pseudo3dUpperImage;
     private string pseudo3dLowerLabel = "";
@@ -34,7 +41,8 @@ public partial class ApplicationCoordinatorViewModel
     public string Pseudo3dLowerLabel => pseudo3dLowerLabel;
     public string Pseudo3dUpperLabel => pseudo3dUpperLabel;
     public Visibility RealtimePseudo3dWarningVisibility =>
-        string.IsNullOrWhiteSpace(realtimePseudo3dWarning) ? Visibility.Collapsed : Visibility.Visible;
+        Pseudo3dEnabled && RealtimePseudo3dImageSource is not null && !string.IsNullOrWhiteSpace(realtimePseudo3dWarning)
+            ? Visibility.Visible : Visibility.Collapsed;
 
     public PairingSummaryItem? SelectedPseudo3dLowerPairing
     {
@@ -42,8 +50,15 @@ public partial class ApplicationCoordinatorViewModel
         set
         {
             if (Pseudo3dEnabled && realtimeSessions.IsAnyActive) return;
+            var previous = selectedPseudo3dLowerPairing;
             if (SetProperty(ref selectedPseudo3dLowerPairing, value))
             {
+                if (Pseudo3dEnabled && value is not null && ReferenceEquals(value, selectedPseudo3dUpperPairing))
+                {
+                    selectedPseudo3dUpperPairing = previous;
+                    OnPropertyChanged(nameof(SelectedPseudo3dUpperPairing));
+                }
+                if (Pseudo3dEnabled) RefreshSharedRunParameters();
                 UpdatePseudo3dConfiguration();
             }
         }
@@ -55,8 +70,16 @@ public partial class ApplicationCoordinatorViewModel
         set
         {
             if (Pseudo3dEnabled && realtimeSessions.IsAnyActive) return;
+            var previous = selectedPseudo3dUpperPairing;
             if (SetProperty(ref selectedPseudo3dUpperPairing, value))
             {
+                if (Pseudo3dEnabled && value is not null && ReferenceEquals(value, selectedPseudo3dLowerPairing))
+                {
+                    selectedPseudo3dLowerPairing = previous;
+                    OnPropertyChanged(nameof(SelectedPseudo3dLowerPairing));
+                    RefreshSharedRunParameters();
+                }
+                else if (Pseudo3dEnabled) RaiseRealtimeCanExecuteChanged();
                 UpdatePseudo3dConfiguration();
             }
         }
@@ -73,18 +96,25 @@ public partial class ApplicationCoordinatorViewModel
                 OnPropertyChanged(nameof(Pseudo3dEnabled));
                 return;
             }
-            if (!value && pseudo3dEnabled)
-                realtimeRunCommands.RequestStop(false, SelectedPseudo3dLowerPairing?.Title);
+            if (!value && pseudo3dEnabled &&
+                realtimeSessions.GetStatesToStop(null).FirstOrDefault(s => s.Config?.TimeDivisionGroup is not null) is { } member)
+                realtimeRunCommands.RequestStop(false, member.SetLabel);
             if (!SetProperty(ref pseudo3dEnabled, value))
             {
                 return;
             }
 
             OnPropertyChanged(nameof(Realtime2dImageVisibility));
-            OnPropertyChanged(nameof(RealtimePseudo3dVisibility));
+            RefreshPseudo3dDisplayVisibility();
+            RefreshSharedRunParameters();
             UpdatePseudo3dConfiguration();
-            RaiseRealtimeCanExecuteChanged();
         }
+    }
+
+    private void RefreshSharedRunParameters()
+    {
+        OnPropertyChanged(nameof(CanEditRealtimeRunSettings));
+        OnRunParameterPropertyChanged(runParameters, new System.ComponentModel.PropertyChangedEventArgs(string.Empty));
     }
 
     public bool CanEnablePseudo3d => pseudo3dEnabled || (BoundPairings.Count >= 2 && !realtimeSessions.IsAnyActive &&
@@ -94,7 +124,7 @@ public partial class ApplicationCoordinatorViewModel
         !string.IsNullOrWhiteSpace(upper.Pairing.DdsSerialCandidate.PortName) &&
         !string.Equals(lower.Pairing.DdsSerialCandidate.PortName, upper.Pairing.DdsSerialCandidate.PortName, StringComparison.OrdinalIgnoreCase));
     public bool CanEditPseudo3dDevices => Pseudo3dEnabled && !realtimeSessions.IsAnyActive;
-    public string Pseudo3dAcquisitionPolicy => "双设备固定方案：10 kHz · 10 µA · 20 周期 · 前 8 后 4 · 每轮每层仅扫描 3 帧；目标每秒 3 幅，实际速度取决于采集与重构。两层网格和算法采用下层设置。启动或停止任一套均作用于整组。";
+    public string Pseudo3dAcquisitionPolicy => "双设备固定方案：10 kHz · 10 µA · 200 kS/s · 20 周期 · 前 8 后 4 · 每轮每层 3 帧。目标每秒 3 幅，实际速度取决于采集与重构。两层共用下层的重构、参考尺度和保存设置。统一确认时，每层使用自己的参考。启动或停止任一套均作用于整组。";
 
     public int Pseudo3dDisplayLayers
     {
@@ -167,8 +197,18 @@ public partial class ApplicationCoordinatorViewModel
     public Visibility Realtime2dImageVisibility =>
         Pseudo3dEnabled ? Visibility.Collapsed : Visibility.Visible;
 
-    public Visibility RealtimePseudo3dVisibility =>
-        Pseudo3dEnabled ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility RealtimePseudo3dImageVisibility =>
+        Pseudo3dEnabled && RealtimePseudo3dImageSource is not null ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility RealtimePseudo3dPlaceholderVisibility =>
+        Pseudo3dEnabled && RealtimePseudo3dImageSource is null ? Visibility.Visible : Visibility.Collapsed;
+
+    private void RefreshPseudo3dDisplayVisibility()
+    {
+        OnPropertyChanged(nameof(RealtimePseudo3dImageVisibility));
+        OnPropertyChanged(nameof(RealtimePseudo3dPlaceholderVisibility));
+        OnPropertyChanged(nameof(RealtimePseudo3dWarningVisibility));
+    }
 
     private void OnPairingInputChanged()
     {
@@ -233,12 +273,23 @@ public partial class ApplicationCoordinatorViewModel
     {
         _ = presentation.TryCommitIfCurrent(() =>
         {
+            var hadImage = RealtimePseudo3dImageSource is not null;
             RealtimePseudo3dImageSource = presentation.Image;
             RealtimePseudo3dStatus = presentation.Status;
             RealtimePseudo3dProvenance = presentation.Provenance;
-            SetProperty(ref realtimePseudo3dWarning, presentation.Warning, nameof(RealtimePseudo3dWarning));
-            SetProperty(ref realtimePseudo3dColorScale, presentation.ColorScale, nameof(RealtimePseudo3dColorScale));
-            OnPropertyChanged(nameof(RealtimePseudo3dWarningVisibility));
+            var warningChanged = SetProperty(ref realtimePseudo3dWarning, presentation.Warning, nameof(RealtimePseudo3dWarning));
+            if (warningChanged || hadImage != (presentation.Image is not null))
+                RefreshPseudo3dDisplayVisibility();
+            SetProperty(ref realtimePseudo3dColorScale,
+                presentation.Volume is { } volume ? Pseudo3dRenderSession.ScaleCaption(volume, presentation.DriftLimited) : "",
+                nameof(RealtimePseudo3dColorScale));
+            if (pseudo3dScale != presentation.LockedColorScale)
+            {
+                pseudo3dScale = presentation.LockedColorScale;
+                OnPropertyChanged(nameof(Pseudo3dScaleMinimum));
+                OnPropertyChanged(nameof(Pseudo3dScaleCenter));
+                OnPropertyChanged(nameof(Pseudo3dScaleMaximum));
+            }
             SetProperty(ref pseudo3dLowerImage, presentation.LowerImage, nameof(Pseudo3dLowerImage));
             SetProperty(ref pseudo3dUpperImage, presentation.UpperImage, nameof(Pseudo3dUpperImage));
             SetProperty(ref pseudo3dLowerLabel, presentation.LowerSource is { } lower ? $"{lower.SetLabel} · #{lower.Result.BlockNumber}" : "", nameof(Pseudo3dLowerLabel));

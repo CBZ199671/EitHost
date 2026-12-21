@@ -45,6 +45,7 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
     private int activeAutoFlushCount;
     private Task? stopTask;
     private bool stopRequested;
+    private bool autoSaveWriteFailed;
     private bool disposeRequested;
     private volatile bool disposed;
 
@@ -166,8 +167,19 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
     }
 
     public Exception? ReaderFailure { get; private set; }
+    public Task ReaderCompletion => readerTask;
 
     public Exception? StopFailure { get; private set; }
+
+    public bool AutoSaveWriteFailed
+    {
+        get { lock (gate) return autoSaveWriteFailed; }
+    }
+
+    public void PauseAutoSaveAfterWriteFailure()
+    {
+        lock (gate) autoSaveWriteFailed = true;
+    }
 
     public IReadOnlyList<BufferedAcquisitionAutoFlushResult> AutoFlushResults
     {
@@ -368,9 +380,14 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
             ReaderFailure ??= new TimeoutException("USB2070 后台读取线程停止超时。");
         }
 
-        await readerTask.ConfigureAwait(false);
+        // A buffer or diagnostic callback can fail outside the native Read
+        // call. Report it like a read failure, without abandoning prior writes.
+        try { await readerTask.ConfigureAwait(false); }
+        catch (Exception ex) { ReaderFailure ??= ex; }
         await WaitForAutoFlushesAsync().ConfigureAwait(false);
         await WaitForCompressionAsync().ConfigureAwait(false);
+        if (ReaderFailure is not null)
+            firstAutoFlushCompletion.TrySetResult(new AutoFlushCompletion(null, ReaderFailure));
 
         if (ReaderFailure is not null && BufferedValueCount == 0 && AutoFlushResults.Count == 0)
         {
@@ -455,33 +472,24 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
 
     private void ReadLoop()
     {
-        var buffer = new ushort[readValueCount];
-        while (!cancellation.IsCancellationRequested)
+        try
         {
-            int readCount;
-            try
+            var buffer = new ushort[readValueCount];
+            while (!cancellation.IsCancellationRequested)
             {
-                readCount = UsbSession.Read(buffer, (uint)buffer.Length);
+                var readCount = UsbSession.ReadContiguous(buffer, (uint)buffer.Length);
+                if (readCount > 0 && TryAppendSegment(buffer, readCount))
+                    StartAutoFlushIfNeeded();
+                if (readLoopIdleDelay > TimeSpan.Zero && cancellation.Token.WaitHandle.WaitOne(readLoopIdleDelay))
+                    break;
             }
-            catch (Exception ex)
+        }
+        catch (Exception ex)
+        {
+            if (!cancellation.IsCancellationRequested)
             {
-                if (!cancellation.IsCancellationRequested)
-                {
-                    ReaderFailure = ex;
-                    firstBufferReady.TrySetResult(null);
-                }
-
-                break;
-            }
-
-            if (readCount > 0 && TryAppendSegment(buffer, readCount))
-            {
-                StartAutoFlushIfNeeded();
-            }
-
-            if (readLoopIdleDelay > TimeSpan.Zero && cancellation.Token.WaitHandle.WaitOne(readLoopIdleDelay))
-            {
-                break;
+                ReaderFailure = ex;
+                firstBufferReady.TrySetResult(null);
             }
         }
     }
@@ -540,7 +548,10 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
         DetachedAdcSegments detached;
         lock (gate)
         {
-            if (stopRequested || activeAutoFlushCount >= MaxAutoFlushConcurrency)
+            // After a failed write, preserve the still-buffered tail. Detaching
+            // every read on a full disk would lose data or grow the retry set
+            // without bound. Already admitted writers still finish normally.
+            if (stopRequested || autoSaveWriteFailed || activeAutoFlushCount >= MaxAutoFlushConcurrency)
             {
                 return;
             }
@@ -603,6 +614,7 @@ public sealed class ActiveBufferedAcquisitionSession<TPairing> : IDisposable
         {
             lock (gate)
             {
+                autoSaveWriteFailed = true;
                 autoFlushFailures.Add(ex);
             }
 

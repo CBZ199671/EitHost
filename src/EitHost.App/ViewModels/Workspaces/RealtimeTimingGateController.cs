@@ -77,6 +77,7 @@ internal sealed class RealtimeTimingGateController(RealtimeTimingGateCallbacks c
             state.AdvanceDynamicKalmanGeneration();
         }
         callbacks.InvalidateProvisionalReference(config, state, "excitation timing mismatch");
+        state.BoundaryChangeGate?.Reset();
         if (state.MarkReferenceCandidateContinuityBreak())
         {
             callbacks.NotifyReferenceUi(config.SetLabel, RealtimeReferenceUiChange.RefreshWindowsAndAllCommands);

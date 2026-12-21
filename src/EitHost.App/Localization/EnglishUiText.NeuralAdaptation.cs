@@ -5,9 +5,10 @@ internal static partial class EnglishUiText
     private static readonly IReadOnlyDictionary<string, string> NeuralAdaptationExact = new Dictionary<string, string>
     {
         ["固定位置标定"] = "Fixed-position calibration",
+        ["已恢复并启用作者预训练权重；已有适配权重和报告保留。\n权重："] = "Author's pretrained weights restored and activated; adapted weights and reports retained.\nCheckpoint: ",
+        ["已恢复并启用作者预训练权重"] = "Author's pretrained weights restored and activated",
         ["恢复并启用作者预训练权重"] = "Restore and activate author's pretrained weights",
         ["两套作者预训练权重作为固定初始化基准。微调结果另存新文件；恢复预训练不会删除已有适配权重或报告。"] = "The author's two pretrained models are fixed initialization baselines. Adapted weights are saved as new files; restoring the baseline retains all adapted weights and reports.",
-        ["已恢复并启用作者预训练权重；已有适配权重和报告保留。\n权重："] = "Author's pretrained weights restored and activated; adapted weights and reports retained.\nCheckpoint: ",
         ["仿真适配与验证"] = "Simulation adaptation and validation",
         ["固定 14 步：空桶；两种材料各 5 个标定位置和 1 个留出位置；最后空桶复核。全过程保持同一设备、频率、水体和参考。"] = "14 fixed stages: empty tank; five calibration positions and one held-out position per material; final empty-tank check. Keep the same device, frequency, water and reference throughout.",
         ["亚克力柱外径（mm）"] = "Acrylic cylinder diameter (mm)",
@@ -70,7 +71,6 @@ internal static partial class EnglishUiText
 
     private static string TranslateDeviceAdaptation(string text)
     {
-        foreach (var pair in NeuralAdaptationExact) text = text.Replace(pair.Key, pair.Value, StringComparison.Ordinal);
         text = System.Text.RegularExpressions.Regex.Replace(text,
             "仅放当前目标：中心 x = ([^，]+)，y = ([^；]+)；外径 ([^。]+)。",
             "Current target only: center x = $1, y = $2; diameter $3.");

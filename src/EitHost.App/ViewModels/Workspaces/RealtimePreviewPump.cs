@@ -12,9 +12,11 @@ internal sealed class RealtimePreviewPump(
     private DispatcherTimer? timer;
     private int flushScheduled;
     private int running;
+    private int disposed;
 
     internal void Start()
     {
+        if (Volatile.Read(ref disposed) != 0) return;
         var dispatcher = getDispatcher();
         if (dispatcher is null)
         {
@@ -22,6 +24,7 @@ internal sealed class RealtimePreviewPump(
             return;
         }
 
+        if (dispatcher.HasShutdownStarted) return;
         if (!dispatcher.CheckAccess())
         {
             dispatcher.BeginInvoke(Start, DispatcherPriority.Normal);
@@ -29,11 +32,13 @@ internal sealed class RealtimePreviewPump(
         }
 
         Interlocked.Exchange(ref flushScheduled, 0);
-        timer ??= CreateTimer();
-        if (!timer.IsEnabled)
+        var current = timer ??= CreateTimer();
+        if (Volatile.Read(ref disposed) != 0)
         {
-            timer.Start();
+            current.Stop();
+            return;
         }
+        if (!current.IsEnabled) current.Start();
 
         Interlocked.Exchange(ref running, 1);
         diagnostic("preview pump ready");
@@ -41,7 +46,9 @@ internal sealed class RealtimePreviewPump(
 
     internal void Stop()
     {
+        if (Volatile.Read(ref disposed) != 0) return;
         var dispatcher = getDispatcher();
+        if (dispatcher?.HasShutdownStarted == true) return;
         if (dispatcher is not null && !dispatcher.CheckAccess())
         {
             dispatcher.BeginInvoke(Stop, DispatcherPriority.Normal);
@@ -53,13 +60,14 @@ internal sealed class RealtimePreviewPump(
             return;
         }
 
-        StopCore(flushPending: true);
+        StopAndFlush();
     }
 
     internal void RequestFlush()
     {
+        if (Volatile.Read(ref disposed) != 0) return;
         var dispatcher = getDispatcher();
-        if (dispatcher is null)
+        if (dispatcher is null || dispatcher.HasShutdownStarted)
         {
             return;
         }
@@ -69,7 +77,7 @@ internal sealed class RealtimePreviewPump(
         {
             dispatcher.BeginInvoke(() =>
             {
-                if (Interlocked.Exchange(ref flushScheduled, 0) != 0)
+                if (Volatile.Read(ref disposed) == 0 && Interlocked.Exchange(ref flushScheduled, 0) != 0)
                 {
                     flush();
                 }
@@ -77,16 +85,26 @@ internal sealed class RealtimePreviewPump(
         }
     }
 
+    // Called from the UI tick. Do not post a tight loop when the pump is stopped.
+    internal void RetryOnNextTick()
+    {
+        if (Volatile.Read(ref running) != 0)
+            Interlocked.Exchange(ref flushScheduled, 1);
+    }
+
     public void Dispose()
     {
-        var dispatcher = getDispatcher();
-        if (dispatcher is not null && !dispatcher.CheckAccess())
-        {
-            dispatcher.Invoke(() => StopCore(flushPending: false));
-            return;
-        }
-
-        StopCore(flushPending: false);
+        // Shutdown may be awaited by the dispatcher itself. Retire all callbacks
+        // immediately, then stop the timer on its owner without waiting for that UI.
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        Interlocked.Exchange(ref running, 0);
+        Interlocked.Exchange(ref flushScheduled, 0);
+        var current = Interlocked.Exchange(ref timer, null);
+        if (current is null) return;
+        var dispatcher = current.Dispatcher;
+        if (dispatcher.CheckAccess()) current.Stop();
+        else if (!dispatcher.HasShutdownStarted)
+            dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(current.Stop));
     }
 
     private DispatcherTimer CreateTimer()
@@ -97,7 +115,7 @@ internal sealed class RealtimePreviewPump(
         };
         created.Tick += (_, _) =>
         {
-            if (Interlocked.Exchange(ref flushScheduled, 0) != 0)
+            if (Volatile.Read(ref disposed) == 0 && Interlocked.Exchange(ref flushScheduled, 0) != 0)
             {
                 flush();
             }
@@ -105,11 +123,11 @@ internal sealed class RealtimePreviewPump(
         return created;
     }
 
-    private void StopCore(bool flushPending)
+    private void StopAndFlush()
     {
         timer?.Stop();
         Interlocked.Exchange(ref running, 0);
-        if (Interlocked.Exchange(ref flushScheduled, 0) != 0 && flushPending)
+        if (Interlocked.Exchange(ref flushScheduled, 0) != 0 && Volatile.Read(ref disposed) == 0)
         {
             flush();
             diagnostic("preview pump stopped with pending flush");

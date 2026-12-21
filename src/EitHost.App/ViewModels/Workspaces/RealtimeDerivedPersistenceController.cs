@@ -41,12 +41,16 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
     private readonly Action<Guid>? requestStorageStop;
     private readonly SemaphoreSlim trustedNeutralAdmission = new(128, 128);
     private long lastCatalogFlushTimestamp = Stopwatch.GetTimestamp();
-    private Task livePresentationReceipt = Task.CompletedTask;
+    private readonly Dictionary<Guid, int> outstandingLiveWrites = [];
     private long lastQueuePressureWarningTimestamp;
     private long lastPersistenceTimingTimestamp = Stopwatch.GetTimestamp();
     private readonly Dictionary<string, (long Count, long Ticks, long MaxTicks)> persistenceTimings = [];
 
-    internal bool HasPendingLivePresentation => !livePresentationReceipt.IsCompleted;
+    internal bool HasPendingLivePresentation(Guid runId)
+    {
+        lock (outstandingLiveWrites) return outstandingLiveWrites.ContainsKey(runId);
+    }
+
     internal BoundReconstructionMesh? GetWorkerMesh() => meshStore.GetWorkerMesh();
 
     internal RealtimeDerivedPersistenceController(
@@ -64,15 +68,33 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         this.writer = writer ?? throw new ArgumentNullException(nameof(writer));
         meshStore = new GlobalReconstructionMeshStore(this.dataLayout, this.writer);
         this.backendExchangeArchiver = backendExchangeArchiver ?? throw new ArgumentNullException(nameof(backendExchangeArchiver));
-        this.diagnostic = diagnostic ?? throw new ArgumentNullException(nameof(diagnostic));
-        this.backendArchiveWarning = backendArchiveWarning ?? throw new ArgumentNullException(nameof(backendArchiveWarning));
-        this.requestStorageStop = requestStorageStop;
+        ArgumentNullException.ThrowIfNull(diagnostic);
+        ArgumentNullException.ThrowIfNull(backendArchiveWarning);
+        this.diagnostic = GuardNotification(diagnostic, "diagnostic", static message => Trace.TraceWarning(message));
+        this.backendArchiveWarning = GuardNotification(backendArchiveWarning, "operator warning", this.diagnostic);
+        this.requestStorageStop = requestStorageStop is null ? null :
+            GuardNotification(requestStorageStop, "storage stop", this.diagnostic);
         derivedPersistenceQueue = new RealtimePersistenceQueue<DerivedPersistenceWork>(
             DerivedPersistenceQueueCapacity,
             ProcessPersistenceWorkAsync,
             work => work.OnFailed?.Invoke(
                 new IOException("Derived persistence queue failed before this write.")));
     }
+
+    // Closing a window can detach its dispatcher while this queue still owns
+    // records. A notification failure must not abort a write or another receipt.
+    private static Action<T> GuardNotification<T>(Action<T> send, string label, Action<string> fallback) => value =>
+    {
+        try { send(value); }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            try { fallback($"derived persistence {label} notification failed: {ex.Message}"); }
+            catch (Exception handlerError) when (handlerError is not OutOfMemoryException)
+            {
+                // Even the diagnostic listener may already have shut down.
+            }
+        }
+    };
 
     private async Task ProcessPersistenceWorkAsync(DerivedPersistenceWork work)
     {
@@ -174,7 +196,7 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
 
             foreach (var work in liveCommits)
             {
-                work.Completion.TrySetResult();
+                CompleteLiveWrite(work);
             }
             liveCommits.Clear();
         }
@@ -182,9 +204,26 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         lastCatalogFlushTimestamp = Stopwatch.GetTimestamp();
     }
 
+    private bool CompleteLiveWrite(LiveCommitWork work, Exception? failure = null)
+    {
+        var id = work.Commit.Frame.ExperimentRunId;
+        lock (outstandingLiveWrites)
+        {
+            // Continuations always run asynchronously. Observe failures here too
+            // because the UI intentionally does not wait on an individual write.
+            var completed = failure is null
+                ? work.Completion.TrySetResult() : work.Completion.TrySetException(failure);
+            if (!completed) return false;
+            if (failure is not null) _ = work.Completion.Task.Exception;
+            if (outstandingLiveWrites[id] == 1) outstandingLiveWrites.Remove(id);
+            else outstandingLiveWrites[id]--;
+            return true;
+        }
+    }
+
     private void FailLiveCommit(LiveCommitWork work, Exception exception)
     {
-        work.Completion.TrySetException(exception);
+        if (!CompleteLiveWrite(work, exception)) return;
         diagnostic(
             $"{work.Commit.Frame.SetLabel} live replay index failed block={work.Commit.Frame.SourceBlockNumber}: {exception.Message}");
         backendArchiveWarning($"{work.Commit.Frame.SetLabel} 实时回放索引失败：{exception.Message}");
@@ -300,17 +339,17 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
     }
 
     internal async Task QueueTrustedNeutralEvidenceAsync(
-        RealtimeDemodulatedBlock block,
+        RealtimeNeutralRoiSample sample,
         RealtimeRunState state)
     {
-        ArgumentNullException.ThrowIfNull(block);
+        ArgumentNullException.ThrowIfNull(sample);
         ArgumentNullException.ThrowIfNull(state);
         var config = state.Config;
         if (config is null ||
             !config.PersistImagingFrames ||
             !state.ExperimentCatalogRunStarted ||
-            state.ReferenceEpoch <= 0 ||
-            string.IsNullOrWhiteSpace(state.ActiveReferenceLockKind))
+            sample.ReferenceEpoch is not > 0 ||
+            string.IsNullOrWhiteSpace(sample.ReferenceLockKind))
         {
             return;
         }
@@ -321,15 +360,15 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             var evidence = new RealtimeRoiEvidenceCatalogRecord(
                 config.ImagingRunId,
                 LiveRevisionId,
-                block.BlockNumber,
-                CalculateBlockAcquiredAt(config, state, block),
+                sample.BlockNumber,
+                sample.ObservedAt,
                 DateTimeOffset.UtcNow,
                 RealtimeRoiEvidenceValueSource.TrustedNeutral,
-                block.QualityWeight,
-                state.ReferenceEpoch,
-                state.ActiveReferenceLockKind,
-                block.StartSampleIndex,
-                block.EndSampleIndex,
+                sample.QualityWeight,
+                sample.ReferenceEpoch.Value,
+                sample.ReferenceLockKind,
+                sample.StartSampleIndex,
+                sample.EndSampleIndex,
                 ModelRelativeValue: 1.0);
             var work = new TrustedNeutralEvidenceWork(state, evidence);
             await EnqueuePersistenceAsync(
@@ -679,11 +718,15 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
                 {
                     diagnostic(
                         $"{commit.Frame.SetLabel} live replay excluded block={commit.Frame.SourceBlockNumber}: reconstruction artifact was not persisted");
-                    completion.TrySetResult();
+                    CompleteLiveWrite(work);
                 }
             },
             ex => FailLiveCommit(work, ex));
-        livePresentationReceipt = completion.Task;
+        lock (outstandingLiveWrites)
+        {
+            var id = commit.Frame.ExperimentRunId;
+            outstandingLiveWrites[id] = outstandingLiveWrites.GetValueOrDefault(id) + 1;
+        }
         _ = EnqueueLiveCommitAsync();
 
         async Task EnqueueLiveCommitAsync()
@@ -700,9 +743,6 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             }
         }
 
-        _ = completion.Task.ContinueWith(task => diagnostic(task.Exception!.GetBaseException().Message),
-            CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
         return completion.Task;
     }
 
@@ -906,6 +946,27 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
         return "sha256:" + Convert.ToHexStringLower(hash.GetHashAndReset());
     }
 
+    internal Task QueueMeasurementGapAsync(
+        RealtimeImagingRunConfig config, RealtimeRunState state, RealtimeDemodulatedBlock block)
+    {
+        if (!config.PersistImagingFrames || !state.ExperimentCatalogRunStarted ||
+            state.ReferenceEpoch <= 0 || state.ReferenceIsProvisional || state.ReferenceInvalidated ||
+            block.MeasurementFlag is not (ContactImagingPolicy.Missing or ContactImagingPolicy.GlobalSpike))
+            return Task.CompletedTask;
+
+        // Centered filtering may reject an older block whose demodulation was
+        // already saved. Only this explicit gap gets a reason, never a busy skip.
+        var processed = DateTimeOffset.UtcNow;
+        var record = CreateProcessingBlockRecord(config, block, CalculateBlockAcquiredAt(config, state, block),
+            processed, "pending");
+        var reason = block.MeasurementFlag;
+        return EnqueuePersistenceAsync(() =>
+        {
+            catalog.RecordReconstructionOutcome(record, "not_applicable", processed, failureMessage: reason);
+            return Task.CompletedTask;
+        }, ex => diagnostic($"{config.SetLabel} ROI gap ledger failed block={record.BlockNumber}: {ex.Message}"));
+    }
+
     internal Task RecordReconstructionFailureAsync(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
@@ -1076,7 +1137,9 @@ internal sealed class RealtimeDerivedPersistenceController : IAsyncDisposable
             SelectedWindowDriftPerMinute: state.ActiveReferenceWindow?.DriftPerMinute,
             SelectedWindowGapCount: state.ActiveReferenceWindow?.GapCount ?? 0,
             SelectedWindowSaturationCount: state.ActiveReferenceWindow?.SaturationCount ?? 0,
-            SelectedWindowContactEvidence: state.ActiveReferenceWindow?.ContactEvidence,
+            SelectedWindowContactEvidence: state.StartupDegradedReference is { } startup
+                ? ContactImagingPolicy.Flag(null, startup)
+                : state.ActiveReferenceWindow?.ContactEvidence,
             NoiseEstimationPolicy: reference.NoiseModel?.NoiseEstimationPolicy ?? "unavailable",
             ActionGroupId: state.ActiveReferenceActionGroupId,
             CommonActionAt: state.ActiveReferenceCommonActionAt,

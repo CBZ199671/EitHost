@@ -44,6 +44,7 @@ internal sealed class RealtimeCalibrationArtifactController
         }
         catch (Exception ex)
         {
+            if (ReferenceEquals(ex, state.ReportedLoopFailure) || state.Config?.TimeDivisionGroup?.HasReported(ex) == true) return;
             callbacks.AddDiagnostic($"{state.SetLabel} observe realtime task failed: {ex}");
             callbacks.AddLog($"{DateTime.Now:HH:mm:ss} {state.SetLabel} realtime imaging failed {ex.Message}");
             callbacks.SetStatus($"{state.SetLabel} 实时成像失败：{ex.Message}");

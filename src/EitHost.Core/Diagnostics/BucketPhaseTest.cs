@@ -7,8 +7,21 @@ namespace EitHost.Core.Diagnostics;
 public sealed record PhaseTestSettings(double FrequencyHz, int SampleRateHz, int Pga, string Range, double ChannelCycles)
 {
     public bool Matches(PhaseTestSettings other) =>
-        Math.Abs(FrequencyHz - other.FrequencyHz) <= 1e-6 * FrequencyHz &&
+        Math.Abs(FrequencyHz - other.FrequencyHz) <= 1e-6 * Math.Min(FrequencyHz, other.FrequencyHz) &&
         SampleRateHz == other.SampleRateHz && Pga == other.Pga && Range == other.Range && ChannelCycles == other.ChannelCycles;
+
+    internal (T? Match, bool Ambiguous) FindCalibration<T>(IEnumerable<T> candidates,
+        Func<T, PhaseTestSettings> getSettings) where T : class
+    {
+        T? match = null;
+        foreach (var candidate in candidates)
+        {
+            if (!Matches(getSettings(candidate))) continue;
+            if (match is not null) return (null, true);
+            match = candidate;
+        }
+        return (match, false);
+    }
 
     internal void Validate()
     {
@@ -70,6 +83,10 @@ public sealed record BucketBracket(string Label, string Source, PhaseTestSetting
 public sealed record BucketPhaseFile(string Schema, string StandardSource, PhaseStandard[] Standards, BucketBracket[] Brackets)
 {
     public const string CurrentSchema = "eithost-bucket-phase-v1";
+
+    public (PhaseStandard? Standard, bool Ambiguous) FindStandard(PhaseTestSettings settings) =>
+        settings.FindCalibration(Standards, s => s.Settings);
+
     public static BucketPhaseFile Read(string path)
     {
         using var input = File.OpenRead(path);
@@ -77,10 +94,14 @@ public sealed record BucketPhaseFile(string Schema, string StandardSource, Phase
         if (data is null || data.Schema != CurrentSchema || data.Standards is null || data.Brackets is null ||
             (data.Standards.Length == 0 && data.Brackets.Length == 0))
             throw new InvalidDataException("请选择 EitHost 水桶相位测试文件。");
-        foreach (var standard in data.Standards) (standard ?? throw new InvalidDataException("缺少标准件记录。")).Validate();
+        for (var i = 0; i < data.Standards.Length; i++)
+        {
+            var standard = data.Standards[i] ?? throw new InvalidDataException("缺少标准件记录。");
+            standard.Validate();
+            if (data.Standards.Take(i).Any(other => other.Settings.Matches(standard.Settings)))
+                throw new InvalidDataException("同一采集设置存在多套标定，请分别载入。");
+        }
         foreach (var bracket in data.Brackets) (bracket ?? throw new InvalidDataException("缺少夹测记录。")).Validate();
-        if (data.Standards.Select(s => s.Settings).Distinct().Count() != data.Standards.Length)
-            throw new InvalidDataException("同一采集设置存在多套标定，请分别载入。");
         if (data.Standards.Length > 0 && string.IsNullOrWhiteSpace(data.StandardSource))
             throw new InvalidDataException("标准件缺少来源记录。");
         return data;

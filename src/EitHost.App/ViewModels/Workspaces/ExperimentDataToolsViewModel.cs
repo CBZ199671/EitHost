@@ -28,6 +28,9 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
     private string hdf5InspectPath = string.Empty;
     private string hdf5InspectionSummary = "尚未检查 HDF5。";
     private Guid? selectedCanonicalRunId;
+    private int inspectionVersion;
+    private int demodInputVersion;
+    private int exportInputVersion;
     private OfflineReadCatalogSnapshot offlineReadCatalogSnapshot = OfflineReadCatalogSnapshot.Unavailable;
 
     public ExperimentDataToolsViewModel(
@@ -48,6 +51,15 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         InspectHdf5Command = new AsyncRelayCommand(InspectHdf5Async, CanInspectHdf5);
         ExportCsvCommand = new AsyncRelayCommand(ExportCsvAsync, CanExportCsv);
         ExportRecentRawCsvCommand = new AsyncRelayCommand(ExportRecentRawCsvAsync, CanExportRecentRawCsv);
+        foreach (var command in new[] { DemodulateHdf5Command, DemodulateRecentRunsCommand, InspectHdf5Command,
+                     ExportCsvCommand, ExportRecentRawCsvCommand })
+        {
+            command.ExecutionStateChanged += () =>
+            {
+                NotifyAvailability();
+                ProcessingChanged?.Invoke();
+            };
+        }
         BrowseDemodInputCommand = new RelayCommand(BrowseDemodInput);
         BrowseHdf5InspectCommand = new RelayCommand(BrowseHdf5Inspect);
         BrowseExportSourceCommand = new RelayCommand(BrowseExportSource);
@@ -63,6 +75,12 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     internal event Action<string>? ExportLogged;
 
+    internal Func<bool> IsChangingFiles { get; set; } = static () => false;
+    internal bool IsProcessing => DemodulateHdf5Command.IsExecuting || DemodulateRecentRunsCommand.IsExecuting ||
+        InspectHdf5Command.IsExecuting || ExportCsvCommand.IsExecuting || ExportRecentRawCsvCommand.IsExecuting;
+
+    internal event Action? ProcessingChanged;
+
     public string ExportSourceHdf5Path
     {
         get => exportSourceHdf5Path;
@@ -70,6 +88,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             if (SetProperty(ref exportSourceHdf5Path, value))
             {
+                InvalidateExportPath();
                 ExportCsvCommand.RaiseCanExecuteChanged();
             }
         }
@@ -82,6 +101,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             if (SetProperty(ref exportDatasetPath, value))
             {
+                InvalidateExportPath();
                 ExportCsvCommand.RaiseCanExecuteChanged();
             }
         }
@@ -96,7 +116,13 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
     public string ExportFilter
     {
         get => exportFilter;
-        set => SetProperty(ref exportFilter, value);
+        set { if (SetProperty(ref exportFilter, value)) InvalidateExportPath(); }
+    }
+
+    private void InvalidateExportPath()
+    {
+        exportInputVersion++;
+        ExportCsvPath = string.Empty;
     }
 
     public string DemodInputHdf5Path
@@ -106,6 +132,9 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             if (SetProperty(ref demodInputHdf5Path, value))
             {
+                demodInputVersion++;
+                DemodOutputHdf5Path = string.Empty;
+                DemodulationSummary = "尚未执行离线解调。";
                 DemodulateHdf5Command.RaiseCanExecuteChanged();
             }
         }
@@ -130,6 +159,8 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             if (SetProperty(ref hdf5InspectPath, value))
             {
+                inspectionVersion++;
+                Hdf5InspectionSummary = "尚未检查 HDF5。";
                 InspectHdf5Command.RaiseCanExecuteChanged();
             }
         }
@@ -161,6 +192,11 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
     {
         ArgumentNullException.ThrowIfNull(runs);
         RefreshOfflineReadCatalogSnapshot(runs);
+        NotifyAvailability();
+    }
+
+    internal void NotifyAvailability()
+    {
         DemodulateHdf5Command.RaiseCanExecuteChanged();
         DemodulateRecentRunsCommand.RaiseCanExecuteChanged();
         InspectHdf5Command.RaiseCanExecuteChanged();
@@ -260,6 +296,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     private async Task DemodulateHdf5Async()
     {
+        var inputVersion = demodInputVersion;
         if (!isCatalogReady())
         {
             PublishStatus("SQLite catalog 未准备好，不能登记离线解调结果。");
@@ -288,26 +325,32 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
                 return (Report: report, OutputPath: outputPath);
             }).ConfigureAwait(true);
             var report = result.Report;
-            DemodOutputHdf5Path = result.OutputPath;
-            DemodulationSummary =
-                $"统一补算：新增 {report.RecoveredBlockCount} 块，跳过 {report.SkippedBlockCount} 块，" +
-                $"待处理 {report.PendingRawRows} 行，失败 {report.FailedBlockCount} 块。";
+            if (inputVersion == demodInputVersion)
+            {
+                DemodOutputHdf5Path = result.OutputPath;
+                DemodulationSummary =
+                    $"统一补算：新增 {report.RecoveredBlockCount} 块，跳过 {report.SkippedBlockCount} 块，" +
+                    $"待处理 {report.PendingRawRows} 行，失败 {report.FailedBlockCount} 块。";
+            }
             refreshRuns();
             var log = $"canonical demod run={report.ExperimentRunId:D} source={sourcePath} recovered={report.RecoveredBlockCount} pending={report.PendingRawRows}";
             DemodulationLogged?.Invoke(log);
             PublishDiagnostic(log);
+            if (inputVersion != demodInputVersion) return;
             PublishStatus(report.FailedBlockCount == 0 && report.MissingSegmentCount == 0
                 ? "离线解调完成，结果已写入统一实验 derived 目录和处理账本。"
                 : $"离线解调结束：失败 {report.FailedBlockCount} 块，缺失 raw 段 {report.MissingSegmentCount} 个。");
         }
         catch (Exception ex)
         {
-            PublishStatus($"离线解调失败：{ex.Message}");
+            if (inputVersion == demodInputVersion) PublishStatus($"离线解调失败：{ex.Message}");
+            else PublishDiagnostic($"demodulation failed: {ex.Message}");
         }
     }
 
     private async Task DemodulateRecentRunsAsync()
     {
+        var inputVersion = demodInputVersion;
         if (!isCatalogReady())
         {
             PublishStatus("SQLite catalog 未准备好，不能批量登记离线解调结果。");
@@ -341,14 +384,17 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
                 PublishDiagnostic(log);
             }
 
-            var lastRun = runs[^1];
-            if (lastRun.PrimaryRawArtifactPath is { } relativeRawPath)
+            if (inputVersion == demodInputVersion)
             {
-                DemodInputHdf5Path = dataLayout.ResolveArtifactPath(relativeRawPath);
+                if (selectedCanonicalRunId is null && string.IsNullOrWhiteSpace(DemodInputHdf5Path) &&
+                    runs[^1].PrimaryRawArtifactPath is { } relativeRawPath)
+                {
+                    DemodInputHdf5Path = dataLayout.ResolveArtifactPath(relativeRawPath);
+                    DemodOutputHdf5Path = GetCanonicalDerivedDirectoryPath(runs[^1].Run.RunDirectory);
+                }
+                DemodulationSummary = $"批量解调 {reports.Length} 个统一实验；新增 {reports.Sum(report => report.RecoveredBlockCount)} 块。";
             }
 
-            DemodOutputHdf5Path = GetCanonicalDerivedDirectoryPath(lastRun.Run.RunDirectory);
-            DemodulationSummary = $"批量解调 {reports.Length} 个统一实验；新增 {reports.Sum(report => report.RecoveredBlockCount)} 块。";
             refreshRuns();
             PublishStatus($"批量离线解调完成：{reports.Length} 个实验，缺失 raw 段 {reports.Sum(report => report.MissingSegmentCount)} 个。");
         }
@@ -360,7 +406,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     private bool CanDemodulateHdf5()
     {
-        return isCatalogReady()
+        return !IsChangingFiles() && !DemodulateRecentRunsCommand.IsExecuting && isCatalogReady()
             && !string.IsNullOrWhiteSpace(DemodInputHdf5Path)
             && File.Exists(DemodInputHdf5Path)
             && IsOfflineReadAllowed(DemodInputHdf5Path, out _);
@@ -368,11 +414,13 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     private bool CanDemodulateRecentRuns()
     {
-        return isCatalogReady() && Volatile.Read(ref offlineReadCatalogSnapshot).CanDemodulateRecentRuns;
+        return !IsChangingFiles() && !DemodulateHdf5Command.IsExecuting && isCatalogReady() &&
+            Volatile.Read(ref offlineReadCatalogSnapshot).CanDemodulateRecentRuns;
     }
 
     private async Task InspectHdf5Async()
     {
+        var inputVersion = inspectionVersion;
         if (!TryAdmitOfflineRead(Hdf5InspectPath, "HDF5 检查"))
         {
             return;
@@ -382,6 +430,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         {
             var inputPath = Hdf5InspectPath;
             var inspection = await Task.Run(() => new Hdf5RunInspector().Inspect(inputPath)).ConfigureAwait(true);
+            if (inputVersion != inspectionVersion) return;
             Hdf5InspectionSummary =
                 $"{(inspection.Passed ? "通过" : "未通过")}：{inspection.Device.SetLabel} raw {inspection.RawSampleRows}x{inspection.RawChannelCount}，RunId {inspection.RunId}，请求激励 {inspection.Excitation.FrequencyHz}Hz，实际 {(inspection.Excitation.ActualFrequencyHz ?? inspection.Excitation.FrequencyHz):0.########}Hz，采样 {inspection.Acquisition.SampleRateHz}Hz，问题 {inspection.Issues.Count}";
             var log = $"{Path.GetFileName(inputPath)} {inspection.Device.SetLabel} raw={inspection.RawSampleRows}x{inspection.RawChannelCount} issues={inspection.Issues.Count}";
@@ -391,6 +440,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
         }
         catch (Exception ex)
         {
+            if (inputVersion != inspectionVersion) return;
             Hdf5InspectionSummary = $"HDF5 检查失败：{ex.Message}";
             PublishStatus(Hdf5InspectionSummary);
         }
@@ -398,13 +448,14 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     private bool CanInspectHdf5()
     {
-        return !string.IsNullOrWhiteSpace(Hdf5InspectPath)
+        return !IsChangingFiles() && !string.IsNullOrWhiteSpace(Hdf5InspectPath)
             && File.Exists(Hdf5InspectPath)
             && IsOfflineReadAllowed(Hdf5InspectPath, out _);
     }
 
     private async Task ExportCsvAsync()
     {
+        var inputVersion = exportInputVersion;
         if (!isCatalogReady())
         {
             PublishStatus("SQLite catalog 未准备好，不能登记 CSV 导出。");
@@ -441,21 +492,23 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
                     DateTimeOffset.UtcNow));
                 return exported;
             }).ConfigureAwait(true);
-            ExportCsvPath = result.CsvPath;
+            if (inputVersion == exportInputVersion) ExportCsvPath = result.CsvPath;
             refreshRuns();
             var log = $"{result.DatasetPath} -> {result.CsvPath} ({result.RowCount}x{result.ColumnCount})";
             ExportLogged?.Invoke(log);
             PublishDiagnostic($"export {log}");
-            PublishStatus("CSV 导出完成，文件与来源已登记统一实验导出账本。");
+            if (inputVersion == exportInputVersion) PublishStatus("CSV 导出完成，文件与来源已登记统一实验导出账本。");
         }
         catch (Exception ex)
         {
-            PublishStatus($"CSV 导出失败：{ex.Message}");
+            if (inputVersion == exportInputVersion) PublishStatus($"CSV 导出失败：{ex.Message}");
+            else PublishDiagnostic($"CSV export failed: {ex.Message}");
         }
     }
 
     private async Task ExportRecentRawCsvAsync()
     {
+        var inputVersion = exportInputVersion;
         if (!isCatalogReady())
         {
             PublishStatus("SQLite catalog 未准备好，不能批量登记 CSV 导出。");
@@ -485,7 +538,8 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
                 PublishDiagnostic($"export {log}");
             }
 
-            if (batch.Results.Count > 0)
+            if (batch.Results.Count > 0 && inputVersion == exportInputVersion && selectedCanonicalRunId is null &&
+                string.IsNullOrWhiteSpace(ExportSourceHdf5Path))
             {
                 var last = batch.Results[^1];
                 ExportSourceHdf5Path = last.SourceHdf5Path;
@@ -548,7 +602,7 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     private bool CanExportCsv()
     {
-        return isCatalogReady()
+        return !IsChangingFiles() && !ExportRecentRawCsvCommand.IsExecuting && isCatalogReady()
             && !string.IsNullOrWhiteSpace(ExportSourceHdf5Path)
             && File.Exists(ExportSourceHdf5Path)
             && !string.IsNullOrWhiteSpace(ExportDatasetPath)
@@ -557,7 +611,8 @@ public sealed class ExperimentDataToolsViewModel : ObservableObject
 
     private bool CanExportRecentRawCsv()
     {
-        return isCatalogReady() && Volatile.Read(ref offlineReadCatalogSnapshot).CanExportRecentRawCsv;
+        return !IsChangingFiles() && !ExportCsvCommand.IsExecuting && isCatalogReady() &&
+            Volatile.Read(ref offlineReadCatalogSnapshot).CanExportRecentRawCsv;
     }
 
     private void BrowseDemodInput()

@@ -23,12 +23,16 @@ public sealed record Pseudo3dArchivedFrame(Pseudo3dArchiveMetadata Metadata, dou
 {
     public double[,] NodeCoords { get; init; } = new double[0, 2];
     public int[,] Triangles { get; init; } = new int[0, 3];
+    public double[,]? NodalValues { get; init; }
 
     public LayeredPseudo3dVolume ToVolume() => new(Metadata.Lower.SetLabel, Metadata.Upper.SetLabel,
         Metadata.Lower.AcquiredAt, Metadata.Upper.AcquiredAt,
         (Metadata.Upper.AcquiredAt - Metadata.Lower.AcquiredAt).Duration(), Metadata.NormalizedHeight,
         DisplayZ, NodeCoords, Triangles, new double[0, 3], new int[0, 4], [], Values,
-        Metadata.ScaleStatus, Metadata.ScaleProvenance, Metadata.Algorithm, RelativeVariance, Metadata.AlgorithmProvenance);
+        Metadata.ScaleStatus, Metadata.ScaleProvenance, Metadata.Algorithm, RelativeVariance, Metadata.AlgorithmProvenance)
+    {
+        DisplayLayerNodalConductivity = NodalValues
+    };
 }
 
 // Shards hold 3000 lower-source blocks. Each pair has an immutable identity and a
@@ -57,16 +61,22 @@ public sealed class Pseudo3dArchiveStore
         var json = JsonSerializer.Serialize(metadata);
         var id = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
         var root = "/pairs/" + id;
+        var data = new H5Group
+        {
+            ["schema"] = Schema,
+            ["metadata_json"] = json,
+            ["display_z"] = volume.DisplayLayerZ,
+            ["layer_triangle_values"] = volume.DisplayLayerTriangleConductivity,
+            ["relative_variance"] = volume.DisplayLayerTriangleRelativeVariance
+        };
+        if (volume.DisplayLayerNodalConductivity is { } nodal)
+        {
+            ValidateNodeValues(nodal, metadata.Layers, volume.SourceNodeCoords2d.GetLength(0));
+            data["layer_node_values"] = nodal;
+        }
         var content = new H5File
         {
-            ["pseudo3d"] = new H5Group
-            {
-                ["schema"] = Schema,
-                ["metadata_json"] = json,
-                ["display_z"] = volume.DisplayLayerZ,
-                ["layer_triangle_values"] = volume.DisplayLayerTriangleConductivity,
-                ["relative_variance"] = volume.DisplayLayerTriangleRelativeVariance
-            },
+            ["pseudo3d"] = data,
             ["metadata"] = new H5Group
             {
                 ["run"] = new H5Group { ["artifact_format"] = Schema },
@@ -115,12 +125,14 @@ public sealed class Pseudo3dArchiveStore
         return root + "/pseudo3d";
     }
 
-    public Pseudo3dArchivedFrame Read(string path, string datasetPath)
+    public Pseudo3dArchivedFrame Read(string path, string datasetPath) => Read(path, datasetPath, default);
+
+    internal Pseudo3dArchivedFrame Read(string path, string datasetPath, CancellationToken cancellationToken)
     {
         if (datasetPath.Length != 80 || !datasetPath.StartsWith("/pairs/", StringComparison.Ordinal) ||
             !datasetPath.EndsWith("/pseudo3d", StringComparison.Ordinal) || datasetPath.AsSpan(7, 64).ContainsAnyExcept("0123456789abcdef"))
             throw new ArgumentException("Invalid pseudo-3D pair locator.", nameof(datasetPath));
-        using var file = Hdf5FileAccess.OpenReadWithRetry(path);
+        using var file = Hdf5FileAccess.OpenReplayShardWithRetry(path, cancellationToken);
         var root = datasetPath[..^"/pseudo3d".Length];
         if (file.Dataset(root + "/metadata/stages/pseudo3d/complete").Read<int>() != 1 ||
             file.Dataset(datasetPath + "/schema").Read<string>() != Schema)
@@ -139,7 +151,21 @@ public sealed class Pseudo3dArchiveStore
         ReconstructionMeshFingerprint.Validate(nodes, triangles, frame.Values.GetLength(1));
         if (ReconstructionMeshFingerprint.Compute(nodes, triangles) != file.Dataset("/mesh/fingerprint").Read<string>())
             throw new InvalidDataException("Pseudo-3D archive mesh fingerprint does not match.");
-        return frame with { NodeCoords = nodes, Triangles = triangles };
+        double[,]? nodal = null;
+        if (file.LinkExists(datasetPath + "/layer_node_values"))
+        {
+            nodal = file.Dataset(datasetPath + "/layer_node_values").Read<double[,]>();
+            ValidateNodeValues(nodal, metadata.Layers, nodes.GetLength(0));
+        }
+        return frame with { NodeCoords = nodes, Triangles = triangles, NodalValues = nodal };
+    }
+
+    private static void ValidateNodeValues(double[,] values, int layers, int nodeCount)
+    {
+        if (values.GetLength(0) != layers || values.GetLength(1) != nodeCount)
+            throw new InvalidDataException("Pseudo-3D nodal values do not match the display mesh.");
+        foreach (double value in values)
+            if (!double.IsFinite(value)) throw new InvalidDataException("Non-finite pseudo-3D nodal value.");
     }
 
     private static void ValidateFrame(Pseudo3dArchiveMetadata metadata, double[] displayZ, double[,] values, double[,] variance)
@@ -165,6 +191,6 @@ public sealed class Pseudo3dArchiveStore
         foreach (double value in values)
             if (!double.IsFinite(value)) throw new InvalidDataException("Non-finite pseudo-3D value.");
         foreach (double value in variance)
-            if (!double.IsFinite(value) || value < 0) throw new InvalidDataException("Invalid pseudo-3D relative variance.");
+            if (!double.IsFinite(value) || value is < 0 or > 1) throw new InvalidDataException("Invalid pseudo-3D relative variance.");
     }
 }

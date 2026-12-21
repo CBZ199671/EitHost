@@ -73,26 +73,36 @@ internal sealed class RawAcquisitionPersistenceController
             return;
         }
 
+        var pending = acquisition.PendingRecovery(pairing.Title);
+        if (pending.Count > 0)
+        {
+            await SaveBatchAsync(pending, retry: true).ConfigureAwait(true);
+            return;
+        }
+
         if (!acquisition.TryGetCapture(pairing.Title, out var capture))
         {
             callbacks.SetStatus($"{pairing.Title} 尚无可保存采集块。");
             return;
         }
 
+        SavedRawRun? committed = null;
         try
         {
             var result = await Task.Run(() =>
             {
                 var saved = SaveCapture(capture, logPanel: false);
-                var summary = saved.CatalogRegistered
-                    ? catalog.GetRunSummary(saved.RunId)
-                    : null;
-                return (Saved: saved, Summary: summary);
+                return (Saved: saved, Refresh: ReadSavedSummary(saved));
             }).ConfigureAwait(true);
-            var saved = result.Saved;
-            ApplySavedArtifact(saved, result.Summary?.Run);
+            var saved = committed = result.Saved;
             LogSavedCapture(capture, saved);
-            if (result.Summary is { } summary)
+            if (result.Refresh.Error is { } error)
+            {
+                callbacks.SetStatus($"{pairing.Title} 已保存 HDF5。{error}");
+                return;
+            }
+            ApplySavedArtifact(saved, result.Refresh.Summary?.Run);
+            if (result.Refresh.Summary is { } summary)
             {
                 callbacks.UpsertCanonicalRun(summary);
             }
@@ -103,9 +113,28 @@ internal sealed class RawAcquisitionPersistenceController
         }
         catch (Exception ex)
         {
-            callbacks.SetStatus($"保存采集块失败：{ex.Message}");
+            callbacks.SetStatus(committed is null
+                ? $"保存采集块失败：{ex.Message}"
+                : $"{pairing.Title} 已保存 HDF5。{DescribeRefreshFailure(ex.Message)}");
         }
     }
+
+    private (ExperimentRunCatalogSummary? Summary, string? Error) ReadSavedSummary(SavedRawRun? saved)
+    {
+        if (saved is not { CatalogRegistered: true }) return (null, null);
+        try
+        {
+            var summary = catalog.GetRunSummary(saved.RunId);
+            return (summary, summary is null ? DescribeRefreshFailure("未找到刚登记的实验。") : null);
+        }
+        catch (Exception ex)
+        {
+            return (null, DescribeRefreshFailure(ex.Message));
+        }
+    }
+
+    private static string DescribeRefreshFailure(string reason) =>
+        $"实验列表刷新失败，请刷新列表，无需重复保存。{reason}";
 
     internal async Task SaveAllAsync()
     {
@@ -122,6 +151,11 @@ internal sealed class RawAcquisitionPersistenceController
             return;
         }
 
+        await SaveBatchAsync(captures, acquisition.HasPendingRecovery).ConfigureAwait(true);
+    }
+
+    private async Task SaveBatchAsync(IReadOnlyList<CapturedRawBlock> captures, bool retry)
+    {
         var result = await Task.Run(() =>
         {
             var savedCaptures = new List<ManualSavedCapture>();
@@ -130,9 +164,11 @@ internal sealed class RawAcquisitionPersistenceController
             {
                 try
                 {
-                    savedCaptures.Add(new ManualSavedCapture(
-                        capture,
-                        SaveCapture(capture, logPanel: false)));
+                    var saved = SaveCapture(capture, logPanel: false);
+                    // The file is committed. A catalog or UI failure must not
+                    // turn a successfully written batch into duplicate raw runs.
+                    acquisition.AcknowledgeSavedCapture(capture);
+                    savedCaptures.Add(new ManualSavedCapture(capture, saved));
                 }
                 catch (Exception ex)
                 {
@@ -141,10 +177,7 @@ internal sealed class RawAcquisitionPersistenceController
             }
 
             var lastSaved = savedCaptures.LastOrDefault()?.Saved;
-            var lastRun = lastSaved is { CatalogRegistered: true }
-                ? catalog.GetRun(lastSaved.RunId)
-                : null;
-            return (SavedCaptures: savedCaptures, Failures: failures, LastRun: lastRun);
+            return (SavedCaptures: savedCaptures, Failures: failures, Refresh: ReadSavedSummary(lastSaved));
         }).ConfigureAwait(true);
         var savedRuns = result.SavedCaptures.Select(item => item.Saved).ToArray();
         var failures = result.Failures;
@@ -153,9 +186,11 @@ internal sealed class RawAcquisitionPersistenceController
             LogSavedCapture(savedCapture.Capture, savedCapture.Saved);
         }
 
-        if (savedRuns.Length > 0)
+        var refreshWarning = result.Refresh.Error;
+        try
         {
-            ApplySavedArtifact(savedRuns[^1], result.LastRun);
+            if (savedRuns.Length > 0 && refreshWarning is null)
+                ApplySavedArtifact(savedRuns[^1], result.Refresh.Summary?.Run);
             if (savedRuns.Any(saved => saved.CatalogRegistered))
             {
                 // The refresh itself runs off the calling thread; wait for the
@@ -165,12 +200,24 @@ internal sealed class RawAcquisitionPersistenceController
                 await workspace.CatalogRefreshTask.ConfigureAwait(true);
             }
         }
+        catch (Exception ex)
+        {
+            refreshWarning = DescribeRefreshFailure(ex.Message);
+        }
 
         var uncatalogedCount = savedRuns.Count(saved => !saved.CatalogRegistered);
-        callbacks.SetStatus(failures.Count == 0 && uncatalogedCount == 0
+        var message = failures.Count == 0 && uncatalogedCount == 0
             ? $"批量保存完成：{savedRuns.Length} 套 HDF5 已登记 catalog。"
             : $"批量保存 HDF5 {savedRuns.Length} 套，catalog 未登记 {uncatalogedCount} 套，写入失败 {failures.Count} 套" +
-              (failures.Count == 0 ? "。" : $"：{string.Join("；", failures)}"));
+              (failures.Count == 0 ? "。" : $"：{string.Join("；", failures)}");
+        if (retry)
+        {
+            message = $"已写入 {savedRuns.Length} 个采集块，未登记 {uncatalogedCount} 个，写入失败 {failures.Count} 个。";
+            if (failures.Count > 0) message += string.Join("；", failures);
+            if (acquisition.HasPendingRecovery) message += "仍有数据保留在内存，请检查磁盘后重试。";
+            callbacks.NotifySaveStateChanged?.Invoke();
+        }
+        callbacks.SetStatus(message + refreshWarning);
     }
 
     internal bool CanSaveSelected() =>
@@ -315,7 +362,25 @@ internal sealed class RawAcquisitionPersistenceController
             values,
             activeSession.Excitation,
             activeSession.Acquisition);
-        var saved = SaveCapture(capture, logPanel: false);
+        SavedRawRun saved;
+        try
+        {
+            saved = SaveCapture(capture, logPanel: false);
+        }
+        catch (Exception ex)
+        {
+            activeSession.PauseAutoSaveAfterWriteFailure();
+            acquisition.RetainFailedWrite(capture);
+            var message = $"{capture.Pairing.Title} 自动保存失败，数据已保留在内存。请尽快停止采集，检查磁盘后点击“保存 HDF5”。" +
+                $"本次自动保存已暂停，缓冲区满后会覆盖旧数据。{ex.Message}";
+            callbacks.PostToUi(() =>
+            {
+                callbacks.NotifySaveStateChanged?.Invoke();
+                callbacks.SetStatus(message);
+                callbacks.AddAcquisitionLog(message);
+            });
+            throw;
+        }
         var rowCount = capture.AdcCounts.GetLength(0);
 
         // Fetch the catalog summary on the save thread; the UI callback below
@@ -674,7 +739,8 @@ internal sealed record RawAcquisitionPersistenceCallbacks(
     Action<string> AddAcquisitionLog,
     Action<string> AddRealtimeLog,
     Action<string> SetStatus,
-    Action<string> AddDiagnostic);
+    Action<string> AddDiagnostic,
+    Action? NotifySaveStateChanged = null);
 
 internal sealed record SavedRawRun(
     Guid RunId,

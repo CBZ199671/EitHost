@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using EitHost.Core.Demodulation;
 using EitHost.Core.Storage.Catalog;
 using HDF.PInvoke;
 
@@ -11,7 +12,9 @@ internal sealed record OfflineDemodBlockData(
     double[]? FullAmplitude256,
     double[]? FullReal256,
     double[]? FullImaginary256,
-    string? TimeDivisionJson);
+    string? TimeDivisionJson,
+    string? MeasurementFlag = null,
+    TrustedPartialMeasurements? TrustedPartial = null);
 
 internal sealed record OfflineReconstructionBlockData(
     double[]? Conductivity,
@@ -28,7 +31,7 @@ internal sealed class Hdf5OfflineShardReader : IDisposable
     {
         this.path = Path.GetFullPath(path);
         file = Hdf5IncrementalStageAppender.OpenFileWithStrongClose(
-            access => H5F.open(this.path, H5F.ACC_RDONLY, access),
+            access => Hdf5NativeFile.Open(this.path, H5F.ACC_RDONLY, access),
             $"open offline demod shard '{this.path}'",
             leaseProbePath: this.path,
             leaseProbeAccess: FileAccess.Read);
@@ -40,15 +43,30 @@ internal sealed class Hdf5OfflineShardReader : IDisposable
         using var nativeCall = Hdf5NativeCallGate.Enter();
         var root = ValidatedBlockRoot(runId, blockNumber);
 
+        bool? highQuality = Exists(root + "/quality/is_high_quality") ? ReadBoolean(root + "/quality/is_high_quality") : null;
         return new OfflineDemodBlockData(
             ReadOptionalDoubles(root + "/demod/mean_amplitude_208"),
-            Exists(root + "/quality/is_high_quality")
-                ? ReadBoolean(root + "/quality/is_high_quality") : null,
+            highQuality,
             ReadOptionalDoubles(root + "/demod/mean_full_amplitude_256"),
             ReadOptionalDoubles(root + "/demod/mean_full_real_256"),
             ReadOptionalDoubles(root + "/demod/mean_full_imaginary_256"),
             Exists(root + "/demod/time_division_json")
-                ? ReadString(root + "/demod/time_division_json") : null);
+                ? ReadString(root + "/demod/time_division_json") : null,
+            Exists(root + "/demod/measurement_flag") ? ReadString(root + "/demod/measurement_flag") : null,
+            highQuality == false ? ReadTrustedPartial(root + "/demod/") : null);
+    }
+
+    private TrustedPartialMeasurements? ReadTrustedPartial(string path)
+    {
+        // HDF5 converts the stored integer sample counts to doubles. Validate
+        // the range and integrality before recovering the typed counts.
+        if (ReadOptionalDoubles(path + "trusted_count_208") is not { Length: 208 } counts ||
+            counts.Any(v => !double.IsFinite(v) || v < 0 || v > int.MaxValue || v != Math.Truncate(v)) ||
+            ReadOptionalDoubles(path + "trusted_amplitude_208") is not { Length: 208 } amplitude ||
+            ReadOptionalDoubles(path + "trusted_real_208") is not { Length: 208 } real ||
+            ReadOptionalDoubles(path + "trusted_imaginary_208") is not { Length: 208 } imaginary)
+            return null;
+        return new(amplitude, real, imaginary, Array.ConvertAll(counts, v => (int)v));
     }
 
     internal string ReadReferenceCandidateMetadata(Guid runId, int blockNumber)
@@ -81,6 +99,13 @@ internal sealed class Hdf5OfflineShardReader : IDisposable
             ReadOptionalDoubles(datasetPath),
             Exists(root + "/metadata/reconstruction_json")
                 ? ReadString(root + "/metadata/reconstruction_json") : null);
+    }
+
+    internal double[] ReadVector(string datasetPath)
+    {
+        ObjectDisposedException.ThrowIf(disposed, this);
+        using var nativeCall = Hdf5NativeCallGate.Enter();
+        return ReadDoubles(datasetPath);
     }
 
     private bool Exists(string datasetPath) => H5L.exists(file, datasetPath, H5P.DEFAULT) > 0;

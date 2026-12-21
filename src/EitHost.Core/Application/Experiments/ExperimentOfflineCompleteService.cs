@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using EitHost.Core.Acquisition;
+using EitHost.Core.Demodulation;
 using EitHost.Core.Diagnostics;
 using EitHost.Core.Application.Realtime;
 using EitHost.Core.Diagnostics.ElectrodeContact;
@@ -415,7 +416,8 @@ public sealed class ExperimentOfflineCompleteService
             for (var index = 0; index < plans.Count; index++)
             {
                 presentations[index] = EvaluateOfflinePresentation(
-                    plans[index], diagnosticStates, previousPresentationInput, UsesComplexPhysics(manifest));
+                    plans[index], diagnosticStates, previousPresentationInput, UsesComplexPhysics(manifest),
+                    manifest.Presentation.OverlayPolicyVersion == EcdCwrBoundaryChangeReconstructionDisposition.MeasuredLayerPolicy);
                 previousPresentationInput = plans[index].Input;
             }
 
@@ -613,12 +615,14 @@ public sealed class ExperimentOfflineCompleteService
             string.Empty,
             null,
             highQuality,
-            ReferenceInvalidated: false,
+            UnavailableReason: null,
             epoch,
             ElectrodeStates: null,
             ContactSummary: null,
             ContactEvidencePolicy: $"{OfflineContactUnavailablePrefix}:not-evaluated",
-            TimeDivision: timeDivision);
+            TimeDivision: timeDivision,
+            MeasurementFlag: demod.MeasurementFlag,
+            TrustedPartial: demod.TrustedPartial);
     }
 
     private static bool AreConsecutiveInputs(OfflineBlockInput previous, OfflineBlockInput current)
@@ -728,7 +732,9 @@ public sealed class ExperimentOfflineCompleteService
                     UseShortTermNoiseModel: string.Equals(
                         epoch.NoiseEstimationPolicy,
                         EcdCwrBoundaryNoiseModelBuilder.ShortTermResidualPolicy,
-                        StringComparison.Ordinal)));
+                        StringComparison.Ordinal),
+                    TimeDivisionPhysics: manifest.Reference.SelectionPolicyVersion ==
+                        EcdCwrRobustReferenceBuilder.TimeDivisionPhysicsPolicy));
             if (rebuilt.NoiseModel is not { } noiseModel ||
                 !VectorsNearlyEqual(rebuilt.Voltage208, epoch.ReferenceAmplitude208) ||
                 !VectorsNearlyEqual(rebuilt.FullReal256, epoch.ReferenceFullReal256) ||
@@ -742,7 +748,7 @@ public sealed class ExperimentOfflineCompleteService
             }
 
             return new OfflineBoundaryState(
-                new EcdCwrBoundaryChangeGate(noiseModel),
+                rebuilt.CreateChangeGate(),
                 noiseModel.PrecisionWeight208.ToArray(),
                 rebuilt.Voltage208.ToArray(),
                 rebuilt.FullReal256.ToArray(),
@@ -768,6 +774,17 @@ public sealed class ExperimentOfflineCompleteService
         }
 
         var result = new List<OfflineBlockInput>(inputs.Count);
+        void Exclude(OfflineBlockInput item, string reason)
+        {
+            var policy = $"{OfflineContactUnavailablePrefix}:{reason}";
+            result.Add(item with
+            {
+                MeasurementFlag = ContactImagingPolicy.Missing,
+                ContactSummary = $"本帧无可用测量 · {reason}",
+                ContactEvidencePolicy = policy,
+                UnavailableReason = policy
+            });
+        }
         foreach (var input in inputs)
         {
             if (input.ReferenceEpoch is null)
@@ -788,20 +805,78 @@ public sealed class ExperimentOfflineCompleteService
 
             var independentReference208 = diagnosticState.ReferenceAmplitude208 ??
                 input.ReferenceEpoch.ReferenceAmplitude208;
-            var normalizedTarget = EcdCwrReferenceScalePolicy.UsesCommonScaleNormalization(
-                manifest.Reference.ScalePolicy)
-                ? EcdCwrCommonScaleNormalizer.NormalizeVector(independentReference208, input.Target).Values
-                : input.Target;
-
-            if (diagnosticState.ContactMonitor is null)
+            if (!input.HighQuality && TryPreparePartial(input, diagnosticState, manifest) is { } partial)
             {
-                var policy = $"{OfflineContactUnavailablePrefix}:{diagnosticState.BoundaryStatus}";
-                if (input.HighQuality && manifest.Weighting.OutlierCompensation)
-                {
-                    throw new InvalidDataException(
-                        $"block {input.Block.BlockNumber} {policy}；异常电极补偿已启用，禁止读取实时 diagnostics 或回退 persisted/all-one 权重。");
-                }
+                result.Add(partial);
+                continue;
+            }
 
+            // Never normalize empty strict averages or let one unreadable measurement
+            // cancel an otherwise usable reference epoch.
+            if (!input.HighQuality || input.MeasurementFlag == ContactImagingPolicy.Missing ||
+                !ContactImagingPolicy.HasUsableSignal(input.Target, null))
+            {
+                Exclude(input, "no-usable-demodulation");
+                continue;
+            }
+            if (UsesComplexPhysics(manifest) && !TryValidateFullComplexInput(input, out var phaseError))
+            {
+                Exclude(input, phaseError);
+                continue;
+            }
+
+            // A reference established from masked startup frames does not have a
+            // normal all-green candidate window. Rebuild the anatomical mask from
+            // its own electrode list. Never borrow a later reference or live weights.
+            if (ContactImagingPolicy.StartupWeights(input.ReferenceEpoch.SelectedWindowContactEvidence) is { } startup)
+            {
+                var flag = input.ReferenceEpoch.SelectedWindowContactEvidence!;
+                if (ContactImagingPolicy.StartupWeights(input.MeasurementFlag) is { } current)
+                {
+                    startup = CombineWeights(startup, current);
+                    flag = input.MeasurementFlag!;
+                }
+                result.Add(input with
+                {
+                    Target = input.Target,
+                    ReferenceVoltage208 = input.ReferenceEpoch.ReferenceAmplitude208,
+                    BaseWeights = startup,
+                    BasePolicy = $"{ContactImagingPolicy.Version}:{flag}",
+                    NoisePrecisionWeight208 = input.ReferenceEpoch.NoisePrecisionWeight208 ?? startup,
+                    ContactSummary = ContactImagingPolicy.Describe(flag),
+                    ContactEvidencePolicy = ContactImagingPolicy.Version,
+                    MeasurementFlag = flag
+                });
+                continue;
+            }
+
+            var normalizedTarget = input.Target;
+            bool TryNormalize(IReadOnlyList<double>? weights)
+            {
+                if (!EcdCwrReferenceScalePolicy.UsesCommonScaleNormalization(manifest.Reference.ScalePolicy))
+                    return true;
+                if (!EcdCwrCommonScaleNormalizer.TryEstimateRobustPositiveScale(independentReference208, input.Target,
+                        out var scale, weights, diagnosticState.NoisePrecisionWeight208))
+                {
+                    Exclude(input, "no-usable-common-scale");
+                    return false;
+                }
+                normalizedTarget = input.Target.Select(value => value / scale).ToArray();
+                if (normalizedTarget.All(double.IsFinite)) return true;
+                Exclude(input, "nonfinite-normalized-target");
+                return false;
+            }
+
+            var unavailableReason = diagnosticState.BoundaryStatus;
+            if (diagnosticState.ContactMonitor is null || !TryValidateFullComplexInput(input, out unavailableReason))
+            {
+                if (manifest.Weighting.OutlierCompensation)
+                {
+                    Exclude(input, unavailableReason);
+                    continue;
+                }
+                if (!TryNormalize(null)) continue;
+                var policy = $"{OfflineContactUnavailablePrefix}:{unavailableReason}";
                 result.Add(input with
                 {
                     Target = normalizedTarget,
@@ -809,32 +884,6 @@ public sealed class ExperimentOfflineCompleteService
                     BaseWeights = Enumerable.Repeat(1.0, RealtimeReconstructionRequest.BoundaryVoltageCount).ToArray(),
                     BasePolicy = "offline-outlier-compensation-disabled-v1",
                     NoisePrecisionWeight208 = diagnosticState.NoisePrecisionWeight208,
-                    ReferenceInvalidated = false,
-                    ContactSummary = policy,
-                    ContactEvidencePolicy = policy
-                });
-                continue;
-            }
-
-            if (!TryValidateFullComplexInput(input, out var unavailableReason))
-            {
-                var policy = $"{OfflineContactUnavailablePrefix}:{unavailableReason}";
-                if (input.HighQuality && manifest.Weighting.OutlierCompensation)
-                {
-                    throw new InvalidDataException(
-                        $"block {input.Block.BlockNumber} {policy}；异常电极补偿已启用，禁止读取实时 diagnostics 或回退 all-one。");
-                }
-
-                result.Add(input with
-                {
-                    Target = normalizedTarget,
-                    ReferenceVoltage208 = independentReference208,
-                    BaseWeights = manifest.Weighting.OutlierCompensation
-                        ? null
-                        : Enumerable.Repeat(1.0, RealtimeReconstructionRequest.BoundaryVoltageCount).ToArray(),
-                    BasePolicy = "offline-outlier-compensation-disabled-v1",
-                    NoisePrecisionWeight208 = diagnosticState.NoisePrecisionWeight208,
-                    ReferenceInvalidated = false,
                     ContactSummary = policy,
                     ContactEvidencePolicy = policy
                 });
@@ -850,14 +899,30 @@ public sealed class ExperimentOfflineCompleteService
             }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
             {
-                throw new InvalidDataException(
-                    $"block {input.Block.BlockNumber} 离线独立接触诊断失败：{ex.Message}",
-                    ex);
+                Exclude(input, $"diagnostic-failure:{ex.Message}");
+                continue;
             }
+
+            if (manifest.Weighting.OutlierCompensation && input.TimeDivision is not null)
+                contact = diagnosticState.ContactContinuity.Resolve(contact, input.ReferenceEpoch.ReferenceEpoch,
+                    input.TimeDivision, input.HighQuality && input.Block.RejectedFrameCount == 0,
+                    input.FullReal256, input.FullImaginary256, diagnosticState.NoisePrecisionWeight208)!;
+
+            if (manifest.Weighting.OutlierCompensation)
+                contact = ContactImagingPolicy.Resolve(contact,
+                    input.HighQuality && input.TimeDivision is not { Qualified: false } &&
+                    input.MeasurementFlag != ContactImagingPolicy.Missing, input.Target,
+                    input.FullReal256, input.FullImaginary256, diagnosticState.NoisePrecisionWeight208)!;
+            var measurementFlag = input.MeasurementFlag ?? ContactImagingPolicy.Flag(contact);
 
             var baseWeights = manifest.Weighting.OutlierCompensation
                 ? contact.MeasurementWeight208.ToArray()
                 : Enumerable.Repeat(1.0, RealtimeReconstructionRequest.BoundaryVoltageCount).ToArray();
+            // A 256-point average cannot tell us which individual ADC windows
+            // saturated. Replay their electrode evidence, never the live fitted weights.
+            if (manifest.Weighting.OutlierCompensation &&
+                ContactImagingPolicy.RecordedExclusions(input.MeasurementFlag) is { } exclusions)
+                baseWeights = CombineWeights(baseWeights, exclusions);
             if (baseWeights.Length != RealtimeReconstructionRequest.BoundaryVoltageCount ||
                 baseWeights.Any(weight => !double.IsFinite(weight) || weight is < 0.0 or > 1.0))
             {
@@ -865,6 +930,7 @@ public sealed class ExperimentOfflineCompleteService
                     $"block {input.Block.BlockNumber} 的离线独立诊断权重无效。");
             }
 
+            if (!TryNormalize(baseWeights)) continue;
             var basePolicy = manifest.Weighting.OutlierCompensation
                 ? $"{OfflineContactEvidencePolicyVersion}:{manifest.Reference.DiagnosticPolicyVersion}+{contact.WeightPolicyVersion}"
                 : "offline-outlier-compensation-disabled-v1";
@@ -880,21 +946,88 @@ public sealed class ExperimentOfflineCompleteService
                 BaseWeights = baseWeights,
                 BasePolicy = basePolicy,
                 NoisePrecisionWeight208 = diagnosticState.NoisePrecisionWeight208,
-                ReferenceInvalidated = manifest.Demodulation.OutlierDetection && contact.ReferenceInvalidated,
+                MeasurementFlag = measurementFlag,
                 ElectrodeStates = contact.States.Select(state => state.ToString()).ToArray(),
-                ContactSummary = contact.Summary,
-                ContactEvidencePolicy = OfflineContactEvidencePolicyVersion
+                ContactSummary = measurementFlag is null ? contact.Summary : ContactImagingPolicy.Describe(measurementFlag),
+                ContactEvidencePolicy = TimeDivisionContactContinuity.IsPreview(contact)
+                    ? $"{OfflineContactEvidencePolicyVersion}+{TimeDivisionContactContinuity.Policy}"
+                    : OfflineContactEvidencePolicyVersion
             });
         }
 
+        // A whole run with no independent evidence must still fail visibly.
+        if (result.FirstOrDefault(item => item.ReferenceEpoch is not null && item.HighQuality &&
+                item.UnavailableReason is not null && item.UnavailableReason != $"{OfflineContactUnavailablePrefix}:no-usable-demodulation") is { } failed &&
+            !result.Any(item => item.ReferenceEpoch is not null && item.HighQuality && item.UnavailableReason is null))
+            throw new InvalidDataException($"block {failed.Block.BlockNumber} {failed.UnavailableReason}，无可独立重算的参考段。");
         return result;
+    }
+
+    private static OfflineBlockInput? TryPreparePartial(
+        OfflineBlockInput input, OfflineDiagnosticState state, ReconstructionPipelineManifestPayload manifest)
+    {
+        if (input.ReferenceEpoch is not { } epoch || input.TrustedPartial is not { } measured ||
+            input.TimeDivision is { Qualified: false } ||
+            input.MeasurementFlag is null or ContactImagingPolicy.Missing)
+            return null;
+
+        var mask = ContactImagingPolicy.StartupWeights(epoch.SelectedWindowContactEvidence);
+        var current = ContactImagingPolicy.StartupWeights(input.MeasurementFlag) ??
+            ContactImagingPolicy.RecordedExclusions(input.MeasurementFlag) ??
+            ContactImagingPolicy.RecordedMask(input.MeasurementFlag, ContactImagingPolicy.LocalAlarm);
+        var reference = state.ReferenceAmplitude208 ?? epoch.ReferenceAmplitude208;
+        // Require either independently rebuilt precision or a real startup mask.
+        // Do not lift missing evidence by importing final live weights.
+        if (mask is null && state.ReferenceAmplitude208 is null) return null;
+        var weights = mask ?? state.NoisePrecisionWeight208;
+        if (current is not null) weights = CombineWeights(weights, current);
+        var selected = EcdCwrDegradedDemodulationSelector.SelectMeasured(measured, reference, weights,
+            requirePhase: UsesComplexPhysics(manifest));
+        if (!selected.CanReconstruct) return null;
+
+        var target = selected.TargetVoltage208;
+        if (mask is null && EcdCwrReferenceScalePolicy.UsesCommonScaleNormalization(manifest.Reference.ScalePolicy))
+        {
+            if (!EcdCwrCommonScaleNormalizer.TryEstimateRobustPositiveScale(reference, target, out var scale,
+                    selected.MeasurementWeight208)) return null;
+            target = target.Select(value => value / scale).ToArray();
+        }
+        if (!ContactImagingPolicy.HasUsableSignal(target, selected.MeasurementWeight208)) return null;
+
+        BoundaryVoltagePhasors? phases = null;
+        if (UsesComplexPhysics(manifest))
+        {
+            try
+            {
+                phases = BoundaryVoltagePhasors.FromPartialMeasurements(measured, selected,
+                    EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(epoch.ReferenceFullReal256),
+                    EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(epoch.ReferenceFullImaginary256),
+                    target, manifest.Inverse.PhaseCalibration);
+            }
+            catch (ArgumentException) { return null; }
+            if (phases is null) return null;
+        }
+
+        return input with
+        {
+            Target = target,
+            ReferenceVoltage208 = reference,
+            BaseWeights = selected.MeasurementWeight208,
+            BasePolicy = selected.WeightPolicyVersion,
+            NoisePrecisionWeight208 = weights,
+            ContactSummary = $"{ContactImagingPolicy.Describe(input.MeasurementFlag)} · {selected.Status}",
+            ContactEvidencePolicy = ContactImagingPolicy.Version,
+            PartialPhasors = phases,
+            IsPartialObservation = true
+        };
     }
 
     private static OfflineFramePresentationEvidence EvaluateOfflinePresentation(
         OfflineFramePlan plan,
         IReadOnlyDictionary<int, OfflineDiagnosticState> diagnosticStates,
         OfflineBlockInput? previousInput,
-        bool complexPhysics)
+        bool complexPhysics,
+        bool preserveMeasuredLayer)
     {
         var input = plan.Input;
         if (input.ReferenceEpoch is null)
@@ -914,7 +1047,15 @@ public sealed class ExperimentOfflineCompleteService
                 $"block {input.Block.BlockNumber} 缺少 reference epoch {input.ReferenceEpoch.ReferenceEpoch} 的离线边界状态。");
         }
 
-        if (state.BoundaryChangeGate is null || complexPhysics)
+        if (input.MeasurementFlag is not null && plan.Outcome == ReconstructionFrameOutcome.Reconstructed)
+        {
+            state.BoundaryChangeGate?.Reset();
+            return new OfflineFramePresentationEvidence(
+                "conductivity", input.ElectrodeStates, input.ContactSummary, input.ContactEvidencePolicy,
+                "flagged-measurement", ContactImagingPolicy.Describe(input.MeasurementFlag));
+        }
+
+        if (state.BoundaryChangeGate is null || (complexPhysics && !state.BoundaryChangeGate.SupportsComplex))
         {
             return new OfflineFramePresentationEvidence(
                 plan.Outcome == ReconstructionFrameOutcome.Reconstructed ? "conductivity" : "neutral",
@@ -929,13 +1070,14 @@ public sealed class ExperimentOfflineCompleteService
             previousInput.ReferenceEpoch?.ReferenceEpoch != input.ReferenceEpoch.ReferenceEpoch ||
             !AreConsecutiveInputs(previousInput, input) ||
             !previousInput.HighQuality ||
-            previousInput.ReferenceInvalidated;
+            previousInput.UnavailableReason is not null || previousInput.MeasurementFlag is not null;
         if (continuityReset)
         {
             state.BoundaryChangeGate.Reset();
         }
 
-        if (!input.HighQuality || input.ReferenceInvalidated)
+        if (!input.HighQuality || input.UnavailableReason is not null || input.MeasurementFlag is not null ||
+            (complexPhysics && plan.Outcome != ReconstructionFrameOutcome.Reconstructed))
         {
             state.BoundaryChangeGate.Reset();
             return new OfflineFramePresentationEvidence(
@@ -947,9 +1089,21 @@ public sealed class ExperimentOfflineCompleteService
                 plan.ExclusionReason);
         }
 
-        var decision = state.BoundaryChangeGate.Evaluate(plan.Target ?? input.Target);
-        var overlay = plan.Outcome == ReconstructionFrameOutcome.Reconstructed &&
-            decision.Action == EcdCwrBoundaryChangeAction.Change
+        var target = plan.Target ?? input.Target;
+        var measured = complexPhysics ? CreateOfflinePhasors(input, target, phaseCalibration: null) : null;
+        var decision = measured is null
+            ? state.BoundaryChangeGate.Evaluate(target)
+            : state.BoundaryChangeGate.EvaluateComplex(target, measured.TargetReal, measured.TargetImaginary);
+        var reconstructed = plan.Outcome == ReconstructionFrameOutcome.Reconstructed;
+        if (preserveMeasuredLayer && reconstructed && input.TimeDivision is { Qualified: true })
+        {
+            if (decision.Action == EcdCwrBoundaryChangeAction.Change)
+                state.ConfirmedBoundary = true;
+            else if (state.ConfirmedBoundary)
+                decision = decision with { IsMeasuredContinuation = true };
+        }
+        var overlay = reconstructed &&
+            EcdCwrBoundaryChangeReconstructionDisposition.FromDecision(decision).ScheduleInverseReconstruction
             ? "conductivity"
             : "neutral";
         return new OfflineFramePresentationEvidence(
@@ -958,7 +1112,7 @@ public sealed class ExperimentOfflineCompleteService
             input.ContactSummary,
             input.ContactEvidencePolicy,
             decision.Action.ToString(),
-            $"{OfflineBoundaryEvidencePolicyVersion}: action={decision.Action}; score={decision.GlobalScore:G6}; threshold={decision.Threshold:G6}; excursions={decision.ExcursionCount}");
+            $"{OfflineBoundaryEvidencePolicyVersion}: action={decision.Action}; component={decision.Component}; score={decision.GlobalScore:G6}; threshold={decision.Threshold:G6}; excursions={decision.ExcursionCount}");
     }
 
     private IReadOnlyList<OfflineFramePlan> CreatePlans(
@@ -977,7 +1131,7 @@ public sealed class ExperimentOfflineCompleteService
             }
 
             segmentNumber++;
-            var hasKalmanUpdate = false;
+            bool? previousFlagged = null;
             for (var position = 0; position < segment.Count; position++)
             {
                 var inputIndex = segment[position];
@@ -1005,12 +1159,12 @@ public sealed class ExperimentOfflineCompleteService
                         input,
                         inputIndex,
                         segmentNumber,
-                        resetKalman: !hasKalmanUpdate,
+                        resetKalman: previousFlagged != (input.MeasurementFlag is not null),
                         input.Target,
                         weights,
                         basePolicy,
                         false);
-                    hasKalmanUpdate = true;
+                    previousFlagged = input.MeasurementFlag is not null;
                     continue;
                 }
 
@@ -1025,11 +1179,18 @@ public sealed class ExperimentOfflineCompleteService
                     continue;
                 }
 
-                var window = segment
-                    .Skip(position - manifest.Weighting.TemporalCenterIndex)
-                    .Take(manifest.Weighting.TemporalWindowSize)
-                    .Select(index => (IReadOnlyList<double>)inputs[index].Target)
-                    .ToArray();
+                var windowIndices = segment.GetRange(
+                    position - manifest.Weighting.TemporalCenterIndex, manifest.Weighting.TemporalWindowSize);
+                if (windowIndices.Any(index => inputs[index].MeasurementFlag != input.MeasurementFlag))
+                {
+                    var weights = CombineWeights(input.BaseWeights!, input.NoisePrecisionWeight208!);
+                    plans[inputIndex] = ReconstructionPlan(input, inputIndex, segmentNumber,
+                        previousFlagged != (input.MeasurementFlag is not null), input.Target, weights,
+                        $"{input.BasePolicy}+quality-boundary-center", false);
+                    previousFlagged = input.MeasurementFlag is not null;
+                    continue;
+                }
+                var window = windowIndices.Select(index => (IReadOnlyList<double>)inputs[index].Target).ToArray();
                 var temporal = temporalDespiker.Analyze(window, input.BaseWeights!);
                 if (temporal.IsGlobalIsolatedSpike)
                 {
@@ -1053,12 +1214,12 @@ public sealed class ExperimentOfflineCompleteService
                     input,
                     inputIndex,
                     segmentNumber,
-                    resetKalman: !hasKalmanUpdate,
+                    resetKalman: previousFlagged != (input.MeasurementFlag is not null),
                     temporal.RepairedCenter208,
                     finalWeights,
                     policy,
                     temporal.IsolatedChannelCount > 0);
-                hasKalmanUpdate = true;
+                previousFlagged = input.MeasurementFlag is not null;
             }
 
             segment.Clear();
@@ -1090,14 +1251,32 @@ public sealed class ExperimentOfflineCompleteService
                 continue;
             }
 
-            if (!input.HighQuality || input.ReferenceInvalidated)
+            if (input.IsPartialObservation)
+            {
+                // Static, isolated solve. Partial observations never enter the
+                // clean centered window, the Kalman state, or reference statistics.
+                FlushSegment(beginsAfterGap);
+                plans[index] = ReconstructionPlan(input, index, ++segmentNumber, true,
+                    input.Target, input.BaseWeights!, input.BasePolicy, false);
+                beginsAfterGap = false;
+                continue;
+            }
+
+            var checkPhase = UsesComplexPhysics(manifest) && input.HighQuality && input.UnavailableReason is null;
+            var noMeasurements = input.MeasurementFlag == ContactImagingPolicy.Missing ||
+                !ContactImagingPolicy.HasUsableSignal(input.Target, input.BaseWeights, input.NoisePrecisionWeight208,
+                    checkPhase ? EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(input.FullReal256!) : null,
+                    checkPhase ? EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(input.FullImaginary256!) : null,
+                    requireCoverage: ContactImagingPolicy.RequiresCoverage(input.MeasurementFlag));
+            if (!input.HighQuality || input.UnavailableReason is not null || noMeasurements)
             {
                 FlushSegment(beginsAfterGap);
                 plans[index] = TerminalPlan(
-                    input,
+                    input with { MeasurementFlag = ContactImagingPolicy.Missing },
                     index,
                     ReconstructionFrameOutcome.ExcludedInvalid,
-                    !input.HighQuality ? "demod block is not high quality" : "reference invalidated by offline diagnostics");
+                    !input.HighQuality ? "demod block is not high quality" :
+                    input.UnavailableReason ?? "no usable measurement weights");
                 beginsAfterGap = false;
                 continue;
             }
@@ -1121,7 +1300,8 @@ public sealed class ExperimentOfflineCompleteService
     {
         var input = plan.Input;
         var sessionId = $"{run.ExperimentRunId:N}:offline:{revisionId}:ref{input.ReferenceEpoch!.ReferenceEpoch}:seg{plan.SegmentNumber}";
-        var dynamic = manifest.DynamicKalman.Enabled
+        var dynamic = manifest.DynamicKalman.Enabled && !input.IsPartialObservation &&
+            input.MeasurementFlag?.StartsWith(ContactImagingPolicy.MaskedStartup + ":", StringComparison.Ordinal) != true
             ? new RealtimeDynamicKalmanOptions(
                 sessionId,
                 $"{algorithmFingerprint};session={sessionId}",
@@ -1161,7 +1341,7 @@ public sealed class ExperimentOfflineCompleteService
             BoundMesh = meshStore.GetWorkerMesh(),
             ScalarVoltageMode = UsesComplexPhysics(manifest) ? null : "amplitude_only",
             ComplexMeasurements = UsesComplexPhysics(manifest)
-                ? CreateOfflinePhasors(input, plan.Target!, manifest.Inverse.PhaseCalibration)
+                ? input.PartialPhasors ?? CreateOfflinePhasors(input, plan.Target!, manifest.Inverse.PhaseCalibration)
                 : null
         };
     }
@@ -1229,7 +1409,8 @@ public sealed class ExperimentOfflineCompleteService
         }
         else
         {
-            var colorScale = presentationScale.Update(result.Conductivity);
+            var colorScale = (input.MeasurementFlag is null ? presentationScale : new RealtimeImageColorScaleTracker())
+                .Update(result.Conductivity);
             scaleCenter = colorScale.Center;
             scaleRange = colorScale.Range;
         }
@@ -1314,7 +1495,8 @@ public sealed class ExperimentOfflineCompleteService
                 presentation.ElectrodeStates,
                 presentation.ContactSummary,
                 presentation.ContactEvidencePolicy,
-                presentation.BoundaryChangeAction),
+                presentation.BoundaryChangeAction,
+                input.MeasurementFlag),
             SourceStartSampleIndex: input.Block.SourceStartSampleIndex,
             SourceEndSampleIndex: input.Block.SourceEndSampleIndex,
             ResultHash: HashDoubles(result.Conductivity));
@@ -1348,7 +1530,8 @@ public sealed class ExperimentOfflineCompleteService
                 presentation.ElectrodeStates,
                 presentation.ContactSummary,
                 presentation.ContactEvidencePolicy,
-                presentation.BoundaryChangeAction),
+                presentation.BoundaryChangeAction,
+                input.MeasurementFlag),
             ExclusionReason: plan.ExclusionReason,
             SourceStartSampleIndex: input.Block.SourceStartSampleIndex,
             SourceEndSampleIndex: input.Block.SourceEndSampleIndex);
@@ -1567,7 +1750,11 @@ public sealed class ExperimentOfflineCompleteService
         double[] weights,
         string policy,
         bool innovationCandidate) =>
-        new(
+        !ContactImagingPolicy.HasUsableSignal(target, weights,
+            requireCoverage: ContactImagingPolicy.RequiresCoverage(input.MeasurementFlag))
+            ? TerminalPlan(input with { MeasurementFlag = ContactImagingPolicy.Missing }, inputIndex,
+                ReconstructionFrameOutcome.ExcludedInvalid, "no signal after temporal weighting")
+            : new(
             input,
             inputIndex + 1,
             ReconstructionFrameOutcome.Reconstructed,
@@ -1711,7 +1898,8 @@ public sealed class ExperimentOfflineCompleteService
         string[]? electrodeStates = null,
         string? contactSummary = null,
         string? contactEvidencePolicy = null,
-        string? boundaryChangeAction = null)
+        string? boundaryChangeAction = null,
+        string? measurementFlag = null)
     {
         return JsonSerializer.Serialize(new
         {
@@ -1722,7 +1910,8 @@ public sealed class ExperimentOfflineCompleteService
             ScaleCenter = scaleCenter,
             ScaleRange = scaleRange,
             OverlayDisposition = overlay,
-            LowConfidence = false,
+            LowConfidence = overlay == "conductivity" && measurementFlag is not null,
+            MeasurementFlag = measurementFlag,
             Stats = reason ?? "offline-complete",
             ElectrodeStates = electrodeStates,
             ContactSummary = contactSummary,
@@ -1806,12 +1995,16 @@ public sealed class ExperimentOfflineCompleteService
         string BasePolicy,
         double[]? NoisePrecisionWeight208,
         bool HighQuality,
-        bool ReferenceInvalidated,
+        string? UnavailableReason,
         ImagingReferenceEpochRecord? ReferenceEpoch,
         string[]? ElectrodeStates,
         string? ContactSummary,
         string ContactEvidencePolicy,
-        Pseudo3dAcquisitionStamp? TimeDivision);
+        Pseudo3dAcquisitionStamp? TimeDivision,
+        string? MeasurementFlag = null,
+        TrustedPartialMeasurements? TrustedPartial = null,
+        BoundaryVoltagePhasors? PartialPhasors = null,
+        bool IsPartialObservation = false);
 
     private sealed record OfflineFramePlan(
         OfflineBlockInput Input,
@@ -1833,8 +2026,10 @@ public sealed class ExperimentOfflineCompleteService
         string boundaryStatus)
     {
         public ElectrodeContactMonitor? ContactMonitor { get; } = contactMonitor;
+        public TimeDivisionContactContinuity ContactContinuity { get; } = new();
 
         public EcdCwrBoundaryChangeGate? BoundaryChangeGate { get; } = boundaryChangeGate;
+        public bool ConfirmedBoundary { get; set; }
 
         public double[] NoisePrecisionWeight208 { get; } = noisePrecisionWeight208;
 

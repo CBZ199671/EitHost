@@ -52,7 +52,7 @@ public sealed class WslPyEidorsOneShotReconstructionBackend : IRealtimeReconstru
             var stopwatch = Stopwatch.StartNew();
             var startInfo = CreateStartInfo(inputPath, outputPath);
             using var process = Hdf5ChildProcess.Start(startInfo)
-                ?? throw new InvalidOperationException("Failed to start wsl.exe PyEIDORS one-shot backend.");
+                ?? throw new InvalidOperationException("Failed to start PyEIDORS one-shot backend.");
             Task<string> stdoutTask = Task.FromResult(string.Empty);
             Task<string> stderrTask = Task.FromResult(string.Empty);
             string stdout;
@@ -155,6 +155,9 @@ public sealed class WslPyEidorsOneShotReconstructionBackend : IRealtimeReconstru
 
     public ProcessStartInfo CreateStartInfo(string inputPath, string outputPath)
     {
+        if (options.UsesWindowsRuntime)
+            return WindowsPyEidors.StartInfo(options, "reconstruct", inputPath: inputPath, outputPath: outputPath);
+
         var backendRepositoryPath = options.ResolveBackendRepositoryPath();
         var launchCommand = ResolveOneShotLaunchCommand(options);
         var wslInputPath = WslPathMapper.ToWslPath(inputPath);

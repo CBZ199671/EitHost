@@ -1,6 +1,7 @@
 using EitHost.Core.Analysis;
 using EitHost.Core.Application.Realtime;
 using EitHost.Core.Demodulation;
+using EitHost.Core.Diagnostics.ElectrodeContact;
 using EitHost.Core.Reconstruction;
 
 namespace EitHost.App.ViewModels.Workspaces;
@@ -12,12 +13,14 @@ internal sealed record RealtimeRoiCallbacks(
     Action<string, string> PublishReadiness,
     Action RequestPreviewFlush,
     Action RaiseSaveCanExecute,
-    Func<RealtimeDemodulatedBlock, RealtimeRunState, Task> PersistTrustedNeutralEvidence,
-    Action<string> Diagnostic);
+    Func<RealtimeNeutralRoiSample, RealtimeRunState, Task> PersistTrustedNeutralEvidence,
+    Action<string> Diagnostic,
+    Action<string>? ReportHistoryFailure = null);
 
 internal sealed class RealtimeRoiController
 {
-    private const int SeriesLimit = 2000;
+    internal const int SeriesLimit = 2000;
+    private static readonly int BaselineFrameCount = new FixedRoiTemporalOptions().BaselineFrameCount;
     private readonly VisualizationWorkspaceViewModel workspace;
     private readonly RealtimePreviewStateStore previewState;
     private readonly RealtimeRoiCallbacks callbacks;
@@ -46,7 +49,7 @@ internal sealed class RealtimeRoiController
         const string summary = "ROI：快速预览参考仅供观察；定量曲线等待正式参考稳定。";
         var snapshot = CreateUnavailableSnapshot(summary);
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!TryCommitResultState(
+        if (!previewState.TryCommitResultState(
                 state,
                 dynamicGeneration,
                 referenceEpoch,
@@ -86,6 +89,70 @@ internal sealed class RealtimeRoiController
             summary,
             FixedRoiTemporalVisualSnapshot.Empty);
 
+    // Emit one explicit break at the first unavailable block of each outage.
+    // No zero, baseline or repeated previous reading is an observation.
+    internal void MarkMeasurementGap(RealtimeRunState state, RealtimeDemodulatedBlock block)
+    {
+        var generation = state.DynamicKalmanGeneration;
+        var epoch = state.ReferenceEpoch;
+        if (state.TryDeferRoiGap(block, generation, epoch)) return;
+        MarkReconstructionGap(state, block, generation, epoch, block.MeasurementFlag ?? ContactImagingPolicy.Missing);
+    }
+
+    internal void MarkReconstructionGap(RealtimeRunState state, RealtimeDemodulatedBlock block,
+        int generation, int epoch, string reason)
+    {
+        if (epoch <= 0 || state.ReferenceIsProvisional || state.ReferenceInvalidated) return;
+        if (!ContactImagingPolicy.IsGap(reason)) reason = ContactImagingPolicy.Missing;
+        var time = state.Config is { } config
+            ? RealtimeDerivedPersistenceController.CalculateBlockAcquiredAt(config, state, block)
+            : block.TimeDivision?.SampleMidpoint ?? DateTimeOffset.UtcNow;
+        var label = state.SetLabel;
+        var historyRevision = workspace.RoiHistoryRevision;
+        var inserted = false;
+        previewState.TryCommitResultState(state, generation, epoch, () =>
+        {
+            if (historyRevision != workspace.RoiHistoryRevision) return;
+            previewState.RoiSeriesBySet.TryGetValue(label, out var series);
+            previewState.FixedRoiSamplesBySet.TryGetValue(label, out var samples);
+            var previous = series?.LastOrDefault();
+            var fixedPrevious = samples?.LastOrDefault();
+            // An empty selected cell can lag behind the complete grid. Only the
+            // latest grid sample can say whether the whole layer has recovered.
+            var lastFlag = fixedPrevious is null ? previous?.MeasurementFlag : fixedPrevious.MeasurementFlag;
+            if (ContactImagingPolicy.IsGap(lastFlag) ||
+                (fixedPrevious?.ReferenceEpoch ?? previous?.ReferenceEpoch) != epoch ||
+                block.BlockNumber <= (fixedPrevious?.BlockNumber ?? previous?.BlockNumber ?? 0)) return;
+
+            var index = Math.Max(previous?.FrameIndex ?? 0, fixedPrevious?.FrameIndex ?? 0) + 1;
+            if (previous is not null && previous.ReferenceEpoch == epoch &&
+                !ContactImagingPolicy.IsGap(previous.MeasurementFlag))
+            {
+                series!.Add(RoiVisualizationEngine.MissingPoint(previous, index, block.BlockNumber, time, reason));
+                if (fixedPrevious is null && series.Count > SeriesLimit)
+                {
+                    previewState.ArchiveCurvePointUnsafe(
+                        label, series[0], callbacks.ReportHistoryFailure ?? callbacks.Diagnostic);
+                    series.RemoveAt(0);
+                }
+            }
+            if (fixedPrevious is not null)
+            {
+                var sample = RoiVisualizationEngine.MissingSample(fixedPrevious, index, block.BlockNumber, time, reason);
+                previewState.ArchiveFixedSampleUnsafe(label, sample, callbacks.ReportHistoryFailure ?? callbacks.Diagnostic);
+                samples!.Add(sample);
+                TrimFixedSamplesUnsafe(label, samples, series);
+            }
+            inserted = true;
+        });
+        if (inserted)
+        {
+            QueueRoiVisualRebuild(state, generation, epoch, historyRevision, defer: false);
+            callbacks.PublishReadiness(label, $"ROI 缺口 · {ContactImagingPolicy.Describe(reason)}，恢复后继续记录。");
+            callbacks.RequestPreviewFlush();
+        }
+    }
+
     internal void PublishMeasurement(
         string setLabel,
         RealtimeReconstructionResult result,
@@ -101,99 +168,78 @@ internal sealed class RealtimeRoiController
             return;
         }
 
+        // The in-flight result belongs to the selection that admitted it, even
+        // when projecting the neutral backlog triggers an explicit clear.
+        var revision = workspace.RoiHistoryRevision;
         if (!string.Equals(valueSource, RoiValueSource.TrustedNeutral, StringComparison.Ordinal))
         {
             FlushPendingNeutralMeasurements(setLabel, state);
+            // HandleNoChangeAsync has already submitted the neutral ROI. The
+            // paired solve supplies mesh geometry and a fresh layer only.
+            if (result.TimeDivision?.TrustedZeroDifference == true) return;
         }
 
-        PublishMeasurementCore(
-            setLabel,
-            result,
-            qualityWeight,
-            state,
-            valueSource,
-            referenceEpoch > 0 ? referenceEpoch : null,
-            referenceLockKind,
-            dynamicGeneration);
+        if (revision != workspace.RoiHistoryRevision) return;
+        var projection = Project(state, result);
+        PublishMeasurementCore(setLabel, projection, result.BlockNumber, result.AcquiredAt ?? result.CompletedAt,
+            qualityWeight, state, valueSource, referenceEpoch > 0 ? referenceEpoch : null, referenceLockKind,
+            revision, dynamicGeneration, result.MeasurementFlag);
+    }
+
+    private readonly record struct Projection(
+        RoiSelectionSnapshot Selection, RoiConductivityMeasurement? Custom,
+        IReadOnlyList<RoiConductivityMeasurement>? Measurements, FixedRoiTemporalSample? Grid);
+
+    private Projection Project(RealtimeRunState state, RealtimeReconstructionResult result)
+    {
+        var selection = RoiVisualizationEngine.CaptureSelection(workspace);
+        var mesh = state.RoiMesh;
+        if (mesh is null || !mesh.Matches(result)) state.RoiMesh = mesh = new RealtimeRoiMesh(result);
+        if (selection.FixedCell is null)
+            return new(selection, mesh.Measure(selection.CustomDefinition!, result.Conductivity), null, null);
+
+        var measurements = mesh.MeasureAll(workspace.FixedRoiGrid, result.Conductivity);
+        // The arrays describe this spatial field only. Timing, quality and
+        // reference identity are set separately for every recorded observation.
+        var grid = FixedRoiTemporalSample.FromMeasurements(0, 0, default, 0, measurements);
+        return new(selection, null, measurements, grid);
     }
 
     private void PublishMeasurementCore(
         string setLabel,
-        RealtimeReconstructionResult result,
+        Projection projection,
+        int blockNumber,
+        DateTimeOffset capturedAt,
         double qualityWeight,
         RealtimeRunState state,
         string valueSource,
         int? referenceEpoch,
         string referenceLockKind,
-        int? expectedDynamicGeneration = null)
+        int historyRevision,
+        int? expectedDynamicGeneration = null,
+        string? measurementFlag = null,
+        int? resumeAt = null,
+        bool draw = true)
     {
         bool IsCurrentResult() => expectedDynamicGeneration is null ||
             referenceEpoch is { } epoch &&
             state.IsReconstructionContextCurrent(expectedDynamicGeneration.Value, epoch);
 
-        if (!IsCurrentResult())
+        if (!IsCurrentResult() || historyRevision != workspace.RoiHistoryRevision) return;
+        var roi = projection.Selection;
+        var measurements = projection.Measurements;
+        var fixedSample = projection.Grid;
+        RoiCurvePoint? SelectedPoint(RoiSelectionSnapshot selection)
         {
-            return;
+            var measurement = selection.FixedCell is { } cell
+                ? measurements![RoiVisualizationEngine.GetFixedRoiCellIndex(workspace.FixedRoiGrid, cell.Id)]
+                : projection.Custom!;
+            return RoiVisualizationEngine.CreateRoiCurvePointFromMeasurement(setLabel, 0, blockNumber,
+                capturedAt, qualityWeight, referenceEpoch, referenceLockKind, measurement, selection, valueSource);
         }
 
-        var roi = RoiVisualizationEngine.CaptureSelection(workspace);
-        FixedRoiTemporalSample? fixedSample = null;
-        RoiCurvePoint? point;
-        if (roi.FixedCell is { } fixedCell)
-        {
-            var measurements = RoiConductivityAnalyzer.MeasureAll(
-                workspace.FixedRoiGrid,
-                result.NodeCoords,
-                result.CellConnectivity,
-                result.Conductivity,
-                VisualizationGeometry.ImagePaddingFraction,
-                result.ParameterEntity);
-            var fixedCellIndex = RoiVisualizationEngine.GetFixedRoiCellIndex(workspace.FixedRoiGrid, fixedCell.Id);
-            fixedSample = FixedRoiTemporalSample.FromMeasurements(
-                0,
-                result.BlockNumber,
-                result.CompletedAt,
-                qualityWeight,
-                measurements,
-                referenceEpoch,
-                referenceLockKind);
-            point = RoiVisualizationEngine.CreateRoiCurvePointFromMeasurement(
-                setLabel,
-                0,
-                result.BlockNumber,
-                result.CompletedAt,
-                qualityWeight,
-                referenceEpoch,
-                referenceLockKind,
-                measurements[fixedCellIndex],
-                roi,
-                valueSource);
-        }
-        else
-        {
-            point = RoiVisualizationEngine.CreateRoiCurvePoint(
-                setLabel,
-                0,
-                result.BlockNumber,
-                result.CompletedAt,
-                qualityWeight,
-                referenceEpoch,
-                referenceLockKind,
-                result.Conductivity,
-                result.NodeCoords,
-                result.CellConnectivity,
-                roi,
-                result.ParameterEntity);
-            if (point is not null)
-            {
-                point = point with { ValueSource = valueSource };
-            }
-        }
-
-        if (roi.Revision != workspace.RoiDefinitionRevision)
-        {
-            return;
-        }
+        var point = SelectedPoint(roi);
+        if (historyRevision != workspace.RoiHistoryRevision) return;
         if (!IsCurrentResult())
         {
             return;
@@ -201,13 +247,17 @@ internal sealed class RealtimeRoiController
 
         if (point is null && fixedSample is null)
         {
+            if (!draw) return;
             var displayed = callbacks.IsDisplayedSet(setLabel);
-            if (!TryCommitResultState(
+            if (!previewState.TryCommitResultState(
                     state,
                     expectedDynamicGeneration,
                     referenceEpoch,
                     () =>
                     {
+                        if (historyRevision != workspace.RoiHistoryRevision ||
+                            roi.Revision != workspace.RoiDefinitionRevision) return;
+                        state.QueueRoiPreview(null, defer: false, callbacks.Diagnostic);
                         previewState.PublishRoi(
                             setLabel,
                             displayed,
@@ -231,163 +281,100 @@ internal sealed class RealtimeRoiController
             return;
         }
 
-        var shouldUpdatePreview = callbacks.ShouldUpdatePreview(state);
-        RoiCurvePoint[] seriesSnapshot = [];
-        FixedRoiTemporalSample[] fixedSamplesSnapshot = [];
-        FixedRoiTemporalVisualSnapshot previousFixedTemporal = FixedRoiTemporalVisualSnapshot.Empty;
+        var shouldUpdatePreview = draw && callbacks.ShouldUpdatePreview(state);
+        var drawNow = shouldUpdatePreview && (fixedSample is null || callbacks.ShouldUpdateTemporal(state));
         var revisionCurrent = true;
-        if (!TryCommitResultState(
+        if (!previewState.TryCommitResultState(
                 state,
                 expectedDynamicGeneration,
                 referenceEpoch,
                 () =>
                 {
-                    lock (previewState.Gate)
+                    if (historyRevision != workspace.RoiHistoryRevision)
                     {
-                        if (roi.Revision != workspace.RoiDefinitionRevision)
+                        revisionCurrent = false;
+                        return;
+                    }
+                    if (roi.Revision != workspace.RoiDefinitionRevision)
+                    {
+                        // A click within the fixed grid changes only which cell is
+                        // shown. A clear, grid-mode change or custom edit invalidates it.
+                        var current = RoiVisualizationEngine.CaptureSelection(workspace);
+                        if (measurements is null || current.FixedCell is null ||
+                            historyRevision != workspace.RoiHistoryRevision)
                         {
                             revisionCurrent = false;
                             return;
                         }
+                        roi = current;
+                        point = SelectedPoint(roi);
+                    }
 
-                        var series = previewState.RoiSeriesBySet.TryGetValue(setLabel, out var existing)
-                            ? existing
-                            : previewState.RoiSeriesBySet[setLabel] = [];
-                        var lastSeriesFrameIndex = series.Count == 0 ? 0 : series[^1].FrameIndex;
-                        var lastFixedFrameIndex = previewState.FixedRoiSamplesBySet.TryGetValue(setLabel, out var priorSamples) &&
-                            priorSamples.Count > 0
-                                ? priorSamples[^1].FrameIndex
-                                : 0;
-                        var nextFrameIndex = Math.Max(lastSeriesFrameIndex, lastFixedFrameIndex) + 1;
-                        if (point is not null)
+                    var series = previewState.RoiSeriesBySet.TryGetValue(setLabel, out var existing)
+                        ? existing
+                        : previewState.RoiSeriesBySet[setLabel] = [];
+                    var lastSeriesFrameIndex = series.Count == 0 ? 0 : series[^1].FrameIndex;
+                    var lastFixedFrameIndex = previewState.FixedRoiSamplesBySet.TryGetValue(setLabel, out var priorSamples) &&
+                        priorSamples.Count > 0
+                            ? priorSamples[^1].FrameIndex
+                            : 0;
+                    var nextFrameIndex = Math.Max(resumeAt ?? 1, Math.Max(lastSeriesFrameIndex, lastFixedFrameIndex) + 1);
+                    if (point is not null)
+                    {
+                        point = point with { FrameIndex = nextFrameIndex, MeasurementFlag = measurementFlag };
+                        series.Add(point);
+                        previewState.RoiNoiseAnchorsBySet.TryGetValue(setLabel, out var anchor);
+                        RoiVisualizationEngine.ApplyRealtimeRoiFilteringUnsafe(series, anchor);
+                        point = series[^1];
+                        if (point is { NoiseBandReady: true, MeasurementFlag: null })
+                            previewState.RoiNoiseAnchorsBySet[setLabel] = point;
+                    }
+
+                    if (fixedSample is null && series.Count > SeriesLimit)
+                    {
+                        previewState.ArchiveCurvePointUnsafe(setLabel, series[0],
+                            callbacks.ReportHistoryFailure ?? callbacks.Diagnostic);
+                        series.RemoveAt(0);
+                    }
+
+                    if (fixedSample is not null)
+                    {
+                        var samples = previewState.FixedRoiSamplesBySet.TryGetValue(setLabel, out var existingSamples)
+                            ? existingSamples
+                            : previewState.FixedRoiSamplesBySet[setLabel] = [];
+                        fixedSample = fixedSample with
                         {
-                            point = point with { FrameIndex = nextFrameIndex };
-                            series.Add(point);
-                            RoiVisualizationEngine.ApplyRealtimeRoiFilteringUnsafe(series);
-                            point = series[^1];
-                        }
-
-                        while (series.Count > SeriesLimit)
-                        {
-                            series.RemoveAt(0);
-                        }
-
-                        if (fixedSample is not null)
-                        {
-                            var samples = previewState.FixedRoiSamplesBySet.TryGetValue(setLabel, out var existingSamples)
-                                ? existingSamples
-                                : previewState.FixedRoiSamplesBySet[setLabel] = [];
-                            fixedSample = fixedSample with { FrameIndex = nextFrameIndex };
-                            samples.Add(fixedSample);
-                            TrimFixedSamplesUnsafe(setLabel, samples);
-                        }
-
-                        seriesSnapshot = shouldUpdatePreview ? [.. series] : [];
-                        fixedSamplesSnapshot = fixedSample is null || !shouldUpdatePreview
-                            ? []
-                            : [.. previewState.FixedRoiSamplesBySet[setLabel]];
-                        previousFixedTemporal = previewState.GetOrCreateUnsafe(setLabel).Roi?.FixedTemporal
-                            ?? FixedRoiTemporalVisualSnapshot.Empty;
+                            FrameIndex = nextFrameIndex, BlockNumber = blockNumber, CapturedAt = capturedAt,
+                            QualityWeight = double.IsFinite(qualityWeight) ? qualityWeight : 0,
+                            ReferenceEpoch = referenceEpoch, ReferenceLockKind = referenceLockKind,
+                            MeasurementFlag = measurementFlag, TrustedNeutral = valueSource == RoiValueSource.TrustedNeutral
+                        };
+                        previewState.ArchiveFixedSampleUnsafe(setLabel, fixedSample,
+                            callbacks.ReportHistoryFailure ?? callbacks.Diagnostic);
+                        samples.Add(fixedSample);
+                        TrimFixedSamplesUnsafe(setLabel, samples, series);
                     }
                 }))
         {
             return;
         }
-        if (!revisionCurrent)
-        {
-            return;
-        }
+        if (!draw || !revisionCurrent || !IsCurrentResult()) return;
+        QueueRoiVisualRebuild(state, expectedDynamicGeneration, referenceEpoch, historyRevision, defer: !drawNow);
+    }
 
-        if (!shouldUpdatePreview)
-        {
-            return;
-        }
-        if (!IsCurrentResult())
-        {
-            return;
-        }
-
-        if (fixedSamplesSnapshot.Length > 0)
-        {
-            var selectedText = point is null
-                ? "选中区无重构单元"
-                : $"{RoiVisualizationEngine.FormatRoiValueSourceLabel(point.ValueSource)} {point.MeanConductivity:F4} · {point.SelectedCellCount} 单元";
-            var fixedSnapshot = new RealtimeRoiPreviewSnapshot(
-                null,
-                null,
-                null,
-                [],
-                string.Empty,
-                string.Empty,
-                string.Empty,
-                $"ROI 实时：{fixedSamplesSnapshot.Length} 帧 · block {result.BlockNumber} · {selectedText}",
-                previousFixedTemporal);
-            var displayed = callbacks.IsDisplayedSet(setLabel);
-            if (!TryCommitResultState(
-                    state,
-                    expectedDynamicGeneration,
-                    referenceEpoch,
-                    () =>
-                    {
-                        previewState.PublishRoi(setLabel, displayed, fixedSnapshot);
-                        callbacks.PublishReadiness(setLabel, "ROI 就绪：是 · 当前参考 epoch 正常发布");
-                    }))
-            {
-                return;
-            }
-
-            if (callbacks.ShouldUpdateTemporal(state))
-            {
-                QueueFixedTemporalVisualRebuild(
-                    setLabel,
-                    fixedSamplesSnapshot,
-                    roi,
-                    state,
-                    expectedDynamicGeneration,
-                    referenceEpoch);
-            }
-
-            callbacks.RaiseSaveCanExecute();
-            callbacks.RequestPreviewFlush();
-            return;
-        }
-
-        var chart = RoiVisualizationEngine.BuildRoiCurveChart(seriesSnapshot);
-        var snapshot = new RealtimeRoiPreviewSnapshot(
-            chart.Geometry,
-            chart.RawGeometry,
-            chart.NoiseBandGeometry,
-            chart.Markers,
-            chart.AxisStart,
-            chart.AxisMiddle,
-            chart.AxisEnd,
-            $"ROI 实时：{seriesSnapshot.Length} 帧 · block {result.BlockNumber} · {RoiVisualizationEngine.FormatRoiValueSourceLabel(point!.ValueSource)} {point.MeanConductivity:F4} · {point.SelectedCellCount} 单元{RoiVisualizationEngine.FormatRoiFilterCountSummary(seriesSnapshot)}{RoiVisualizationEngine.FormatRoiNoiseSummary(seriesSnapshot)}",
-            FixedRoiTemporalVisualSnapshot.Empty);
-        if (roi.Revision != workspace.RoiDefinitionRevision)
-        {
-            return;
-        }
-        if (!IsCurrentResult())
-        {
-            return;
-        }
-
-        var chartDisplayed = callbacks.IsDisplayedSet(setLabel);
-        if (!TryCommitResultState(
-                state,
-                expectedDynamicGeneration,
-                referenceEpoch,
-                () =>
-                {
-                    previewState.PublishRoi(setLabel, chartDisplayed, snapshot);
-                    callbacks.PublishReadiness(setLabel, "ROI 就绪：是 · 当前参考 epoch 正常发布");
-                }))
-        {
-            return;
-        }
-
-        callbacks.RaiseSaveCanExecute();
-        callbacks.RequestPreviewFlush();
+    internal static RealtimeNeutralRoiSample CaptureNeutral(RealtimeDemodulatedBlock block, RealtimeRunState state)
+    {
+        var (epoch, kind) = state.CaptureReferenceIdentity();
+        return new RealtimeNeutralRoiSample(
+            block.BlockNumber,
+            block.QualityWeight,
+            state.Config is { } config
+                ? RealtimeDerivedPersistenceController.CalculateBlockAcquiredAt(config, state, block)
+                : block.TimeDivision?.SampleMidpoint ?? DateTimeOffset.UtcNow,
+            epoch > 0 ? epoch : null,
+            kind,
+            block.StartSampleIndex,
+            block.EndSampleIndex);
     }
 
     internal async Task PublishNeutralAsync(
@@ -395,64 +382,110 @@ internal sealed class RealtimeRoiController
         RealtimeDemodulatedBlock block,
         RealtimeRunState state)
     {
-        await callbacks.PersistTrustedNeutralEvidence(block, state).ConfigureAwait(false);
-
-        var sample = new RealtimeNeutralRoiSample(
-            block.BlockNumber,
-            block.QualityWeight,
-            DateTimeOffset.UtcNow,
-            state.ReferenceEpoch > 0 ? state.ReferenceEpoch : null,
-            state.ActiveReferenceLockKind);
-        var geometry = state.RoiGeometry;
-        if (geometry is null || geometry.CellConnectivity.GetLength(0) == 0)
+        // A relock may occur during write admission. Live and replay must share
+        // the identity of this observation, including when geometry arrives later.
+        var historyRevision = workspace.RoiHistoryRevision;
+        var sample = CaptureNeutral(block, state);
+        await callbacks.PersistTrustedNeutralEvidence(sample, state).ConfigureAwait(false);
+        lock (state.PendingNeutralRoiGate)
         {
-            lock (state.PendingNeutralRoiGate)
+            if (state.NeutralIntakeClosed || historyRevision != workspace.RoiHistoryRevision) return;
+            var geometry = state.RoiGeometry;
+            if (geometry is null || geometry.CellConnectivity.GetLength(0) == 0)
             {
-                state.PendingNeutralRoiSamples.Add(sample);
-                while (state.PendingNeutralRoiSamples.Count > SeriesLimit)
+                var queue = state.PendingNeutralRoiSamples;
+                if (state.PendingNeutralRevision != historyRevision)
                 {
-                    state.PendingNeutralRoiSamples.RemoveAt(0);
+                    queue.Clear();
+                    state.PendingNeutralRevision = historyRevision;
                 }
+                state.FlushRemainingNeutral ??= () => FlushPendingNeutralMeasurements(setLabel, state);
+                queue.Enqueue(sample);
+                if (queue.Count > SeriesLimit)
+                {
+                    var older = queue.Dequeue();
+                    previewState.TryCommitResultState(state, null, null, () =>
+                    {
+                        if (historyRevision != workspace.RoiHistoryRevision) return;
+                        if (!previewState.DeferredNeutralBySet.TryGetValue(setLabel, out var archive))
+                            previewState.DeferredNeutralBySet[setLabel] = archive =
+                                new(callbacks.ReportHistoryFailure ?? callbacks.Diagnostic);
+                        archive.Append(older);
+                    });
+                }
+                return;
             }
 
-            return;
+            FlushPendingNeutralMeasurements(setLabel, state);
+            var projection = ProjectNeutral(sample, state, geometry);
+            PublishNeutralMeasurement(setLabel, sample, state, projection, historyRevision);
         }
-
-        FlushPendingNeutralMeasurements(setLabel, state);
-        PublishNeutralMeasurement(setLabel, sample, state, geometry);
     }
 
     private void FlushPendingNeutralMeasurements(string setLabel, RealtimeRunState state)
     {
-        var geometry = state.RoiGeometry;
-        if (geometry is null || geometry.CellConnectivity.GetLength(0) == 0)
-        {
-            return;
-        }
-
-        RealtimeNeutralRoiSample[] pending;
         lock (state.PendingNeutralRoiGate)
         {
-            if (state.PendingNeutralRoiSamples.Count == 0)
+            var queue = state.PendingNeutralRoiSamples;
+            if (queue.Count == 0) return;
+            var revision = state.PendingNeutralRevision;
+            if (revision != workspace.RoiHistoryRevision)
             {
+                queue.Clear();
+                state.FlushRemainingNeutral = null;
+                return;
+            }
+            var geometry = state.RoiGeometry;
+            if (geometry is null || geometry.CellConnectivity.GetLength(0) == 0)
+            {
+                if (state.NeutralIntakeClosed)
+                    callbacks.Diagnostic($"{setLabel} ROI 尚无网格，未将中性观测转换为分区测量。");
                 return;
             }
 
-            pending = [.. state.PendingNeutralRoiSamples];
-            state.PendingNeutralRoiSamples.Clear();
-        }
-
-        foreach (var sample in pending)
-        {
-            PublishNeutralMeasurement(setLabel, sample, state, geometry);
+            DeferredNeutralHistory? earlier;
+            lock (previewState.Gate) previewState.DeferredNeutralBySet.TryGetValue(setLabel, out earlier);
+            // Only reproject the bounded display window and its initial baseline.
+            // Older points stay compressed until an export actually needs them.
+            state.FlushRemainingNeutral = null;
+            var projection = ProjectNeutral(queue.Peek(), state, geometry);
+            if (projection.Grid is null && projection.Custom?.HasValue != true)
+            {
+                // No spatial measurement exists for this selection. Do not use
+                // a later, unrelated inversion as the archived unit-field template.
+                if (earlier is not null)
+                {
+                    lock (previewState.Gate)
+                    {
+                        if (previewState.DeferredNeutralBySet.TryGetValue(setLabel, out var archive) &&
+                            ReferenceEquals(archive, earlier))
+                        {
+                            previewState.DeferredNeutralBySet.Remove(setLabel);
+                            archive.Dispose();
+                        }
+                    }
+                }
+                var last = queue.Last();
+                queue.Clear();
+                PublishNeutralMeasurement(setLabel, last, state, projection, revision);
+                return;
+            }
+            if (earlier is not null)
+            {
+                foreach (var initial in earlier.Initial)
+                    PublishNeutralMeasurement(setLabel, initial, state, projection, revision, draw: false);
+            }
+            int? resumeAt = earlier?.Count + 1;
+            while (queue.TryDequeue(out var pending))
+            {
+                if (revision != workspace.RoiHistoryRevision) { queue.Clear(); break; }
+                PublishNeutralMeasurement(setLabel, pending, state, projection, revision, resumeAt, draw: queue.Count == 0);
+                resumeAt = null;
+            }
         }
     }
 
-    private void PublishNeutralMeasurement(
-        string setLabel,
-        RealtimeNeutralRoiSample sample,
-        RealtimeRunState state,
-        RealtimeRoiGeometry geometry)
+    private Projection ProjectNeutral(RealtimeNeutralRoiSample sample, RealtimeRunState state, RealtimeRoiGeometry geometry)
     {
         var valueCount = string.Equals(
             geometry.MeshIndexMetadata.ParameterEntity,
@@ -461,10 +494,17 @@ internal sealed class RealtimeRoiController
                 ? geometry.NodeCoords.GetLength(0)
                 : geometry.CellConnectivity.GetLength(0);
 
+        var neutralValues = state.NeutralRoiValues;
+        if (neutralValues?.Length != valueCount)
+        {
+            neutralValues = new double[valueCount];
+            Array.Fill(neutralValues, 1.0);
+            state.NeutralRoiValues = neutralValues;
+        }
         var neutral = new RealtimeReconstructionResult(
             sample.BlockNumber,
             string.Empty,
-            Enumerable.Repeat(1.0, valueCount).ToArray(),
+            neutralValues,
             geometry.NodeCoords,
             geometry.CellConnectivity,
             sample.ObservedAt,
@@ -473,141 +513,136 @@ internal sealed class RealtimeRoiController
             ReconstructionScaleStatus: ReconstructionScale.ModelRelative,
             ReconstructionScaleProvenance: ReconstructionScale.NormalizedModelProvenance,
             MeshIndexMetadata: geometry.MeshIndexMetadata);
-        PublishMeasurementCore(
-            setLabel,
-            neutral,
-            sample.QualityWeight,
-            state,
-            RoiValueSource.TrustedNeutral,
-            sample.ReferenceEpoch,
-            sample.ReferenceLockKind);
+        return Project(state, neutral);
     }
 
-    private void QueueFixedTemporalVisualRebuild(
-        string setLabel,
-        IReadOnlyList<FixedRoiTemporalSample> samples,
-        RoiSelectionSnapshot roi,
-        RealtimeRunState state,
-        int? expectedDynamicGeneration,
-        int? referenceEpoch)
+    private void PublishNeutralMeasurement(string setLabel, RealtimeNeutralRoiSample sample, RealtimeRunState state,
+        Projection projection, int historyRevision, int? resumeAt = null, bool draw = true)
     {
-        if (Interlocked.CompareExchange(ref state.FixedRoiTemporalRebuildPending, 1, 0) != 0)
-        {
-            return;
-        }
-
-        var mapMode = workspace.FixedRoiTemporalMapMode;
-        var ringNumber = workspace.FixedRoiAngularRingNumber;
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                var analysis = RoiVisualizationEngine.AnalyzeLatestFixedRoiEpoch(workspace.FixedRoiGrid, samples);
-                var visual = FixedRoiTemporalVisualization.Build(
-                    workspace.FixedRoiGrid,
-                    analysis,
-                    roi.FixedCell!,
-                    analysis.Frames.Count - 1,
-                    ringNumber,
-                    mapMode,
-                    workspace.RoiImageCanvasSize,
-                    VisualizationGeometry.PaddingFor(workspace.RoiImageCanvasSize));
-                if (roi.Revision != workspace.RoiDefinitionRevision ||
-                    ringNumber != workspace.FixedRoiAngularRingNumber ||
-                    !string.Equals(mapMode, workspace.FixedRoiTemporalMapMode, StringComparison.Ordinal))
-                {
-                    return;
-                }
-
-                var published = false;
-                if (!TryCommitResultState(
-                        state,
-                        expectedDynamicGeneration,
-                        referenceEpoch,
-                        () =>
-                        {
-                            lock (previewState.Gate)
-                            {
-                                UpdatePinnedFramesUnsafe(setLabel, samples, analysis);
-                                var cache = previewState.GetOrCreateUnsafe(setLabel);
-                                if (cache.Roi is not { } existing)
-                                {
-                                    return;
-                                }
-
-                                cache.Roi = existing with { FixedTemporal = visual };
-                                if (callbacks.IsDisplayedSet(setLabel))
-                                {
-                                    previewState.PendingRoiUnsafe = cache.Roi;
-                                }
-
-                                published = true;
-                            }
-                        }))
-                {
-                    return;
-                }
-
-                if (published)
-                {
-                    callbacks.RequestPreviewFlush();
-                }
-            }
-            catch (Exception ex)
-            {
-                callbacks.Diagnostic($"{setLabel} fixed ROI temporal visualization failed: {ex.Message}");
-            }
-            finally
-            {
-                Interlocked.Exchange(ref state.FixedRoiTemporalRebuildPending, 0);
-            }
-        });
+        PublishMeasurementCore(setLabel, projection, sample.BlockNumber, sample.ObservedAt, sample.QualityWeight,
+            state, RoiValueSource.TrustedNeutral, sample.ReferenceEpoch, sample.ReferenceLockKind,
+            historyRevision, resumeAt: resumeAt, draw: draw);
     }
 
-    private bool TryCommitResultState(
-        RealtimeRunState state,
-        int? expectedDynamicGeneration,
-        int? referenceEpoch,
-        Action commit)
+    private void QueueRoiVisualRebuild(RealtimeRunState state, int? generation, int? epoch, int historyRevision, bool defer)
     {
-        var committed = false;
-        void CommitForCurrentRun()
-        {
-            lock (previewState.Gate)
-            {
-                if (previewState.PreviewBySetUnsafe.TryGetValue(state.SetLabel, out var cache) &&
-                    cache.ImagingRunId is { } runId && runId != state.Config?.ImagingRunId)
-                {
-                    return;
-                }
+        // Coalesce only the rendering. Every observation has already entered its
+        // history. The worker copies the current window only when it will draw it.
+        // A queued neutral observation may belong to a former reference. Keep
+        // its original identity in history but never repaint a newer reference.
+        generation ??= state.DynamicKalmanGeneration;
+        state.QueueRoiPreview(token => RenderLatestRoi(state, generation, epoch, historyRevision, token),
+            defer, callbacks.Diagnostic);
+    }
 
-                commit();
-                committed = true;
+    private void RenderLatestRoi(RealtimeRunState state, int? generation, int? epoch,
+        int historyRevision, CancellationToken token)
+    {
+        var label = state.SetLabel;
+        if (token.IsCancellationRequested || historyRevision != workspace.RoiHistoryRevision) return;
+        var roi = RoiVisualizationEngine.CaptureSelection(workspace);
+        var ring = workspace.FixedRoiAngularRingNumber;
+        var mode = workspace.FixedRoiTemporalMapMode;
+        var grid = workspace.FixedRoiGrid;
+        var canvas = workspace.RoiImageCanvasSize;
+        FixedRoiTemporalSample[] samples = [];
+        RoiCurvePoint[] series = [];
+        RoiCurvePoint? latest;
+        lock (previewState.Gate)
+        {
+            previewState.RoiSeriesBySet.TryGetValue(label, out var points);
+            latest = points?.LastOrDefault();
+            if (roi.FixedCell is not null)
+            {
+                if (!previewState.FixedRoiSamplesBySet.TryGetValue(label, out var history) || history.Count == 0) return;
+                samples = [.. history];
+            }
+            else
+            {
+                if (points is null || latest is null || latest.RoiSelection.Revision != roi.Revision) return;
+                series = [.. points];
             }
         }
 
-        if (expectedDynamicGeneration is { } generation && referenceEpoch is { } epoch)
+        var fixedSample = samples.LastOrDefault();
+        if (epoch is { } expected && (fixedSample?.ReferenceEpoch ?? latest?.ReferenceEpoch) != expected) return;
+        var block = fixedSample?.BlockNumber ?? latest!.BlockNumber;
+        var flag = fixedSample is null ? latest!.MeasurementFlag : fixedSample.MeasurementFlag;
+        var gap = ContactImagingPolicy.IsGap(flag);
+        var notice = flag is null ? "" : $" · {ContactImagingPolicy.Describe(flag)}" + (gap ? "" : " · 仅供观察");
+        var readiness = gap ? $"ROI 缺口 · {ContactImagingPolicy.Describe(flag)}，恢复后继续记录。"
+            : flag is not null ? $"ROI 已标记{notice}" : "ROI 就绪：是 · 当前参考 epoch 正常发布";
+        RealtimeRoiPreviewSnapshot snapshot;
+        FixedRoiTemporalAnalysis? analysis = null;
+        if (roi.FixedCell is { } cell && fixedSample is not null)
         {
-            state.TryCommitReconstructionState(generation, epoch, CommitForCurrentRun);
+            var cellIndex = RoiVisualizationEngine.GetFixedRoiCellIndex(grid, cell.Id);
+            var count = fixedSample.SelectedMeshCellCounts[cellIndex];
+            var value = fixedSample.MeanConductivity[cellIndex];
+            var source = fixedSample.TrustedNeutral ? RoiValueSource.TrustedNeutral : RoiValueSource.InverseReconstruction;
+            var selectedText = gap ? "本帧缺测" : count == 0 ? "选中区无重构单元"
+                : $"{RoiVisualizationEngine.FormatRoiValueSourceLabel(source)} {value:F4} · {count} 单元";
+            analysis = RoiVisualizationEngine.AnalyzeLatestFixedRoiEpoch(grid, samples,
+                state.FixedRoiWindow ??= new FixedRoiTemporalAnalyzer.RollingWindow());
+            var visual = FixedRoiTemporalVisualization.Build(grid, analysis, cell, analysis.Frames.Count - 1,
+                ring, mode, canvas, VisualizationGeometry.PaddingFor(canvas));
+            snapshot = new(null, null, null, [], string.Empty, string.Empty, string.Empty,
+                $"ROI 实时：{samples.Length} 帧 · block {block} · {selectedText}{notice}", visual);
         }
         else
         {
-            CommitForCurrentRun();
+            var chart = RoiVisualizationEngine.BuildRoiCurveChart(series);
+            var selectedText = gap ? "本帧缺测"
+                : $"{RoiVisualizationEngine.FormatRoiValueSourceLabel(latest!.ValueSource)} {latest.MeanConductivity:F4} · {latest.SelectedCellCount} 单元";
+            var metrics = gap ? "" : RoiVisualizationEngine.FormatRoiFilterCountSummary(series) +
+                RoiVisualizationEngine.FormatRoiNoiseSummary(series);
+            snapshot = new(chart.Geometry, chart.RawGeometry, chart.NoiseBandGeometry, chart.Markers,
+                chart.AxisStart, chart.AxisMiddle, chart.AxisEnd,
+                $"ROI 实时：{series.Length} 帧 · block {block} · {selectedText}{notice}{metrics}",
+                FixedRoiTemporalVisualSnapshot.Empty, chart.Observation);
         }
 
-        return committed;
+        var published = false;
+        var displayed = callbacks.IsDisplayedSet(label);
+        previewState.TryCommitResultState(state, generation, epoch, () =>
+        {
+            if (token.IsCancellationRequested || historyRevision != workspace.RoiHistoryRevision ||
+                roi.Revision != workspace.RoiDefinitionRevision ||
+                (analysis is not null && (ring != workspace.FixedRoiAngularRingNumber ||
+                    mode != workspace.FixedRoiTemporalMapMode))) return;
+            if (analysis is not null) UpdatePinnedFramesUnsafe(label, samples, analysis);
+            previewState.PublishRoi(label, displayed, snapshot);
+            callbacks.PublishReadiness(label, readiness);
+            published = true;
+        });
+        if (!published) return;
+        callbacks.RaiseSaveCanExecute();
+        callbacks.RequestPreviewFlush();
     }
 
-    private void TrimFixedSamplesUnsafe(string setLabel, List<FixedRoiTemporalSample> samples)
+    private void TrimFixedSamplesUnsafe(string setLabel, List<FixedRoiTemporalSample> samples, List<RoiCurvePoint>? series)
     {
-        var pinned = previewState.FixedRoiPinnedFramesBySet.TryGetValue(setLabel, out var existing)
-            ? existing
-            : previewState.FixedRoiPinnedFramesBySet[setLabel] = [];
-        foreach (var baseline in samples
-                     .Where(sample => sample.MeanConductivity.Any(double.IsFinite))
-                     .Take(new FixedRoiTemporalOptions().BaselineFrameCount))
+        var last = samples[^1];
+        if (!previewState.FixedRoiPinnedFramesBySet.TryGetValue(setLabel, out var pins) ||
+            samples.Count < 2 || samples[^2].ReferenceEpoch != last.ReferenceEpoch ||
+            samples[^2].ReferenceLockKind != last.ReferenceLockKind)
         {
-            pinned.Add(baseline.FrameIndex);
+            previewState.FixedRoiPinnedFramesBySet[setLabel] = pins = new();
+        }
+
+        // Arrival frames, map baseline and trusted neutral calibration have
+        // independent budgets. An early event cannot consume a baseline slot.
+        var pinned = pins.Frames;
+        if (pins.BaselineCount < BaselineFrameCount && FixedRoiTemporalAnalyzer.IsBaselineCandidate(last))
+        {
+            pinned.Add(last.FrameIndex);
+            pins.BaselineCount++;
+        }
+        if (pins.NeutralCount < RoiVisualizationEngine.NoiseWarmupSampleCount &&
+            RoiVisualizationEngine.CanWarmUpNoiseModel(last))
+        {
+            pinned.Add(last.FrameIndex);
+            pins.NeutralCount++;
         }
 
         while (samples.Count > SeriesLimit)
@@ -615,9 +650,18 @@ internal sealed class RealtimeRoiController
             var removeIndex = samples.FindIndex(sample => !pinned.Contains(sample.FrameIndex));
             if (removeIndex < 0)
             {
-                removeIndex = Math.Min(new FixedRoiTemporalOptions().BaselineFrameCount, samples.Count - 1);
+                removeIndex = Math.Min(BaselineFrameCount, samples.Count - 1);
             }
 
+            // Map and selected curve must evict the very same frame. Some
+            // regions contain no mesh cells and therefore have fewer points.
+            if (series is { Count: > 0 })
+            {
+                var id = samples[removeIndex].FrameIndex;
+                var pointIndex = removeIndex < series.Count && series[removeIndex].FrameIndex == id
+                    ? removeIndex : series.FindIndex(point => point.FrameIndex == id);
+                if (pointIndex >= 0) series.RemoveAt(pointIndex);
+            }
             samples.RemoveAt(removeIndex);
         }
 
@@ -629,16 +673,11 @@ internal sealed class RealtimeRoiController
         IReadOnlyList<FixedRoiTemporalSample> samples,
         FixedRoiTemporalAnalysis analysis)
     {
-        var pinned = previewState.FixedRoiPinnedFramesBySet.TryGetValue(setLabel, out var existing)
-            ? existing
-            : previewState.FixedRoiPinnedFramesBySet[setLabel] = [];
-        foreach (var baseline in samples
-                     .Where(sample => sample.MeanConductivity.Any(double.IsFinite))
-                     .Take(analysis.Options.BaselineFrameCount))
-        {
-            pinned.Add(baseline.FrameIndex);
-        }
-
+        if (!previewState.FixedRoiPinnedFramesBySet.TryGetValue(setLabel, out var pins) ||
+            !previewState.FixedRoiSamplesBySet.TryGetValue(setLabel, out var current) || current.Count == 0 ||
+            current[^1].ReferenceEpoch != samples[^1].ReferenceEpoch ||
+            current[^1].ReferenceLockKind != samples[^1].ReferenceLockKind) return;
+        var pinned = pins.Frames;
         foreach (var cell in analysis.Cells)
         {
             if (cell.ArrivalSeriesIndex is not { } arrivalIndex)
@@ -649,14 +688,14 @@ internal sealed class RealtimeRoiController
             for (var offset = 0; offset < analysis.Options.ArrivalConsecutiveFrames; offset++)
             {
                 var seriesIndex = arrivalIndex + offset;
-                if (seriesIndex < samples.Count)
+                if (seriesIndex < analysis.Frames.Count)
                 {
-                    pinned.Add(samples[seriesIndex].FrameIndex);
+                    pinned.Add(analysis.Frames[seriesIndex].FrameIndex);
                 }
             }
         }
 
-        PrunePinnedFrames(samples, pinned);
+        PrunePinnedFrames(current, pinned);
     }
 
     private static void PrunePinnedFrames(

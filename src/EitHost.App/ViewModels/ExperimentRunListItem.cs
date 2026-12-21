@@ -105,7 +105,7 @@ public sealed class ExperimentRunListItem
             {
                 return $"raw {Coverage.RawSampleRows} 行 / {Coverage.RawSegmentCount} 段 · " +
                        $"解调 {Coverage.DemodReadyCount}/{Coverage.ProcessingBlockCount}（失败 {Coverage.DemodFailedCount}） · " +
-                       $"重构 {Coverage.ReconstructionReadyCount}/{Coverage.ProcessingBlockCount}（待处理 {Coverage.ReconstructionPendingCount}，失败 {Coverage.ReconstructionFailedCount}，参考前 {Coverage.ReconstructionNotApplicableCount}） · " +
+                       $"重构 {Coverage.ReconstructionReadyCount}/{Coverage.ProcessingBlockCount}（待处理 {Coverage.ReconstructionPendingCount}，失败 {Coverage.ReconstructionFailedCount}，不适用 {Coverage.ReconstructionNotApplicableCount}） · " +
                        $"导出 {Coverage.ExportCount}（raw {Coverage.RawCsvExportCount}/{Coverage.RawSegmentCount}）";
             }
 

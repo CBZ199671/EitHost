@@ -360,6 +360,7 @@ public sealed class CanonicalExperimentReplaySource
         double[]? neuralImaginary = null;
         double? imageQuality = null;
         double? reconstructionImageQuality = null;
+        string? measurementFlag = null;
         double? conditionNumber = null;
         var diagnosticsPath = ResolveArtifactPath(
             run,
@@ -376,9 +377,10 @@ public sealed class CanonicalExperimentReplaySource
         AddArtifactSection(sources, demodPath, BlockArtifactSections.Demod);
         AddArtifactSection(sources, diagnosticsPath, BlockArtifactSections.Diagnostics);
         AddArtifactSection(sources, reconstructionPath, BlockArtifactSections.Reconstruction);
+        var immutable = run.Status is ExperimentCatalog.CompletedStatus or ExperimentCatalog.InterruptedStatus or ExperimentCatalog.FailedStatus;
         foreach (var (path, sections) in sources)
         {
-            using var file = Hdf5FileAccess.OpenReadWithRetry(path);
+            using var file = Hdf5FileAccess.OpenFrameWithRetry(path, immutable);
             var blockRoot = ResolveBlockRoot(file, blockNumber);
             if (useCanonicalReconstruction ||
                 (sections & (BlockArtifactSections.Demod | BlockArtifactSections.Diagnostics)) != 0)
@@ -393,6 +395,7 @@ public sealed class CanonicalExperimentReplaySource
                 fullAmplitude = ReadOptional<double[]>(file, At(blockRoot, "/demod/mean_full_amplitude_256"));
                 fullReal = ReadOptional<double[]>(file, At(blockRoot, "/demod/mean_full_real_256"));
                 fullImaginary = ReadOptional<double[]>(file, At(blockRoot, "/demod/mean_full_imaginary_256"));
+                measurementFlag = ReadOptional<string>(file, At(blockRoot, "/demod/measurement_flag"));
                 qualityWeight = ReadOptional(file, At(blockRoot, "/quality/weight"), qualityWeight);
                 acceptedFrames = ReadOptional(file, At(blockRoot, "/quality/accepted_frames"), acceptedFrames);
                 rejectedFrames = ReadOptional(file, At(blockRoot, "/quality/rejected_frames"), rejectedFrames);
@@ -522,7 +525,7 @@ public sealed class CanonicalExperimentReplaySource
             ReconstructionMeshArtifactPath: reconstructionMetadata?.MeshArtifactPath,
             ImaginaryAdmittivity: imaginaryAdmittivity,
             RawImaginaryAdmittivity: rawImaginaryAdmittivity,
-            NeuralRealContrast: neuralReal, NeuralImaginaryContrast: neuralImaginary);
+            NeuralRealContrast: neuralReal, NeuralImaginaryContrast: neuralImaginary, MeasurementFlag: measurementFlag);
     }
 
     private static string ResolveConductivityDatasetPath(string recordedPath, int blockNumber)

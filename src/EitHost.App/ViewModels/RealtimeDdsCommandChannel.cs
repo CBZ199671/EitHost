@@ -1,3 +1,4 @@
+using System.IO;
 using EitHost.Core.Hardware.Dds;
 
 namespace EitHost.App.ViewModels;
@@ -7,6 +8,27 @@ internal sealed class RealtimeDdsCommandChannel(DdsProtocolClient client)
 {
     private readonly SemaphoreSlim gate = new(1, 1);
     private int closing;
+
+    internal static async Task ConfirmStopAsync(string label, string port, Func<Task> stop,
+        Action<string> diagnostic, CancellationToken cancellationToken = default)
+    {
+        try { await stop().ConfigureAwait(false); }
+        catch (Exception first) when (first is TimeoutException or IOException and not DdsProtocolException &&
+                                      !cancellationToken.IsCancellationRequested)
+        {
+            diagnostic($"{label} {port} 停止激励未收到确认，重试一次。{first.Message}");
+            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            try { await stop().ConfigureAwait(false); }
+            catch (Exception second)
+            {
+                throw new AggregateException($"{label} {port} 关闭输出确认失败。", first, second);
+            }
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw new InvalidOperationException($"{label} {port} 关闭输出确认失败。{error.Message}", error);
+        }
+    }
 
     internal async Task<T> RunAsync<T>(Func<DdsProtocolClient, Task<T>> command, CancellationToken cancellationToken)
     {

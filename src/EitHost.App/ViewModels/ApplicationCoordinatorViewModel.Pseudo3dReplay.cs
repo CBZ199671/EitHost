@@ -19,9 +19,7 @@ public partial class ApplicationCoordinatorViewModel
         await replayController.ReleaseExperimentAsync(runId);
     }
 
-    private void DisposePseudo3dWorkspaces()
-    {
-        pseudo3dVisualization.Dispose();
-        pseudo3dReplay?.Dispose();
-    }
+    private Task DisposePseudo3dWorkspacesAsync() =>
+        Task.WhenAll(pseudo3dVisualization.DisposeAsync().AsTask(),
+            pseudo3dReplay?.DisposeAsync().AsTask() ?? Task.CompletedTask);
 }

@@ -34,13 +34,26 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
 
     internal void RequestStop()
     {
-        if (!RunCoordinator.RequestStop() && !Cancellation.IsCancellationRequested)
+        if (IsStopRequested) return;
+        try
         {
-            Cancellation.Cancel();
+            if (!RunCoordinator.RequestStop() && !IsStopRequested)
+                Cancellation.Cancel();
+        }
+        catch (ObjectDisposedException) when (RunCoordinator.Snapshot.Phase == RealtimeRunPhase.Disposed)
+        {
+            // The UI completed this run after a background stop took its snapshot.
         }
     }
 
     internal RealtimeImagingRunConfig? Config { get; set; }
+    internal (int BlockNumber, Pseudo3dAcquisitionStamp? Stamp)? LastBoundaryEvaluation { get; set; }
+    // Committed by the reconstruction worker, observed by the acquisition
+    // consumer. A new reference epoch starts with its own neutral gate.
+    internal int ConfirmedBoundaryEpoch = -1;
+    internal int DisplayedPendingChangeCount { get; set; }
+    internal Exception? ReportedLoopFailure { get; set; }
+    internal volatile bool InterruptedBySleep;
     internal RealtimeDdsCommandChannel? DdsCommands { get; set; }
 
     internal bool ExperimentCatalogRunStarted { get; set; }
@@ -71,11 +84,96 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
     internal RealtimeRawChannelBuffer? RawPreviewBuffer { get; set; }
     internal Usb2070AcquisitionMetadata? RawRingAcquisitionMetadata { get; set; }
     internal LatestOnlyAsyncWorker<RealtimeVisualizationWorkItem>? VisualizationWorker { get; set; }
+    private readonly object visualizationGate = new();
+    private RealtimeVisualizationWorkItem? trailingImage;
+    private Action<CancellationToken>? trailingRoi;
+    private LatestOnlyAsyncWorker<Action<CancellationToken>>? roiWorker;
+    internal FixedRoiTemporalAnalyzer.RollingWindow? FixedRoiWindow;
+    private bool endingVisuals;
+    internal volatile bool VisualizationClosed;
+
+    internal bool QueueVisualization(RealtimeVisualizationWorkItem item)
+    {
+        lock (visualizationGate)
+        {
+            if (endingVisuals || VisualizationWorker is not { } worker) return false;
+            // Remember just the latest valid result between display slots. A new
+            // image or an explicit neutral presentation supersedes that result.
+            trailingImage = !item.RenderImage && item.Result is not null ? item : null;
+            return (!item.RenderImage && !item.RenderBoundaryFit) || worker.TryPost(item);
+        }
+    }
+
+    internal void QueueRoiPreview(Action<CancellationToken>? render, bool defer, Action<string> diagnostic)
+    {
+        lock (visualizationGate)
+        {
+            if (endingVisuals) return;
+            trailingRoi = defer ? render : null;
+            if (!defer && render is not null) PostRoiUnsafe(render, diagnostic);
+        }
+    }
+
+    private void PostRoiUnsafe(Action<CancellationToken> render, Action<string> diagnostic)
+    {
+        roiWorker ??= new((draw, token) =>
+        {
+            draw(token);
+            return ValueTask.CompletedTask;
+        }, ex => diagnostic($"{SetLabel} ROI preview failed: {ex}"));
+        roiWorker.TryPost(render);
+    }
 
     internal async Task CompleteVisualizationAsync(Action<string> diagnostic)
     {
-        if (VisualizationWorker is not { } worker) return;
-        VisualizationWorker = null;
+        // The last persisted neutral evidence can be what binds the first
+        // geometry. Finish those observations before closing the render queues.
+        lock (PendingNeutralRoiGate)
+        {
+            NeutralIntakeClosed = true;
+            try { FlushRemainingNeutral?.Invoke(); }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                diagnostic($"{SetLabel} final neutral ROI projection failed: {ex.Message}");
+            }
+            finally
+            {
+                FlushRemainingNeutral = null;
+                PendingNeutralRoiSamples.Clear();
+            }
+        }
+
+        LatestOnlyAsyncWorker<RealtimeVisualizationWorkItem>? images;
+        LatestOnlyAsyncWorker<Action<CancellationToken>>? roi;
+        lock (visualizationGate)
+        {
+            endingVisuals = true;
+            images = VisualizationWorker;
+            VisualizationWorker = null;
+            if (trailingImage is { } last)
+                images?.TryPost(last with { RenderImage = true });
+            trailingImage = null;
+            if (trailingRoi is { } final) PostRoiUnsafe(final, diagnostic);
+            trailingRoi = null;
+            roi = roiWorker;
+            roiWorker = null;
+        }
+        // Drain independently within the existing shutdown window.
+        try
+        {
+            await System.Threading.Tasks.Task.WhenAll(
+                DrainVisualizationAsync(images, diagnostic), DrainVisualizationAsync(roi, diagnostic)).ConfigureAwait(false);
+        }
+        finally
+        {
+            VisualizationClosed = true;
+            FixedRoiWindow = null;
+        }
+    }
+
+    private async Task DrainVisualizationAsync<T>(LatestOnlyAsyncWorker<T>? worker, Action<string> diagnostic)
+    {
+        if (worker is null) return;
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try { await worker.CompleteAsync(timeout.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
@@ -100,8 +198,48 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
 
     internal VisualizationRenderer.RealtimeImageRasterCache ImageRasterCache { get; } = new();
     internal volatile RealtimeRoiGeometry? RoiGeometry;
+    internal volatile RealtimeRoiMesh? RoiMesh;
+    internal volatile double[]? NeutralRoiValues;
     internal object PendingNeutralRoiGate { get; } = new();
-    internal List<RealtimeNeutralRoiSample> PendingNeutralRoiSamples { get; } = [];
+    internal Queue<RealtimeNeutralRoiSample> PendingNeutralRoiSamples { get; } = new();
+    internal int PendingNeutralRevision;
+    internal bool NeutralIntakeClosed;
+    internal volatile Action? FlushRemainingNeutral;
+
+    // One solve per layer can run while demodulation observes later blocks.
+    // Hold at most the first gap behind it, without blocking the acquisition loop.
+    private readonly object roiOrderGate = new();
+    private (int Block, int Generation, int Epoch)? pendingRoiSolve;
+    private RealtimeDemodulatedBlock? deferredRoiGap;
+
+    internal void BeginRoiSolve(int blockNumber, int generation, int epoch)
+    {
+        lock (roiOrderGate)
+            pendingRoiSolve = (blockNumber, generation, epoch);
+    }
+
+    internal bool TryDeferRoiGap(RealtimeDemodulatedBlock block, int generation, int epoch)
+    {
+        lock (roiOrderGate)
+        {
+            if (pendingRoiSolve is not { } solve || solve.Generation != generation ||
+                solve.Epoch != epoch || solve.Block >= block.BlockNumber) return false;
+            deferredRoiGap ??= block;
+            return true;
+        }
+    }
+
+    internal RealtimeDemodulatedBlock? EndRoiSolve()
+    {
+        lock (roiOrderGate)
+        {
+            var gap = deferredRoiGap;
+            pendingRoiSolve = null;
+            deferredRoiGap = null;
+            return gap;
+        }
+    }
+
     internal EcdCwrConsecutiveCenteredWindow<RealtimeTemporalCandidate> TemporalWindow { get; } = new();
     internal RealtimeSampleContinuityMonitor SampleContinuity { get; } = new();
     internal int BlocksProcessed;
@@ -110,7 +248,6 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
     internal int ConsecutiveLowQualityBlocks;
     internal int RawPreviewSliceMisses;
     internal int ConsecutivePairingMismatchBlocks;
-    internal int FixedRoiTemporalRebuildPending;
     internal bool PairingMismatchWarningRaised;
     internal bool TimingMismatchWarningRaised;
     internal double[]? PreviousDemodulationReal208 { get; set; }
@@ -125,6 +262,11 @@ internal sealed class RealtimeRunState : ReferenceReconstructionCoordinator
     internal long LastFixedRoiTemporalTicks;
     internal long LastStatusTicks;
     internal long LastContactAnalysisTicks;
+    internal int SaturatedDriveMask;
+    internal TimeDivisionContactContinuity ContactContinuity { get; } = new();
+    internal bool ContactPreviewActive;
+    internal bool MissingMeasurementWeights;
+    internal bool LastDynamicFrameFlagged;
     internal long LastDisplayCompletedTicks;
     internal long DisplayFrameCount;
     internal double RenderEwmaMilliseconds;
@@ -212,6 +354,8 @@ internal sealed record RealtimeImagingRunConfig(
         AcquisitionSettings.EnabledOneBasedChannels.SequenceEqual(Enumerable.Range(1, 16));
     internal bool RequiresBoundaryPhasors => PhysicsComplexPrecision is not null ||
         EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(ReconstructionRoute);
+    internal bool UsesTimeDivisionPhysics => TimeDivisionGroup is not null &&
+        !EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(ReconstructionRoute);
     public Guid? TimeDivisionSessionId => TimeDivisionGroup?.SessionId;
     public string? TimeDivisionProfile => TimeDivisionGroup is null ? null : Pseudo3dAcquisitionProfile.Version;
 

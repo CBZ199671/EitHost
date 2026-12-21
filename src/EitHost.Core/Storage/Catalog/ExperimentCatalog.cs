@@ -1714,7 +1714,10 @@ public sealed partial class ExperimentCatalog
                 acquired_at_utc = excluded.acquired_at_utc,
                 demod_processed_at_utc = excluded.demod_processed_at_utc,
                 demod_status = excluded.demod_status,
-                failure_message = excluded.failure_message,
+                failure_message = CASE
+                    WHEN processing_blocks.reconstruction_status IN ('failed', 'not_applicable') AND excluded.failure_message IS NULL
+                        THEN processing_blocks.failure_message
+                    ELSE excluded.failure_message END,
                 quality_weight = excluded.quality_weight,
                 accepted_frames = excluded.accepted_frames,
                 rejected_frames = excluded.rejected_frames;
@@ -1769,7 +1772,8 @@ public sealed partial class ExperimentCatalog
             SET reconstruction_processed_at_utc = $processed_at_utc,
                 reconstruction_status = $reconstruction_status,
                 failure_message = $failure_message
-            WHERE experiment_run_id = $experiment_run_id AND block_number = $block_number;
+            WHERE experiment_run_id = $experiment_run_id AND block_number = $block_number
+              AND ($reconstruction_status <> 'not_applicable' OR reconstruction_status = 'pending');
             """,
             ("$processed_at_utc", Format(processedAt)),
             ("$reconstruction_status", reconstructionStatus),
@@ -1832,18 +1836,28 @@ public sealed partial class ExperimentCatalog
             reader.GetInt32(10));
     }
 
-    public IReadOnlyList<ProcessingBlockCatalogRecord> ListProcessingBlocks(Guid experimentRunId)
+    public IReadOnlyList<ProcessingBlockCatalogRecord> ListProcessingBlocks(Guid experimentRunId) =>
+        ReadProcessingBlocks(experimentRunId, onlyRoiGaps: false);
+
+    internal IReadOnlyList<ProcessingBlockCatalogRecord> ListLiveRoiGaps(Guid experimentRunId) =>
+        ReadProcessingBlocks(experimentRunId, onlyRoiGaps: true);
+
+    private IReadOnlyList<ProcessingBlockCatalogRecord> ReadProcessingBlocks(
+        Guid experimentRunId, bool onlyRoiGaps)
     {
         using var connection = OpenConnection();
         using var command = connection.CreateCommand();
+        var filter = onlyRoiGaps
+            ? "AND (reconstruction_status = 'failed' OR (reconstruction_status = 'not_applicable' AND failure_message IS NOT NULL))"
+            : string.Empty;
         command.CommandText =
-            """
+            $"""
             SELECT experiment_run_id, block_number, source_start_sample_index,
                    source_end_sample_index, acquired_at_utc, demod_processed_at_utc,
                    demod_status, failure_message, reconstruction_processed_at_utc,
                    reconstruction_status, quality_weight, accepted_frames, rejected_frames
             FROM processing_blocks
-            WHERE experiment_run_id = $experiment_run_id
+            WHERE experiment_run_id = $experiment_run_id {filter}
             ORDER BY source_start_sample_index, block_number;
             """;
         command.Parameters.AddWithValue("$experiment_run_id", experimentRunId.ToString("D"));

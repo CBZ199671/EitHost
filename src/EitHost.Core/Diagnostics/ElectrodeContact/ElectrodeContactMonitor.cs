@@ -516,6 +516,7 @@ public sealed class ElectrodeContactMonitor
             }
 
             return BuildSystemLevelResult(
+                evidenceKinds,
                 candidateScores,
                 systemLevelReason,
                 supplementalEvidence.Summary,
@@ -694,6 +695,14 @@ public sealed class ElectrodeContactMonitor
             directElectrodeAScores);
 
         var weights = BuildMeasurementWeights(states, ewmaScores, evidenceKinds, faultTypes);
+        if (saturationCandidateCount > 0)
+        {
+            // The ADC evidence names a drive pair. Keep the same local exclusion
+            // whether or not the raw contact sentinel is also active.
+            var saturated = evidenceKinds.Select(kind => (kind & ElectrodeEvidenceKind.Saturation) != 0).ToArray();
+            var excluded = ContactImagingPolicy.ExcludeElectrodes(saturated);
+            for (var k = 0; k < weights.Length; k++) weights[k] = Math.Min(weights[k], excluded[k]);
+        }
         var quality = ComputeImageQuality(states, faultTypes, weights);
         return new ElectrodeContactDiagnosticResult(
             states,
@@ -703,7 +712,7 @@ public sealed class ElectrodeContactMonitor
             reasons,
             weights,
             quality,
-            CreateWeightPolicyVersion(),
+            saturationCandidateCount > 0 ? $"{CreateWeightPolicyVersion()}+{ContactImagingPolicy.Version}" : CreateWeightPolicyVersion(),
             CreateSummary(states, faultTypes, quality, physicalFieldGuardApplied),
             SystemLevel: false,
             ReferenceInvalidated: referenceInvalidated,
@@ -2167,6 +2176,7 @@ public sealed class ElectrodeContactMonitor
     }
 
     private ElectrodeContactDiagnosticResult BuildSystemLevelResult(
+        ElectrodeEvidenceKind[] localEvidence,
         IReadOnlyList<double>? candidateScores = null,
         string reason = "system sentinel",
         EcdCwrSupplementalEvidenceSummary? supplementalEvidence = null,
@@ -2181,11 +2191,11 @@ public sealed class ElectrodeContactMonitor
         var faultTypes = Enumerable.Repeat(ElectrodeFaultType.SystemLevel, ElectrodeCount).ToArray();
         var confidence = Enumerable.Repeat(1.0, ElectrodeCount).ToArray();
         var reasons = Enumerable.Repeat(reason, ElectrodeCount).ToArray();
-        var weights = Enumerable.Repeat(0.0, ElectrodeContactBaseline.RetainedObservationCount).ToArray();
+        var weights = ContactImagingPolicy.SystemWeights(states, localEvidence, multiFaultConsensus?.Confirmed);
         var diagnosticScores = candidateScores?.Count == ElectrodeCount
             ? candidateScores.Select(score => double.IsFinite(score) ? Math.Max(0.0, score) : 0.0).ToArray()
             : Enumerable.Repeat(options.SevereZThreshold, ElectrodeCount).ToArray();
-        var evidenceKinds = Enumerable.Repeat(ElectrodeEvidenceKind.SystemSentinel, ElectrodeCount).ToArray();
+        var evidenceKinds = localEvidence.Select(kind => kind | ElectrodeEvidenceKind.SystemSentinel).ToArray();
         return new ElectrodeContactDiagnosticResult(
             states,
             faultTypes,
@@ -2194,8 +2204,8 @@ public sealed class ElectrodeContactMonitor
             reasons,
             weights,
             0.0,
-            options.WeightPolicyVersion,
-            "系统级异常：跳过逐电极判决",
+            $"{CreateWeightPolicyVersion()}+{ContactImagingPolicy.Version}",
+            $"接触整体告警，按当前通道评估 · 未屏蔽 {weights.Count(w => w > 0)}/208 路",
             SystemLevel: true,
             ReferenceInvalidated: false,
             DirectEvidenceAScores: directEvidenceAScores,
@@ -2271,7 +2281,7 @@ public sealed class ElectrodeContactMonitor
 
         var candidateCount = multiFaultConsensus.Candidates.Count(selected => selected);
         var confirmedCount = multiFaultConsensus.Confirmed.Count(selected => selected);
-        var weights = Enumerable.Repeat(0.0, ElectrodeContactBaseline.RetainedObservationCount).ToArray();
+        var weights = ContactImagingPolicy.SystemWeights(states, candidateEvidenceKinds.ToArray(), multiFaultConsensus.Confirmed);
         return new ElectrodeContactDiagnosticResult(
             states,
             faultTypes,
@@ -2280,8 +2290,8 @@ public sealed class ElectrodeContactMonitor
             reasons,
             weights,
             0.0,
-            CreateWeightPolicyVersion(),
-            $"系统级最高警报：{candidateCount}/{ElectrodeCount} 电极严重异常，已确认 {confirmedCount}/{candidateCount}；停止可信重构",
+            $"{CreateWeightPolicyVersion()}+{ContactImagingPolicy.Version}",
+            $"系统级最高警报：{candidateCount}/{ElectrodeCount} 电极严重异常，已确认 {confirmedCount}/{candidateCount} · 未屏蔽 {weights.Count(w => w > 0)}/208 路",
             SystemLevel: true,
             ReferenceInvalidated: referenceInvalidated,
             DirectEvidenceAScores: directEvidenceAScores,

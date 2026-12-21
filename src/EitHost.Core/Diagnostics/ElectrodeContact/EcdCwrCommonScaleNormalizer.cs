@@ -68,25 +68,37 @@ public static class EcdCwrCommonScaleNormalizer
     public static bool TryEstimateRobustPositiveScale(
         IReadOnlyList<double>? reference,
         IReadOnlyList<double>? target,
-        out double scale)
+        out double scale,
+        IReadOnlyList<double>? weights = null,
+        IReadOnlyList<double>? precision = null)
     {
         scale = default;
         return IsValidPair(reference, target) &&
-            TryEstimateRobustPositiveScaleCore(reference!, target!, out scale);
+            (weights is null || weights.Count == reference!.Count) &&
+            (precision is null || precision.Count == reference!.Count) &&
+            TryEstimateRobustPositiveScaleCore(reference!, target!, out scale, weights, precision);
     }
 
     private static bool TryEstimateRobustPositiveScaleCore(
         IReadOnlyList<double> reference,
         IReadOnlyList<double> target,
-        out double scale)
+        out double scale,
+        IReadOnlyList<double>? weights = null,
+        IReadOnlyList<double>? precision = null)
     {
         scale = default;
-        var maximumReferenceMagnitude = reference.Max(Math.Abs);
+        // Missing channels can carry reference placeholders. They must contribute
+        // neither a ratio of one nor an artificial floor for the active channels.
+        bool Included(int index) => (weights is null || weights[index] is > 0 and <= 1) &&
+            (precision is null || precision[index] is > 0 and <= 1);
+        var maximumReferenceMagnitude = 0d;
+        for (var i = 0; i < reference.Count; i++)
+            if (Included(i)) maximumReferenceMagnitude = Math.Max(maximumReferenceMagnitude, Math.Abs(reference[i]));
         var referenceFloor = Math.Max(maximumReferenceMagnitude * 1.0e-6, 1.0e-12);
         var ratios = new List<double>(reference.Count);
         for (var index = 0; index < reference.Count; index++)
         {
-            if (Math.Abs(reference[index]) < referenceFloor)
+            if (!Included(index) || Math.Abs(reference[index]) < referenceFloor)
             {
                 continue;
             }

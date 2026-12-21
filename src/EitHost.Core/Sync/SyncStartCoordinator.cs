@@ -48,6 +48,8 @@ public sealed class SyncStartCoordinator
                 await controller.StartExcitationAsync(cancellationToken).ConfigureAwait(false);
             }
 
+            // A driver can finish its final acknowledgement after Stop All.
+            cancellationToken.ThrowIfCancellationRequested();
             return new SyncStartResult(records.Values.Select(record => record.ToRecord()).ToArray());
         }
         catch (Exception ex)

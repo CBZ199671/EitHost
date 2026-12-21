@@ -10,8 +10,14 @@ public sealed record Pseudo3dKrigingRequest(
     string ParameterEntity,
     double AxialRangeFactor = 1.0,
     double SpatialRangeFactor = 2.5,
-    int NeighborhoodSize = 8,
-    string MetadataJson = "{}");
+    int NeighborhoodSize = Pseudo3dKrigingRequest.DefaultNeighborhoodSize,
+    string MetadataJson = "{}")
+{
+    // Mesh shortest-path distances on four or more sites need not be Euclidean.
+    // A metric on at most three sites embeds in a plane (possibly a line). Adding
+    // the two z coordinates therefore keeps the worker's Matérn covariance valid.
+    public const int DefaultNeighborhoodSize = 3;
+}
 
 public sealed record Pseudo3dKrigingResult(
     double[,] DisplayLayerValues,

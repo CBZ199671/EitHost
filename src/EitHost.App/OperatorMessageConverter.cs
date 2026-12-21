@@ -1,6 +1,8 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Windows.Data;
+using EitHost.App.ViewModels.Workspaces;
+using EitHost.Core.Diagnostics.ElectrodeContact;
 
 namespace EitHost.App;
 
@@ -16,15 +18,21 @@ public sealed class OperatorMessageConverter : IValueConverter
 
 internal static class OperatorMessageText
 {
-    internal static string Format(string? source, string? context = null)
+    internal static string Format(string? source, string? context = null, StatusSeverity? severity = null)
     {
         if (string.IsNullOrWhiteSpace(source)) return string.Empty;
         var text = source.Trim();
         bool Has(params string[] words) => words.Any(word => text.Contains(word, StringComparison.OrdinalIgnoreCase));
         var device = Regex.Match(text, @"^(?:EIT-\d+|\S+ 套)\s*").Value.Trim();
         string Say(string message) => device.Length == 0 ? message : $"{device}：{message}";
-        var failure = StatusSeverityClassifier.Classify(text) == StatusSeverity.Error;
+        var failure = (severity ?? StatusSeverityClassifier.Classify(text)) == StatusSeverity.Error;
 
+        // Frame pairing uses '=' in normal progress messages. Keep the operator-facing
+        // status and failure category, leaving any backend exception in diagnostics.
+        if (context == "Pseudo3d")
+            return text.StartsWith("伪三维：不可用 · ", StringComparison.Ordinal)
+                ? string.Join(" · ", text.Split(" · ", 3).Take(2))
+                : text;
         if (context == "GroupSummary")
             return string.Join(" · ", text.Split('·', StringSplitOptions.TrimEntries).Skip(1).Take(2));
         if (context == "GroupLayer")
@@ -39,11 +47,21 @@ internal static class OperatorMessageText
         {
             var round = Regex.Match(text, @"轮次 (\d+/\d+)").Groups[1].Value;
             var prefix = round.Length > 0 ? $"轮次 {round} · " : "";
+            if (Has("已载入同轮较早的有效存档", "已加载采集时保存的三维结果。"))
+            {
+                // A valid fallback is a loaded frame. Keep the fallback and
+                // any per-layer zero-input notices in the operator view.
+                return Regex.Replace(text, @"^轮次 \d+/\d+ · round \d+ · ", prefix)
+                    .Replace("已加载采集时保存的三维结果。", "已加载三维图像。", StringComparison.Ordinal);
+            }
             if (Has("不可用", "失败")) return prefix + "读取失败，请刷新组回放；仍失败时查看系统日志。";
             if (Has("未保存三维")) return prefix + "本轮没有三维图像，可查看左侧二维图像或选择其他轮次。";
             if (Has("已加载采集时保存")) return prefix + "已加载三维图像。";
         }
 
+        if (Has(RealtimeBlockConsumerController.MissingInputNotice, TimeDivisionContactContinuity.PreviewSummary,
+            "接触已恢复，沿用原参考", "接触异常 ·", "接触不稳定 ·", "接触恢复 ·"))
+            return text;
         if (context == "Contact")
         {
             if (Has("已关闭")) return "接触检查已关闭。";
@@ -71,6 +89,32 @@ internal static class OperatorMessageText
         }
 
         // Explicit operator actions take precedence over generic failure handling.
+        if (Has("关闭输出确认失败", "部分停止确认失败"))
+        {
+            var ports = Regex.Matches(text, @"[^\s()（）：]+ COM\d+ 关闭输出确认失败")
+                .Select(match => match.Value.Split(" 关闭输出", StringSplitOptions.None)[0])
+                .Distinct(StringComparer.OrdinalIgnoreCase);
+            var controllers = string.Join("、", ports);
+            var prefix = controllers.Length == 0 ? "" : controllers + "：";
+            return prefix + "未确认输出关闭。请手动停止激励，检查串口连接后再开始采集。";
+        }
+        if (Has("串口通信失败"))
+        {
+            var port = Regex.Match(text, @"DDS (COM\d+) ").Groups[1].Value;
+            if (Has("无法打开串口") && Has("0x80070002", "0x80070003", "0x8007048F"))
+                return (port.Length > 0 ? port + "：" : "") + "未找到串口。请检查 USB 连接，重新扫描并核对端口绑定。";
+            return (port.Length > 0 ? port + "：" : "") + "串口通信失败。请检查控制器供电和 USB 连接，再核对端口。";
+        }
+        if (Has("串口异常，分时采集已暂停")) return text;
+        if (Regex.Match(text, @"打开 (USB2070 #\d+) 失败") is { Success: true } openFailure)
+            return Say($"{openFailure.Groups[1].Value} 打开失败。请检查采集卡连接和占用情况，重新扫描并核对绑定。");
+        if (Has("配套自检疑似失败"))
+            return Say("参考电极信号与预期不符。采集仍在继续，请核对设备绑定和同频干扰。");
+        if (failure && Has("读取 USB2070") && Has("数据失败"))
+        {
+            var card = Regex.Match(text, @"USB2070 #\d+").Value;
+            return Say($"{card} 读取中断。请检查采集卡连接，确认电脑未进入睡眠后重新采集。");
+        }
         if (Has("数据目录尚未准备完成")) return "数据目录尚未准备完成，请稍候再操作。";
         if (Has("后端路线") && Has("请先选择", "尚未选择", "未选择")) return "尚未选择成像服务。请在“设备设置”中完成成像配置，再开始采集。";
         if (Has("不能为负数")) return text.Split('；', '\n')[0] + "。请输入非负数。";
@@ -117,7 +161,22 @@ internal static class OperatorMessageText
         }
         if (context == "Reference" || Has("参考", "重锁"))
         {
-            if (Has("统一确认", "同步参考已准备")) return "各设备的新参考已准备。请点击“统一确认”。";
+            var switched = Regex.Match(text, @"^多集合同步切换 (\d+)/(\d+)");
+            if (switched.Success)
+            {
+                if (switched.Groups[1].Value != switched.Groups[2].Value)
+                    return $"共同参考已切换 {switched.Groups[1].Value}/{switched.Groups[2].Value}，请等待其余设备。";
+                return Has("末段拟合")
+                    ? "共同参考已启用。参考期间有漂移，已按窗口末端估计。若空场仍有变化，请待背景稳定后重新同步。"
+                    : "共同参考已启用，可以观察图像和曲线。";
+            }
+            if (Has("已统一确认", "多集合同步已确认"))
+                return "已统一确认，正在等待各设备切换参考。";
+            if (Has("多集合同步待确认") && Has("参考窗口漂移"))
+                return "检测到参考窗口漂移。请保持背景不变，点击“统一确认”。若背景仍在变化，请取消后重新准备。";
+            if (Has("多集合同步待确认", "统一确认", "同步参考已准备")) return "各设备的新参考已准备。请点击“统一确认”。";
+            if (Has("已确认切换", "原子切换") && !Has("下一有效"))
+                return Say("参考已启用，可以观察图像和曲线。");
             if (Has("新参考已准备", "新参考已就绪")) return "新参考已准备。请点击“确认切换”。";
             if (Has("自动参考就绪")) return "参考数据已备齐，可以点击下方按钮建立参考。";
             if (Has("重锁新参考就绪")) return "新参考数据已备齐，可以点击下方按钮准备切换。";

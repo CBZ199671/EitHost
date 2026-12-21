@@ -11,6 +11,15 @@ namespace EitHost.App;
 
 public partial class MainWindow : Window
 {
+    private void BackendGuide_Click(object sender, RoutedEventArgs e)
+    {
+        var select = viewModel.BrowseRealtimeBackendPathCommand;
+        var guide = new BackendGuideWindow(viewModel.RealtimeBackendDisplayPath,
+            select.CanExecute(null)) { Owner = this };
+        if (guide.ShowDialog() == true && select.CanExecute(null))
+            select.Execute(null);
+    }
+
     private void BucketPhase_Click(object sender, RoutedEventArgs e) => viewModel.OpenBucketPhase(this);
 
     private void NeuralAdaptation_Click(object sender, RoutedEventArgs e)
@@ -158,6 +167,12 @@ public partial class MainWindow : Window
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
         const int WmGetMinMaxInfo = 0x0024;
+        const int WmPowerBroadcast = 0x0218;
+        const int PbtApmSuspend = 4;
+        if (msg == WmPowerBroadcast && wParam == PbtApmSuspend)
+        {
+            viewModel.OnSystemSuspending();
+        }
         if (msg == WmGetMinMaxInfo)
         {
             var monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest);
@@ -210,6 +225,11 @@ public partial class MainWindow : Window
         }
 
         e.Cancel = true;
+        if (!shutdownStarted && viewModel.HasPendingCaptureRecovery &&
+            MessageBox.Show(this,
+                UiLanguageContext.Localize("自动保存失败，仍有采集数据只保留在内存中。建议取消退出，检查磁盘后点击“保存全部”。要放弃这些数据并退出吗？"),
+                "EitHost", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            return;
         BeginShutdown();
         await Task.CompletedTask.ConfigureAwait(true);
     }

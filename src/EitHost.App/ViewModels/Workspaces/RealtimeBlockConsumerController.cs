@@ -27,10 +27,12 @@ internal sealed record RealtimeBlockPresentationCallbacks(
     Action<string, RealtimeSignalPreviewSource, string> PublishSignalPreview,
     Action ReferenceCommandsChanged,
     Func<RealtimeImagingRunConfig, RealtimeRunState, string> CreateReferenceModeStatus,
-    Func<string, RealtimeRunState, string> ComposeSummary);
+    Func<string, RealtimeRunState, string> ComposeSummary,
+    Action<RealtimeRunState, RealtimeDemodulatedBlock>? MarkMeasurementGap = null);
 
 internal sealed class RealtimeBlockConsumerController
 {
+    internal const string MissingInputNotice = "无有效测量，图像和曲线暂停更新。采集仍在继续，请检查激励和电极接触。";
     private const double RealtimeProvisionalReferenceImageQualityCap = 0.55;
     private static readonly TimeSpan DemodPreviewInterval = TimeSpan.FromMilliseconds(125);
     private static readonly TimeSpan StatusInterval = TimeSpan.FromMilliseconds(250);
@@ -94,8 +96,19 @@ internal sealed class RealtimeBlockConsumerController
     {
         var neuralRoute = NeuralRoutes.IsNeural(config.ReconstructionRoute);
         var readToken = config.PersistAllDemodulatedBlocks ? CancellationToken.None : cancellationToken;
-        await foreach (var block in blocks.WithCancellation(readToken).ConfigureAwait(false))
+        RealtimeDemodulatedBlock? gapForReplay = null;
+        var previousGapEpoch = -1;
+        void MarkGap(RealtimeDemodulatedBlock rejected)
         {
+            gapForReplay = rejected.MeasurementFlag == ContactImagingPolicy.GlobalSpike
+                ? rejected : rejected with { MeasurementFlag = ContactImagingPolicy.Missing };
+            presentation.MarkMeasurementGap?.Invoke(state, gapForReplay);
+        }
+        Action<RealtimeDemodulatedBlock> markGap = MarkGap;
+        await foreach (var acquiredBlock in blocks.WithCancellation(readToken).ConfigureAwait(false))
+        {
+            gapForReplay = null;
+            var block = acquiredBlock;
             state.BlocksProcessed++;
             RealtimeFrameDiagnosticPackage? diagnosticPackage = null;
             try
@@ -104,6 +117,8 @@ internal sealed class RealtimeBlockConsumerController
                 temporalAnalysis.ApplyPendingDiscontinuities(config, state);
                 if (!timingGate.AllowsProcessing(config, state, block))
                 {
+                    block = block with { MeasurementFlag = ContactImagingPolicy.Missing };
+                    MarkGap(block);
                     continue;
                 }
                 var recoveredFromLowQuality = block.IsHighQuality && state.ConsecutiveLowQualityBlocks > 0;
@@ -125,9 +140,22 @@ internal sealed class RealtimeBlockConsumerController
                 }
 
                 var contactResult = contactDiagnostics.UpdateDiagnostics(config, state, block);
-                referenceLifecycle.ResetIncompatibleStartupReference(config, state, contactResult);
+                var startupForFrame = referenceLifecycle.ResolveStartupReferenceForFrame(config, state, contactResult);
+                var baselineIntegrity = RealtimeReferenceLifecycleController.AnalyzeBaseline(state, block);
+                var unavailable = config.EnableOutlierDetection && contactResult is null;
+                var contactFlag = ContactImagingPolicy.Flag(contactResult);
+                var flag = ContactImagingPolicy.Flag(contactResult, startupForFrame)
+                    ?? (!block.IsHighQuality ? ContactImagingPolicy.Partial :
+                        baselineIntegrity?.DemodStateChanged == true ? ContactImagingPolicy.DemodChanged :
+                        unavailable ? ContactImagingPolicy.DiagnosticUnavailable : null);
+                if (block.IsHighQuality && !HasUsableMeasurement(config, block, block.MeanAmplitude208, null))
+                    flag = ContactImagingPolicy.Missing;
+                if (flag is not null) block = block with { MeasurementFlag = flag };
                 var preReferenceContactClean = IsPreReferenceContactCleanForReference(contactResult);
-                CalibrationObserver?.Invoke(config, state, block, block.IsHighQuality && preReferenceContactClean);
+                var qualifiedForReference = block.IsHighQuality && preReferenceContactClean &&
+                    contactFlag is null && !unavailable && flag != ContactImagingPolicy.Missing &&
+                    block.TimeDivision is not { Qualified: false };
+                CalibrationObserver?.Invoke(config, state, block, qualifiedForReference);
                 var continueProvisionalTarget = ShouldContinueProvisionalTargetReconstruction(
                     state.ReferenceIsProvisional,
                     preReferenceContactClean,
@@ -151,7 +179,7 @@ internal sealed class RealtimeBlockConsumerController
                     RealtimeReferenceLifecycleController.ResetStartupProgress(state);
                 }
 
-                if (block.IsHighQuality && preReferenceContactClean)
+                if (qualifiedForReference)
                 {
                     // V380/V383: candidate history continues while the old formal
                     // epoch keeps reconstructing, so relock preparation never pauses ROI.
@@ -173,7 +201,7 @@ internal sealed class RealtimeBlockConsumerController
                     if (state.ReferenceVoltage208 is not null &&
                         !state.ReferenceIsProvisional &&
                         state.StartupDegradedReference is null &&
-                        state.ExportableContactCalibration is null)
+                        state.ExportableContactCalibration is null && qualifiedForReference)
                     {
                         contactCalibration.UpdateAccumulator(config, state, block, contactResult);
                     }
@@ -190,8 +218,7 @@ internal sealed class RealtimeBlockConsumerController
                     dataQuality: CreateRealtimeDataQualityStatus(block, contactResult),
                     referenceMode: presentation.CreateReferenceModeStatus(config, state));
 
-                if (block.IsHighQuality
-                    && preReferenceContactClean
+                if (qualifiedForReference
                     && referenceLifecycle.CommitPreparedSwitch(config, state, block))
                 {
                     // The boundary block was diagnosed using the old reference. Do not
@@ -207,12 +234,13 @@ internal sealed class RealtimeBlockConsumerController
                     presentation.PublishStatus($"{config.SetLabel} 解调已自动恢复：采集持续运行，无需重启。");
                 }
 
+                contactResult = contactDiagnostics.ResolveImagingContact(config, state, block, contactResult);
                 var compensatedContactResult = config.EnableOutlierCompensation && !state.ReferenceIsProvisional
                     ? contactResult
                     : null;
-                var activeContactWeights = state.StartupDegradedReference?.MeasurementWeight208 ??
+                var activeContactWeights = startupForFrame?.MeasurementWeight208 ??
                     compensatedContactResult?.MeasurementWeight208;
-                var activeWeightPolicy = state.StartupDegradedReference?.WeightPolicyVersion ??
+                var activeWeightPolicy = startupForFrame?.WeightPolicyVersion ??
                     compensatedContactResult?.WeightPolicyVersion;
                 EcdCwrDegradedDemodulationSelection? degradedSelection = null;
                 if (!block.IsHighQuality &&
@@ -223,10 +251,16 @@ internal sealed class RealtimeBlockConsumerController
                     degradedSelection = degradedSelector.Select(
                         block,
                         degradedReference,
-                        activeContactWeights);
+                        state.BoundaryNoiseModel?.PrecisionWeight208 is { } precision
+                            ? activeContactWeights is null ? precision : CombineMeasurementWeights(activeContactWeights, precision)
+                            : activeContactWeights, requirePhase: config.RequiresBoundaryPhasors);
                 }
 
-                var baselineIntegrity = RealtimeReferenceLifecycleController.AnalyzeBaseline(state, block);
+                if (!neuralRoute && block.IsHighQuality && state.ReferenceVoltage208 is not null &&
+                    !HasUsableMeasurement(config, block, block.MeanAmplitude208, activeContactWeights,
+                        state.BoundaryNoiseModel?.PrecisionWeight208))
+                    block = block with { MeasurementFlag = ContactImagingPolicy.Missing };
+
                 if (baselineIntegrity is not null &&
                     (block.BlockNumber % 5 == 0 ||
                      !string.Equals(
@@ -255,7 +289,8 @@ internal sealed class RealtimeBlockConsumerController
                         baselineIntegrity,
                         RealtimeContactDiagnosticSerializer.SerializeCandidateDiagnosticWithAdaptiveTrace(contactResult, state),
                         RealtimeReferenceLifecycleController.CreateReferenceStatus(state),
-                        values => RealtimeReferenceLifecycleController.TryEstimateCommonScale(state, values));
+                        values => RealtimeReferenceLifecycleController.TryEstimateCommonScale(state, values,
+                            degradedSelection?.MeasurementWeight208 ?? activeContactWeights));
 
                 }
 
@@ -279,7 +314,7 @@ internal sealed class RealtimeBlockConsumerController
                 }
 
                 if (block.UniformIntegrationStable &&
-                    state.ReferenceVoltage208 is null &&
+                    state.ReferenceVoltage208 is null && block.MeasurementFlag != ContactImagingPolicy.Missing &&
                     !preReferenceContactClean)
                 {
                     var startupFaultReference = referenceLifecycle.TryLockStartupDegradedReference(
@@ -309,6 +344,7 @@ internal sealed class RealtimeBlockConsumerController
 
                 if (!block.IsHighQuality)
                 {
+                    state.BoundaryChangeGate?.Reset();
                     RealtimeTemporalAnalysisController.ResetWindow(state);
                     if (ShouldUpdateRealtimeStatus(state))
                     {
@@ -336,6 +372,7 @@ internal sealed class RealtimeBlockConsumerController
                         block,
                         degradedSelection,
                         contactResult,
+                        markGap,
                         cancellationToken);
                     continue;
                 }
@@ -378,7 +415,7 @@ internal sealed class RealtimeBlockConsumerController
                     }
 
                     EcdCwrRobustReference? lockedReference = null;
-                    var referenceAction = preReferenceContactClean
+                    var referenceAction = qualifiedForReference
                         ? referenceLifecycle.TryLockReference(
                             config,
                             state,
@@ -444,12 +481,14 @@ internal sealed class RealtimeBlockConsumerController
                 // Run after reference maintenance so automatic/manual reference locks
                 // remain available while complex reconstruction waits for eligible input.
                 if (reconstruction.TryDeferComplexReconstruction(config, state,
-                        diagnosticOnly: state.StartupDegradedReference is not null))
+                        diagnosticOnly: false))
                     continue;
 
                 // A backend circuit breaker pauses only inverse reconstruction. Clean
                 // acquisition data must still advance reference stationarity and honor
                 // a queued manual/formal reference lock so the operator can recover.
+                if (state.ReconstructionSuspended && block.MeasurementFlag != ContactImagingPolicy.Missing)
+                    TryResumeReconstruction(config, state, cancellationToken);
                 if (state.ReconstructionSuspended)
                 {
                     RealtimeTemporalAnalysisController.ResetWindow(state);
@@ -463,14 +502,43 @@ internal sealed class RealtimeBlockConsumerController
                     continue;
                 }
 
-                var reconstructionTarget = NormalizeRealtimeTargetIfEnabled(state, target);
+                // A zero mask means there is no usable inverse input. Do not let
+                // the solver or the neutral ROI path present it as conductivity 1.
+                var reconstructionTarget = block.MeasurementFlag == ContactImagingPolicy.Missing
+                    ? null : NormalizeRealtimeTargetIfEnabled(state, target, activeContactWeights);
+                if (reconstructionTarget is null)
+                {
+                    block = block with { MeasurementFlag = ContactImagingPolicy.Missing };
+                    RealtimeTemporalAnalysisController.ResetWindow(state);
+                    state.BoundaryChangeGate?.Reset();
+                    state.SkippedReconstructionBlocks++;
+                    if (!state.MissingMeasurementWeights)
+                    {
+                        MarkMissingMeasurement(state, block, markGap);
+                        presentation.Diagnostic($"{config.SetLabel} no usable measurement weights block={block.BlockNumber} epoch={state.ReferenceEpoch}");
+                        presentation.QueueLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} {MissingInputNotice}");
+                        presentation.PublishStatus($"{config.SetLabel} {MissingInputNotice}");
+                    }
+                    preview.PublishContactSummary(config.SetLabel, MissingInputNotice);
+                    presentation.PublishReconstructionActivity(config.SetLabel,
+                        $"重构状态：无有效测量 · block {block.BlockNumber} · 采集继续，有效后自动恢复");
+                    continue;
+                }
+                if (state.MissingMeasurementWeights)
+                {
+                    state.MissingMeasurementWeights = false;
+                    preview.PublishContactSummary(config.SetLabel, contactResult?.Summary ?? "接触状态等待更新。");
+                    presentation.Diagnostic($"{config.SetLabel} measurement weights recovered block={block.BlockNumber}");
+                }
+
                 var temporalSelection = temporalAnalysis.CreateSelection(
                     config,
                     state,
                     block,
                     reconstructionTarget,
                     contactResult,
-                    templateDisplayPackage);
+                    templateDisplayPackage,
+                    startupForFrame);
                 if (temporalSelection is null)
                 {
                     if (ShouldUpdateRealtimeStatus(state))
@@ -501,13 +569,26 @@ internal sealed class RealtimeBlockConsumerController
                 }
 
                 EcdCwrBoundaryChangeDecision? boundaryChangeDecision = null;
-                // An amplitude-only no-change gate cannot reject complex phase changes.
-                if (!EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute) &&
+                if (!neuralRoute &&
                     state.BoundaryNoiseModel is { } boundaryNoiseModel &&
                     state.BoundaryChangeGate is { } boundaryChangeGate)
                 {
-                    if (config.PhysicsComplexPrecision is null)
-                        boundaryChangeDecision = boundaryChangeGate.Evaluate(temporalSelection.Target);
+                    // A contact alarm cannot certify a no-change frame. Let the
+                    // measured center go to the solver, never publish a synthetic 1.
+                    if (temporalSelection.Block.MeasurementFlag is null)
+                        boundaryChangeDecision = EvaluateBoundaryChange(
+                            config, state, temporalSelection.Block, temporalSelection.Target, boundaryChangeGate);
+                    else
+                    {
+                        boundaryChangeGate.Reset();
+                        state.LastBoundaryEvaluation = null;
+                    }
+                    if (config.UsesTimeDivisionPhysics && boundaryChangeDecision is { } change &&
+                        (temporalSelection.Block.BlockNumber <= state.ReferenceBlockNumber + 3 ||
+                         temporalSelection.Block.BlockNumber % 100 == 0))
+                        presentation.Diagnostic(
+                            $"{config.SetLabel} TDM boundary epoch={state.ReferenceEpoch} block={temporalSelection.Block.BlockNumber} " +
+                            $"action={change.Action} component={change.Component} score={change.GlobalScore:G6} threshold={change.Threshold:G6} excursions={change.ExcursionCount}");
                     temporalSelection = temporalSelection with
                     {
                         MeasurementWeights = CombineMeasurementWeights(
@@ -519,13 +600,27 @@ internal sealed class RealtimeBlockConsumerController
 
                 if (temporalSelection.TemporalResult?.IsGlobalIsolatedSpike == true)
                 {
+                    state.BoundaryChangeGate?.Reset();
                     state.SkippedReconstructionBlocks++;
+                    MarkGap(temporalSelection.Block with { MeasurementFlag = ContactImagingPolicy.GlobalSpike });
                     var isolatedCount = temporalSelection.TemporalResult.IsolatedChannelCount;
                     presentation.PublishReconstructionActivity(
                         config.SetLabel,
                         $"时序去毛刺：block {temporalSelection.Block.BlockNumber} 为孤立全局尖峰（{isolatedCount}/208），保持上一幅图。");
                     presentation.Diagnostic(
                         $"{config.SetLabel} temporal global spike block={temporalSelection.Block.BlockNumber} isolated={isolatedCount}/208");
+                    continue;
+                }
+
+                if (!neuralRoute && !HasUsableMeasurement(config, temporalSelection.Block,
+                    temporalSelection.Target, temporalSelection.MeasurementWeights))
+                {
+                    state.SkippedReconstructionBlocks++;
+                    state.BoundaryChangeGate?.Reset();
+                    state.DynamicKalmanResetPending = true;
+                    MarkGap(temporalSelection.Block);
+                    presentation.PublishReconstructionActivity(config.SetLabel,
+                        $"重构状态：时序筛选后无有效测量 · block {temporalSelection.Block.BlockNumber} · 采集继续");
                     continue;
                 }
 
@@ -614,14 +709,16 @@ internal sealed class RealtimeBlockConsumerController
                             temporalSelection.TemplateDisplayPackage,
                             boundaryChangeDecision,
                             degradedDemodulation,
-                            imageQualityCap: provisionalPreview
+                            // A fit to the measured voltages cannot clear a contact
+                            // alarm. Use the centered frame's evidence, not the newest slot.
+                            imageQualityCap: provisionalPreview || (selectedBlock.MeasurementFlag is not null && startupDegradedReference is null)
                                 ? RealtimeProvisionalReferenceImageQualityCap
                                 : startupDegradedReference?.ImageQualityCap,
                             degradedStatus: provisionalPreview
                                 ? "快速预览参考：正式稳定性仍在后台验证"
                                 : startupDegradedReference is null
                                     ? null
-                                    : $"故障启动加权重构：屏蔽电极 [{string.Join(',', startupDegradedReference.FaultElectrodes)}]",
+                                    : ContactImagingPolicy.Describe(selectedBlock.MeasurementFlag),
                             publishRoiMeasurement: !provisionalPreview,
                             cancellationToken: cancellationToken),
                         out var scheduledReconstruction))
@@ -641,8 +738,39 @@ internal sealed class RealtimeBlockConsumerController
                 // Freeze both stages at their producer; the writer never stitches mutable work together.
                 await derivedPersistence.PersistDemodulatedBlockAsync(
                     config, state, block, diagnosticPackage).ConfigureAwait(false);
+                if (gapForReplay is not null && previousGapEpoch != state.ReferenceEpoch)
+                    await derivedPersistence.QueueMeasurementGapAsync(config, state, gapForReplay).ConfigureAwait(false);
+                previousGapEpoch = gapForReplay is null ? -1 : state.ReferenceEpoch;
             }
         }
+    }
+
+    private void TryResumeReconstruction(
+        RealtimeImagingRunConfig config, RealtimeRunState state, CancellationToken cancellationToken)
+    {
+        if (state.IsStopRequested || cancellationToken.IsCancellationRequested ||
+            !state.TryResumeAfterTransientFailure(Environment.TickCount64)) return;
+        RealtimeTemporalAnalysisController.ResetWindow(state);
+        state.BoundaryChangeGate?.Reset();
+        state.LastBoundaryEvaluation = null;
+        presentation.QueueLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} 使用新采样自动重试重构，沿用参考 e{state.ReferenceEpoch}。");
+    }
+
+    private static bool HasUsableMeasurement(RealtimeImagingRunConfig config, RealtimeDemodulatedBlock block,
+        IReadOnlyList<double> target, IReadOnlyList<double>? weights, IReadOnlyList<double>? precision = null) =>
+        ContactImagingPolicy.HasUsableSignal(target, weights, precision,
+            config.RequiresBoundaryPhasors ? block.MeanReal208 : null,
+            config.RequiresBoundaryPhasors ? block.MeanImaginary208 : null,
+            requireCoverage: ContactImagingPolicy.RequiresCoverage(block.MeasurementFlag));
+
+    private static void MarkMissingMeasurement(RealtimeRunState state, RealtimeDemodulatedBlock block,
+        Action<RealtimeDemodulatedBlock> markGap)
+    {
+        if (state.ReferenceVoltage208 is null || state.MissingMeasurementWeights) return;
+        state.MissingMeasurementWeights = true;
+        state.AdvanceDynamicKalmanGeneration();
+        state.BoundaryNoChangeActive = false;
+        markGap(block);
     }
 
     private void TryScheduleDegradedRealtimeReconstruction(
@@ -651,17 +779,19 @@ internal sealed class RealtimeBlockConsumerController
         RealtimeDemodulatedBlock block,
         EcdCwrDegradedDemodulationSelection? selection,
         ElectrodeContactDiagnosticResult? contactResult,
+        Action<RealtimeDemodulatedBlock> markGap,
         CancellationToken cancellationToken)
     {
-        if (reconstruction.TryDeferComplexReconstruction(config, state, diagnosticOnly: true))
-            return;
-
-        if (selection is null || !selection.CanReconstruct)
+        if (selection is null || !selection.CanReconstruct ||
+            block.TimeDivision is { Qualified: false } || NeuralRoutes.IsNeural(config.ReconstructionRoute) ||
+            !ContactImagingPolicy.HasUsableSignal(selection.TargetVoltage208, selection.MeasurementWeight208))
         {
+            MarkMissingMeasurement(state, block, markGap);
             state.SkippedReconstructionBlocks++;
             return;
         }
 
+        if (state.ReconstructionSuspended) TryResumeReconstruction(config, state, cancellationToken);
         if (state.ReconstructionSuspended ||
             state.ReferenceVoltage208 is not { Length: RealtimeReconstructionRequest.BoundaryVoltageCount } reference)
         {
@@ -675,7 +805,35 @@ internal sealed class RealtimeBlockConsumerController
             return;
         }
 
-        var normalizedTarget = NormalizeRealtimeTargetIfEnabled(state, selection.TargetVoltage208);
+        var normalizedTarget = NormalizeRealtimeTargetIfEnabled(state, selection.TargetVoltage208,
+            selection.MeasurementWeight208);
+        if (normalizedTarget is null)
+        {
+            MarkMissingMeasurement(state, block, markGap);
+            state.SkippedReconstructionBlocks++;
+            return;
+        }
+
+        BoundaryVoltagePhasors? partialPhasors = null;
+        if (config.RequiresBoundaryPhasors)
+        {
+            try
+            {
+                partialPhasors = BoundaryVoltagePhasors.FromTrustedPartial(
+                    block.TrustedPartialAverage, selection, state.ReferenceReal208, state.ReferenceImaginary208,
+                    normalizedTarget, config.PhaseCalibration);
+            }
+            catch (ArgumentException ex)
+            {
+                if (ShouldUpdateRealtimeStatus(state))
+                    presentation.Diagnostic($"{config.SetLabel} partial phase unavailable block={block.BlockNumber}: {ex.Message}");
+            }
+            if (partialPhasors is null) MarkMissingMeasurement(state, block, markGap);
+            if (reconstruction.TryDeferComplexReconstruction(config, state, diagnosticOnly: partialPhasors is null))
+                return;
+        }
+
+        state.MissingMeasurementWeights = false;
         var weightPolicyVersion = state.ReferenceUsesCommonScaleNormalization
             ? $"{selection.WeightPolicyVersion}+{EcdCwrCommonScaleNormalizer.PolicyVersion}"
             : selection.WeightPolicyVersion;
@@ -698,10 +856,11 @@ internal sealed class RealtimeBlockConsumerController
                     templateDisplayPackage: null,
                     boundaryChangeDecision: null,
                     degradedDemodulation: true,
-                    imageQualityCap: selection.ImageQualityCap,
+                    imageQualityCap: Math.Min(selection.ImageQualityCap, RealtimeProvisionalReferenceImageQualityCap),
                     degradedStatus: selection.Status,
                     publishRoiMeasurement: !state.ReferenceIsProvisional,
-                    cancellationToken: cancellationToken),
+                    cancellationToken: cancellationToken,
+                    partialPhasors: partialPhasors),
                 out var scheduledReconstruction))
         {
             state.SkippedReconstructionBlocks++;
@@ -722,20 +881,64 @@ internal sealed class RealtimeBlockConsumerController
         bool blockIsHighQuality) =>
         referenceIsProvisional && !preReferenceContactClean && blockIsHighQuality;
 
-    private static double[] NormalizeRealtimeTargetIfEnabled(
+    internal static EcdCwrBoundaryChangeDecision? EvaluateBoundaryChange(
+        RealtimeImagingRunConfig config, RealtimeRunState state, RealtimeDemodulatedBlock block,
+        double[] target, EcdCwrBoundaryChangeGate gate)
+    {
+        // Count actual consecutive observations, even when a centered window
+        // or a skipped block meant that the gate was not called for a while.
+        var previous = state.LastBoundaryEvaluation;
+        state.LastBoundaryEvaluation = null;
+        if (previous is not { } last || last.BlockNumber != block.BlockNumber - 1 ||
+            ((last.Stamp is not null || block.TimeDivision is not null) &&
+             !Pseudo3dTimeDivisionContract.AreConsecutiveAcquisitions(last.Stamp, block.TimeDivision)))
+            gate.Reset();
+        EcdCwrBoundaryChangeDecision decision;
+        if (config.PhysicsComplexPrecision is null)
+        {
+            decision = gate.Evaluate(target);
+        }
+        // Never substitute an amplitude-only decision for missing phase evidence.
+        else if (!gate.SupportsComplex || state.ReferenceReal208 is null || state.ReferenceImaginary208 is null)
+        {
+            gate.Reset();
+            return null;
+        }
+        else
+        {
+            // Reference noise is learned before phase calibration. Use the same
+            // centered block, temporal repairs and normalization as the solver.
+            var measured = BoundaryVoltagePhasors.ForPhysics(state.ReferenceReal208, state.ReferenceImaginary208,
+                block.MeanReal208, block.MeanImaginary208, block.MeanAmplitude208, target);
+            decision = gate.EvaluateComplex(target, measured.TargetReal, measured.TargetImaginary);
+        }
+        state.LastBoundaryEvaluation = (block.BlockNumber, block.TimeDivision);
+        if (config.UsesTimeDivisionPhysics && block.TimeDivision is { Qualified: true } &&
+            state.ReferenceEpoch > 0 && Volatile.Read(ref state.ConfirmedBoundaryEpoch) == state.ReferenceEpoch &&
+            decision.Action != EcdCwrBoundaryChangeAction.Change)
+            return decision with { IsMeasuredContinuation = true };
+        return decision;
+    }
+
+    private static double[]? NormalizeRealtimeTargetIfEnabled(
         RealtimeRunState state,
-        IReadOnlyList<double> target)
+        IReadOnlyList<double> target,
+        IReadOnlyList<double>? weights)
     {
         if (!state.ReferenceUsesCommonScaleNormalization ||
-            state.ReferenceVoltage208 is not { Length: RealtimeReconstructionRequest.BoundaryVoltageCount } reference)
+            state.ReferenceVoltage208 is not { Length: RealtimeReconstructionRequest.BoundaryVoltageCount })
         {
             state.LatestCommonScaleNormalizationFactor = null;
             return target.ToArray();
         }
 
-        var normalized = EcdCwrCommonScaleNormalizer.NormalizeVector(reference, target);
-        state.LatestCommonScaleNormalizationFactor = normalized.CommonScale;
-        return normalized.Values;
+        state.LatestCommonScaleNormalizationFactor = null;
+        if (RealtimeReferenceLifecycleController.TryEstimateCommonScale(state, target, weights) is not { } scale)
+            return null;
+        var normalized = target.Select(value => value / scale).ToArray();
+        if (normalized.Any(value => !double.IsFinite(value))) return null;
+        state.LatestCommonScaleNormalizationFactor = scale;
+        return normalized;
     }
 
     private static double[] CombineMeasurementWeights(
@@ -793,6 +996,8 @@ internal sealed class RealtimeBlockConsumerController
             return $"数据质量：受限 · strict {block.AcceptedFrameCount} · rejects {block.RejectedFrameCount}";
         }
 
+        if (block.MeasurementFlag is not null)
+            return $"数据质量：受限 · {ContactImagingPolicy.Describe(block.MeasurementFlag)} · 已标记";
         var contact = contactResult is null
             ? "接触未评估"
             : contactResult.States.All(state => state == ElectrodeContactState.Green)

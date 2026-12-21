@@ -68,7 +68,11 @@ public sealed record EcdCwrReferenceWindow(
     int GapCount,
     int SaturationCount,
     string ContactEvidence,
-    bool UsesPersistedCandidates);
+    bool UsesPersistedCandidates)
+{
+    public EcdCwrReferenceWindow WithReferenceTime(EcdCwrRobustReference reference) =>
+        reference.UsesWindowEnd ? this with { EffectiveReferenceAt = EndedAt } : this;
+}
 
 /// <summary>
 /// Bounded in-memory candidate history with optional persisted candidates supplied
@@ -264,6 +268,40 @@ public sealed class EcdCwrReferenceCandidateHistory
         }
 
         return CreateWindow(selected, memoryIds);
+    }
+
+    // Called with both histories frozen. A click can land between slots, or
+    // while one consumer is still adding the three frames of a single round.
+    public static (EcdCwrReferenceWindow First, EcdCwrReferenceWindow Second)? BuildTimeDivisionWindows(
+        EcdCwrReferenceCandidateHistory first, EcdCwrReferenceCandidateHistory second,
+        DateTimeOffset cutoff, int requiredFrameCount, int framesPerRound)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(requiredFrameCount);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(framesPerRound);
+        var a = CompleteRounds(first);
+        var b = CompleteRounds(second);
+        if (a.Count == 0 || b.Count == 0) return null;
+        var lastA = a.Keys.Max();
+        var lastB = b.Keys.Max();
+        if (Math.Abs(lastA - lastB) > 1) return null;
+        var last = Math.Min(lastA, lastB);
+        var start = last;
+        while (a.ContainsKey(start) && b.ContainsKey(start)) start--;
+        if ((last - start) * framesPerRound < requiredFrameCount) return null;
+        return (Window(a), Window(b));
+
+        Dictionary<int, EcdCwrReferenceCandidate[]> CompleteRounds(EcdCwrReferenceCandidateHistory history) =>
+            history.memory.Where(item => item.CapturedAt <= cutoff)
+                .TakeLast(history.CountLatestContiguousCandidates(cutoff))
+                .GroupBy(item => item.BlockNumber)
+                .Where(round => round.Count() == framesPerRound)
+                .ToDictionary(round => round.Key, round => round.ToArray());
+
+        EcdCwrReferenceWindow Window(Dictionary<int, EcdCwrReferenceCandidate[]> rounds)
+        {
+            var candidates = Enumerable.Range(start + 1, last - start).SelectMany(round => rounds[round]).ToArray();
+            return CreateWindow(candidates, candidates.Select(item => item.SourceId).ToHashSet(StringComparer.Ordinal));
+        }
     }
 
     public IReadOnlyList<EcdCwrReferenceWindow> BuildRepresentativeWindows(

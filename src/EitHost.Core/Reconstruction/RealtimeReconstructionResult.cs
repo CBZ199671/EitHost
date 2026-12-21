@@ -47,6 +47,9 @@ public sealed record RealtimeReconstructionResult(
     double? ImageQualityScore = null)
 {
     public Acquisition.Pseudo3dAcquisitionStamp? TimeDivision { get; init; }
+    public string? MeasurementFlag { get; init; }
+    public DateTimeOffset? AcquiredAt { get; init; }
+    public double Pseudo3dDisplayRangeFactor { get; init; } = 1.0;
 
     public double[]? NeuralRealContrast { get; init; }
     public double[]? ImaginaryAdmittivity { get; init; }

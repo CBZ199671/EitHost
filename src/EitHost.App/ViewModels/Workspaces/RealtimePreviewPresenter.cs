@@ -232,6 +232,7 @@ internal sealed class RealtimePreviewPresenter(VisualizationWorkspaceViewModel w
         workspace.RealtimeRoiRawCurveGeometry = roi.RawCurveGeometry;
         workspace.RealtimeRoiNoiseBandGeometry = roi.NoiseBandGeometry;
         workspace.RealtimeRoiMarkers = roi.Markers;
+        workspace.RealtimeRoiObservation = roi.Observation;
         workspace.RealtimeRoiAxisStart = roi.AxisStart;
         workspace.RealtimeRoiAxisMiddle = roi.AxisMiddle;
         workspace.RealtimeRoiAxisEnd = roi.AxisEnd;
@@ -245,6 +246,7 @@ internal sealed class RealtimePreviewPresenter(VisualizationWorkspaceViewModel w
         workspace.RealtimeRoiRawCurveGeometry = null;
         workspace.RealtimeRoiNoiseBandGeometry = null;
         workspace.RealtimeRoiMarkers = [];
+        workspace.RealtimeRoiObservation = null;
         workspace.RealtimeRoiAxisStart = string.Empty;
         workspace.RealtimeRoiAxisMiddle = string.Empty;
         workspace.RealtimeRoiAxisEnd = string.Empty;

@@ -14,6 +14,8 @@ public sealed record WslPyEidorsBackendProfile(
 {
     public bool RequiresCanonicalMeshIndex { get; init; }
     public string? ComplexPrecision { get; init; }
+    public bool SupportsWindowsPortable { get; init; }
+    public string? WindowsRuntime { get; init; }
 }
 
 public sealed record WslPyEidorsBackendManifestSnapshot(
@@ -23,6 +25,7 @@ public sealed record WslPyEidorsBackendManifestSnapshot(
 public static class WslPyEidorsBackendManifest
 {
     public const string FileName = "pyeidors.backend.json";
+    public const int ProtocolMajor = 1;
     public const string CustomProfile = "custom";
     public const string LegacyCompatibilityProfile = "complex64";
     public const string LegacyFallbackWorkerLaunchCommand = "nix run .#eit-backend-worker-complex64 -- serve";
@@ -195,8 +198,8 @@ public static class WslPyEidorsBackendManifest
         var manifestPath = FileName;
         try
         {
-            if (string.IsNullOrWhiteSpace(distroName)
-                || string.IsNullOrWhiteSpace(backendRepositoryPath))
+            if (string.IsNullOrWhiteSpace(backendRepositoryPath)
+                || (string.IsNullOrWhiteSpace(distroName) && !WindowsPyEidors.IsDrivePath(backendRepositoryPath)))
             {
                 throw PyEidorsReconstructionException.FromFrontendConfiguration(
                     manifestPath,
@@ -299,6 +302,13 @@ public static class WslPyEidorsBackendManifest
                     "pyeidors.backend.json 缺少 profiles 对象。");
             }
 
+            if (!HasSupportedProtocol(root))
+            {
+                throw PyEidorsReconstructionException.FromFrontendConfiguration(
+                    manifestPath, "BackendManifestProtocolUnsupported",
+                    $"此后端声明的 eitHostProtocol 不受支持。当前 EitHost 支持协议 {ProtocolMajor} 和未声明协议的旧清单，请使用匹配的版本。");
+            }
+
             if (root.TryGetProperty("requiresCanonicalMeshIndex", out var canonicalRequirement)
                 && canonicalRequirement.ValueKind is not JsonValueKind.True and not JsonValueKind.False)
             {
@@ -323,7 +333,7 @@ public static class WslPyEidorsBackendManifest
                         manifestPath,
                         "BackendManifestContractError",
                         $"pyeidors.backend.json 的 profile '{property.Name}' 字段无效；"
-                        + "workerLaunchCommand 必须非空，GPU/AMGX 标志必须是布尔值，且 AMGX 必须同时要求 GPU。");
+                        + "请检查运行时、启动命令、精度和 GPU/AMGX 标志，AMGX 必须同时要求 GPU。");
                 }
 
                 profiles.Add(profile with
@@ -513,6 +523,12 @@ public static class WslPyEidorsBackendManifest
                     AllowTrailingCommas = JsonOptions.AllowTrailingCommas,
                     CommentHandling = JsonCommentHandling.Skip
                 });
+            if (!HasSupportedProtocol(document.RootElement))
+            {
+                document.Dispose();
+                document = null!;
+                return false;
+            }
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException
@@ -523,6 +539,13 @@ public static class WslPyEidorsBackendManifest
             return false;
         }
     }
+
+    // An absent version keeps legacy WSL and 1.5 manifests readable. New optional
+    // fields may be added within a major version without changing the worker ABI.
+    private static bool HasSupportedProtocol(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object &&
+        (!root.TryGetProperty("eitHostProtocol", out var version) ||
+         (version.ValueKind == JsonValueKind.Number && version.TryGetInt32(out var major) && major == ProtocolMajor));
 
     private static bool TryReadProfile(
         string profileName,
@@ -537,7 +560,14 @@ public static class WslPyEidorsBackendManifest
 
         var workerLaunchCommand = ReadString(profileElement, "workerLaunchCommand");
         var doctorCommand = ReadString(profileElement, "doctorCommand");
-        if (string.IsNullOrWhiteSpace(workerLaunchCommand))
+        var runtime = ReadString(profileElement, "windowsRuntime");
+        if (runtime == WindowsPyEidors.WorkerRuntimeId)
+        {
+            if (!WindowsPyEidors.IsValidWorkerProfile(profileName))
+                return false;
+            workerLaunchCommand ??= string.Empty;
+        }
+        else if (string.IsNullOrWhiteSpace(workerLaunchCommand))
         {
             return false;
         }
@@ -565,7 +595,9 @@ public static class WslPyEidorsBackendManifest
             ReadBoolean(profileElement, "requiresGpu"),
             ReadBoolean(profileElement, "requiresAmgx"))
         {
-            ComplexPrecision = complexPrecision
+            ComplexPrecision = complexPrecision,
+            WindowsRuntime = runtime,
+            SupportsWindowsPortable = runtime is WindowsPyEidors.RuntimeId or WindowsPyEidors.WorkerRuntimeId
         };
         return true;
     }
@@ -653,9 +685,20 @@ public static class WslPyEidorsBackendManifest
         WslPyEidorsReconstructionOptions options,
         WslPyEidorsBackendProfile profile)
     {
+        var windows = WindowsPyEidors.IsDrivePath(options.BackendRepositoryPath);
+        if (windows && profile.WindowsRuntime is not null && !profile.SupportsWindowsPortable)
+            throw PyEidorsReconstructionException.FromFrontendConfiguration(
+                Path.Combine(options.BackendRepositoryPath, FileName), "BackendRuntimeUnsupported",
+                $"当前 EitHost 不支持此 Windows 运行时 '{profile.WindowsRuntime}'。");
+        if (!windows && string.IsNullOrWhiteSpace(profile.WorkerLaunchCommand))
+            throw PyEidorsReconstructionException.FromFrontendConfiguration(
+                Path.Combine(options.BackendRepositoryPath, FileName), "BackendRuntimeUnsupported",
+                "此后端只支持 Windows 直连，请选择解压后的本机目录。");
         return options with
         {
             BackendProfile = profile.ProfileName,
+            UsesWindowsRuntime = windows && profile.SupportsWindowsPortable,
+            WindowsRuntime = windows ? profile.WindowsRuntime : null,
             BackendRequiresGpu = profile.RequiresGpu,
             BackendRequiresAmgx = profile.RequiresAmgx,
             BackendRequiresCanonicalMeshIndex = profile.RequiresCanonicalMeshIndex,

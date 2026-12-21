@@ -42,6 +42,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
     private bool catalogReady;
     private bool isRetentionArchiveRunning;
     private bool suppressSelectionNotification;
+    private string? releasedReplayKey;
     private CancellationTokenSource? retentionArchiveCancellation;
     private int legacyRefreshVersion;
     private int catalogRefreshVersion;
@@ -116,6 +117,23 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         DeleteOfflineCompleteRevisionCommand = new AsyncRelayCommand(
             DeleteOfflineCompleteRevisionAsync,
             CanDeleteOfflineCompleteRevision);
+        DataTools.IsChangingFiles = () => IsChangingFiles || IsCatchUpRunning;
+        DataTools.ProcessingChanged += RefreshSelectionCommands;
+        foreach (var command in new[] { ArchiveSelectedExperimentCommand, DeleteSelectedExperimentCommand,
+                     DeleteOfflineCompleteRevisionCommand, ArchiveRetentionCandidatesCommand })
+        {
+            command.ExecutionStateChanged += () =>
+            {
+                DataTools.NotifyAvailability();
+                RefreshSelectionCommands();
+                if (!IsChangingFiles && releasedReplayKey is { } key)
+                {
+                    releasedReplayKey = null;
+                    if (selectedExperimentRun?.Key == key)
+                        SelectionChanged?.Invoke(selectedExperimentRun);
+                }
+            };
+        }
         CancelCatchUpCommand = new RelayCommand(
             () => RunLifecycleController.CancelCatchUp(),
             () => IsCatchUpRunning);
@@ -239,6 +257,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
 
             if (!suppressSelectionNotification)
             {
+                releasedReplayKey = null;
                 PublishStatus(
                     value is null ? "idle" : "selected",
                     value?.Title ?? string.Empty,
@@ -319,10 +338,13 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         get => catchUpProgressSummary;
         private set
         {
-            if (SetProperty(ref catchUpProgressSummary, value))
+            var wasRunning = IsCatchUpRunning;
+            if (SetProperty(ref catchUpProgressSummary, value) && wasRunning != IsCatchUpRunning)
             {
+                DataTools.NotifyAvailability();
                 OnPropertyChanged(nameof(IsCatchUpRunning));
                 CancelCatchUpCommand.RaiseCanExecuteChanged();
+                ReconcileSelectedExperimentCommand.RaiseCanExecuteChanged();
                 ArchiveSelectedExperimentCommand.RaiseCanExecuteChanged();
                 DeleteSelectedExperimentCommand.RaiseCanExecuteChanged();
                 DeleteOfflineCompleteRevisionCommand.RaiseCanExecuteChanged();
@@ -465,7 +487,8 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
             }
         }
 
-        var wasSelected = selectedExperimentRun?.Key == item.Key;
+        var previous = selectedExperimentRun;
+        var wasSelected = previous?.Key == item.Key;
         var recordingCheckpoint = existingIndex >= 0 &&
             string.Equals(ExperimentRuns[existingIndex].Run?.Status,
                 ExperimentCatalog.RecordingStatus, StringComparison.Ordinal) &&
@@ -508,7 +531,6 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
                 else
                 {
                     SelectedExperimentRun = item;
-                    DataTools.ApplySelectedExperiment(item, publishBlockedStatus: false);
                 }
             }
         }
@@ -522,7 +544,25 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         {
             ArchiveRetentionCandidatesCommand.RaiseCanExecuteChanged();
             DataTools.NotifyCatalogStateChanged(ExperimentRuns);
+            if (wasSelected)
+                RefreshSelectedSources(previous, item);
+            else if (previous?.Pseudo3dMember is { } member && member.GroupId == item.Pseudo3dMember?.GroupId &&
+                     previous.IsCanonicalTerminal && item.IsCanonicalTerminal && releasedReplayKey is null)
+                SelectionChanged?.Invoke(previous);
         }
+    }
+
+    private void RefreshSelectedSources(ExperimentRunListItem? previous, ExperimentRunListItem? current)
+    {
+        if (previous is null) return;
+        var ownerChanged = current is null || previous.IsCanonicalTerminal != current.IsCanonicalTerminal ||
+            previous.PrimaryRawHdf5Path != current.PrimaryRawHdf5Path || previous.LocationPath != current.LocationPath;
+        if (ownerChanged)
+            DataTools.ApplySelectedExperiment(current, publishBlockedStatus: false);
+        if (current is null || (releasedReplayKey is null && (ownerChanged ||
+            previous.Pseudo3dMember != current.Pseudo3dMember ||
+            previous.Coverage.ReconstructionReadyCount != current.Coverage.ReconstructionReadyCount)))
+            SelectionChanged?.Invoke(current);
     }
 
     private async Task RefreshCatalogRunsAsync()
@@ -636,30 +676,44 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         return selectedExperimentRun is { IsLegacy: false, Run: not null };
     }
 
+    private bool IsChangingFiles => ArchiveSelectedExperimentCommand.IsExecuting ||
+        DeleteSelectedExperimentCommand.IsExecuting || DeleteOfflineCompleteRevisionCommand.IsExecuting ||
+        ArchiveRetentionCandidatesCommand.IsExecuting;
+
+    private bool CanChangeFiles => !IsChangingFiles && !DataTools.IsProcessing && !IsCatchUpRunning;
+
+    private async Task ReleaseReplayForChangeAsync(Guid runId)
+    {
+        if (selectedExperimentRun is { } selected && (selected.ExperimentRunId == runId ||
+            selected.Pseudo3dMember is { } member && pseudo3dMembers.GetValueOrDefault(runId)?.GroupId == member.GroupId))
+            releasedReplayKey = selected.Key;
+        await prepareExperimentDeletion(runId).ConfigureAwait(true);
+    }
+
     private bool CanArchiveSelectedExperiment()
     {
         return selectedExperimentRun?.Run is { } run &&
-               !IsCatchUpRunning &&
+               CanChangeFiles &&
                IsTerminalExperimentRun(run) &&
                string.Equals(run.LifecycleState, ExperimentCatalog.ActiveLifecycleState, StringComparison.Ordinal);
     }
 
     private bool CanDeleteSelectedExperiment()
     {
-        return !IsCatchUpRunning &&
+        return CanChangeFiles &&
                selectedExperimentRun?.Run is { } run &&
                IsTerminalExperimentRun(run);
     }
 
     private bool CanReconcileSelectedExperiment()
     {
-        return selectedExperimentRun is { IsLegacy: false, Run: { } run } &&
+        return CanChangeFiles && selectedExperimentRun is { IsLegacy: false, Run: { } run } &&
                IsTerminalExperimentRun(run);
     }
 
     private bool CanDeleteOfflineCompleteRevision()
     {
-        return !IsCatchUpRunning &&
+        return CanChangeFiles &&
                selectedExperimentRun is { IsLegacy: false, Run: { } run } &&
                IsTerminalExperimentRun(run);
     }
@@ -668,7 +722,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
     {
         return catalogReady &&
                !IsRetentionArchiveRunning &&
-               !IsCatchUpRunning &&
+               CanChangeFiles &&
                GetRetentionCandidates(DateTimeOffset.Now).Count > 0;
     }
 
@@ -738,30 +792,24 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         {
             try
             {
-                await Task.Run(() =>
+                for (var index = 0; index < candidates.Count; index++)
                 {
-                    for (var index = 0; index < candidates.Count; index++)
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    var run = candidates[index];
+                    var progress = progressByRun[index];
+                    try
                     {
-                        cancellation.Token.ThrowIfCancellationRequested();
-                        var run = candidates[index];
-                        try
-                        {
-                            archived.Add(lifecycleService.Archive(
-                                run.ExperimentRunId,
-                                DateTimeOffset.UtcNow,
-                                cancellation.Token,
-                                progressByRun[index]));
-                        }
-                        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex)
-                        {
-                            failures.Add($"{run.ExperimentRunId:D}: {ex.Message}");
-                        }
+                        await ReleaseReplayForChangeAsync(run.ExperimentRunId).ConfigureAwait(true);
+                        archived.Add(await Task.Run(() => lifecycleService.Archive(
+                            run.ExperimentRunId, DateTimeOffset.UtcNow, cancellation.Token, progress),
+                            cancellation.Token).ConfigureAwait(true));
                     }
-                }).ConfigureAwait(true);
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        failures.Add($"{run.ExperimentRunId:D}: {ex.Message}");
+                    }
+                }
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -865,6 +913,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
 
         try
         {
+            await ReleaseReplayForChangeAsync(run.ExperimentRunId).ConfigureAwait(true);
             var result = await Task.Run(() => lifecycleService.Archive(run.ExperimentRunId, DateTimeOffset.UtcNow))
                 .ConfigureAwait(true);
             await ReplaceExperimentRunsFromCurrentSourcesAsync().ConfigureAwait(true);
@@ -912,7 +961,7 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         try
         {
             UpdateStatus("正在停止该实验的回放与 ROI 读取…", "busy");
-            await prepareExperimentDeletion(run.ExperimentRunId).ConfigureAwait(true);
+            await ReleaseReplayForChangeAsync(run.ExperimentRunId).ConfigureAwait(true);
             var result = await Task.Run(() => lifecycleService.Delete(run.ExperimentRunId)).ConfigureAwait(true);
             if (selectedExperimentRun?.ExperimentRunId == run.ExperimentRunId)
             {
@@ -930,11 +979,6 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         }
         catch (Exception ex)
         {
-            if (selectedExperimentRun?.ExperimentRunId == run.ExperimentRunId)
-            {
-                SelectionChanged?.Invoke(selectedExperimentRun);
-            }
-
             UpdateStatus(
                 ex is ExperimentRunOperationConflictException
                     ? LifecycleCatchUpBusyMessage
@@ -987,6 +1031,19 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
     }
 
     private void ReconcileSelectedExperiment()
+    {
+        if (!CanChangeFiles) return;
+        try
+        {
+            QueueSelectedExperiment();
+        }
+        catch (Exception ex)
+        {
+            UpdateStatus($"离线完整重算未能启动：{ex.Message}", "failed");
+        }
+    }
+
+    private void QueueSelectedExperiment()
     {
         if (selectedExperimentRun?.Run is not { } run || !IsTerminalExperimentRun(run))
         {
@@ -1046,16 +1103,22 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
             return;
         }
 
-        var revision = await Task.Run(() =>
-                experimentCatalog.GetPublishedReconstructionRevision(
-                    run.ExperimentRunId,
-                    ReconstructionLane.OfflineComplete) ??
-                experimentCatalog.ListReconstructionRevisions(
-                        run.ExperimentRunId,
-                        ReconstructionLane.OfflineComplete)
-                    .OrderByDescending(item => item.UpdatedAt)
-                    .FirstOrDefault())
-            .ConfigureAwait(true);
+        ReconstructionRevisionCatalogRecord? revision;
+        try
+        {
+            revision = await Task.Run(() =>
+                    experimentCatalog.GetPublishedReconstructionRevision(run.ExperimentRunId, ReconstructionLane.OfflineComplete) ??
+                    experimentCatalog.ListReconstructionRevisions(run.ExperimentRunId, ReconstructionLane.OfflineComplete)
+                        .OrderByDescending(item => item.UpdatedAt)
+                        .FirstOrDefault())
+                .ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            UpdateStatus($"读取回放线路失败：{ex.Message}", "error");
+            return;
+        }
+        if (selectedExperimentRun?.ExperimentRunId != run.ExperimentRunId) return;
         if (revision is null)
         {
             UpdateStatus($"{run.SetLabel} 没有可删除的离线 revision。", "unavailable");
@@ -1073,13 +1136,13 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
 
         try
         {
+            await ReleaseReplayForChangeAsync(run.ExperimentRunId).ConfigureAwait(true);
             var report = await Task.Run(() =>
                     RunLifecycleController.DeleteOfflineCompleteRevision(
                         run.ExperimentRunId,
                         revision.RevisionId))
                 .ConfigureAwait(true);
             await ReplaceExperimentRunsFromCurrentSourcesAsync().ConfigureAwait(true);
-            SelectionChanged?.Invoke(SelectedExperimentRun);
             await RefreshDataRootStorageAsync(updateStatusMessage: false).ConfigureAwait(true);
             UpdateStatus(
                 report.CleanupComplete
@@ -1231,7 +1294,8 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
         Interlocked.Increment(ref catalogRefreshVersion);
         pseudo3dMembers = prefetchedMembers ??
             experimentCatalog.ListPseudo3dMembers().ToDictionary(member => member.RunId);
-        var previousKey = selectedExperimentRun?.Key;
+        var previous = selectedExperimentRun;
+        var previousKey = previous?.Key;
         var imagingById = imagingRuns
             .GroupBy(item => item.Summary.ImagingRunId)
             .ToDictionary(group => group.Key, group => group.First());
@@ -1264,37 +1328,32 @@ public sealed class ExperimentWorkspaceViewModel : WorkspaceViewModelBase
                 imagingRunStorePaths.GetValueOrDefault(imaging.Summary.ImagingRunId)));
         }
 
-        ExperimentRuns.Clear();
-        experimentRunIndexByKey.Clear();
-        foreach (var item in items
-                     .OrderByDescending(item => item.StartedAt)
-                     .ThenBy(item => item.SetLabel, StringComparer.OrdinalIgnoreCase)
-                     .Take(RecentRunQueryLimit))
+        suppressSelectionNotification = true;
+        try
         {
-            experimentRunIndexByKey.TryAdd(item.Key, ExperimentRuns.Count);
-            ExperimentRuns.Add(item);
-        }
-
-        experimentRunsView?.Refresh();
-        OnPropertyChanged(nameof(RunFilterSummary));
-        ArchiveRetentionCandidatesCommand.RaiseCanExecuteChanged();
-        if (previousKey is not null)
-        {
-            suppressSelectionNotification = true;
-            try
+            ExperimentRuns.Clear();
+            experimentRunIndexByKey.Clear();
+            foreach (var item in items
+                         .OrderByDescending(item => item.StartedAt)
+                         .ThenBy(item => item.SetLabel, StringComparer.OrdinalIgnoreCase)
+                         .Take(RecentRunQueryLimit))
             {
+                experimentRunIndexByKey.TryAdd(item.Key, ExperimentRuns.Count);
+                ExperimentRuns.Add(item);
+            }
+            experimentRunsView?.Refresh();
+            OnPropertyChanged(nameof(RunFilterSummary));
+            ArchiveRetentionCandidatesCommand.RaiseCanExecuteChanged();
+            if (previousKey is not null)
                 SelectedExperimentRun = ExperimentRuns.FirstOrDefault(item => item.Key == previousKey);
-                DataTools.ApplySelectedExperiment(
-                    SelectedExperimentRun,
-                    publishBlockedStatus: false);
-            }
-            finally
-            {
-                suppressSelectionNotification = false;
-            }
+        }
+        finally
+        {
+            suppressSelectionNotification = false;
         }
 
         DataTools.NotifyCatalogStateChanged(ExperimentRuns);
+        RefreshSelectedSources(previous, selectedExperimentRun);
     }
 
     private ExperimentRunListItem CreateCanonicalExperimentRunItem(ExperimentRunCatalogSummary summary)

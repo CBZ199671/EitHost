@@ -15,7 +15,8 @@ internal sealed record ExperimentRunLifecycleCallbacks(
     Action<Guid, string> RunDiagnostic,
     Action RefreshRuns,
     Action<string> PublishStatus,
-    Action<string> PublishCatchUpProgress);
+    Action<string> PublishCatchUpProgress,
+    Action<Guid>? OfflinePublished = null);
 
 internal sealed class ExperimentRunLifecycleController
 {
@@ -36,6 +37,8 @@ internal sealed class ExperimentRunLifecycleController
     private readonly HashSet<Guid> queuedCatchUpRuns = [];
     private readonly SemaphoreSlim offlineCompleteGate = new(1, 1);
     private CancellationTokenSource? catchUpCancellation;
+    private Task catchUpTask = Task.CompletedTask;
+    private bool shuttingDown;
 
     internal bool IsCatchUpRunning
     {
@@ -60,7 +63,21 @@ internal sealed class ExperimentRunLifecycleController
             active = catchUpCancellation;
         }
 
-        active?.Cancel();
+        try { active?.Cancel(); }
+        catch (ObjectDisposedException) { /* The job finished while cancellation was being requested. */ }
+    }
+
+    internal Task StopForShutdownAsync()
+    {
+        Task drain;
+        lock (catchUpGate)
+        {
+            shuttingDown = true;
+            drain = catchUpTask;
+        }
+
+        CancelCatchUp();
+        return drain;
     }
 
     internal ExperimentRunLifecycleController(
@@ -165,6 +182,11 @@ internal sealed class ExperimentRunLifecycleController
 
         try
         {
+            if (state.InterruptedBySleep)
+            {
+                callbacks.Diagnostic($"{config.SetLabel} system sleep interrupted acquisition id={config.ImagingRunId:D}");
+                failure ??= new InvalidOperationException("系统睡眠中断采集，请检查设备并重新开始采集。");
+            }
             var coverage = experimentCatalog.GetCoverage(config.ImagingRunId);
             var rawStatus = !config.PersistRawAcquisitionHdf5
                 ? "not_requested"
@@ -209,7 +231,9 @@ internal sealed class ExperimentRunLifecycleController
             callbacks.Diagnostic(
                 $"{config.SetLabel} experiment end id={config.ImagingRunId:D} " +
                 $"status={(failureMessage is null ? ExperimentCatalog.CompletedStatus : ExperimentCatalog.FailedStatus)} " +
-                $"raw={rawStatus} demod={demodStatus} reconstruction={reconstructionStatus}");
+                $"raw={rawStatus} demod={demodStatus} reconstruction={reconstructionStatus} " +
+                $"raw_rows_saved={coverage.RawSampleRows} raw_rows_received={state.TotalRawSamples} " +
+                $"demod_blocks_saved={coverage.DemodReadyCount} demod_blocks_processed={state.BlocksProcessed}");
             callbacks.RefreshRuns();
         }
         catch (Exception ex)
@@ -257,7 +281,7 @@ internal sealed class ExperimentRunLifecycleController
         IDisposable operationLease;
         lock (catchUpGate)
         {
-            if (!queuedCatchUpRuns.Add(experimentRunId))
+            if (shuttingDown || !catchUpTask.IsCompleted || !queuedCatchUpRuns.Add(experimentRunId))
             {
                 return;
             }
@@ -275,9 +299,9 @@ internal sealed class ExperimentRunLifecycleController
                     $"{setLabel} 离线追赶暂未启动：实验正在执行 {ex.ActiveOperation} 操作。");
                 return;
             }
-        }
 
-        _ = RunCatchUpAsync(experimentRunId, setLabel, reason, operationLease);
+            catchUpTask = RunCatchUpAsync(experimentRunId, setLabel, reason, operationLease);
+        }
     }
 
     internal OfflineCompletePreflight PreflightOfflineComplete(Guid experimentRunId) =>
@@ -305,7 +329,9 @@ internal sealed class ExperimentRunLifecycleController
             catchUpCancellation = cancellation;
         }
 
-        var progress = new Progress<ExperimentCatchUpProgress>(
+        // The callback already dispatches to the UI. A second asynchronous hop can
+        // deliver an old progress update after the final idle notification.
+        var progress = new CatchUpProgress(
             update => callbacks.PublishCatchUpProgress(DescribeProgress(setLabel, update)));
         try
         {
@@ -319,6 +345,7 @@ internal sealed class ExperimentRunLifecycleController
                     () => demodCatchUpService.Run(experimentRunId, progress, cancellation.Token),
                     cancellation.Token)
                 .ConfigureAwait(false);
+            cancellation.Token.ThrowIfCancellationRequested();
             if (report.RecoveredBlockCount != 0 ||
                 !string.Equals(report.DemodStatus, "complete", StringComparison.Ordinal) ||
                 !experimentCatalog.GetOfflinePipelineReadiness(experimentRunId).Available)
@@ -363,6 +390,7 @@ internal sealed class ExperimentRunLifecycleController
                 $"reconstructed={reconstructionReport.ReconstructedCount} neutral={reconstructionReport.NeutralCount} " +
                 $"excluded={reconstructionReport.ExcludedCount} status={reconstructionReport.Status}");
             callbacks.RefreshRuns();
+            if (reconstructionReport.Published) callbacks.OfflinePublished?.Invoke(experimentRunId);
             callbacks.PublishStatus(
                 report.PendingRawRows == 0 &&
                 report.FailedBlockCount == 0 &&
@@ -414,8 +442,14 @@ internal sealed class ExperimentRunLifecycleController
         callbacks.RunDiagnostic(experimentRunId,
             $"{setLabel} offline-complete reused run={experimentRunId:D} revision={revisionId}");
         callbacks.RefreshRuns();
+        callbacks.OfflinePublished?.Invoke(experimentRunId);
         callbacks.PublishStatus($"{setLabel} 离线结果已就绪。请点击下方“离线回放”查看。");
         return true;
+    }
+
+    private sealed class CatchUpProgress(Action<ExperimentCatchUpProgress> report) : IProgress<ExperimentCatchUpProgress>
+    {
+        public void Report(ExperimentCatchUpProgress value) => report(value);
     }
 
     private static string DescribeProgress(string setLabel, ExperimentCatchUpProgress update)

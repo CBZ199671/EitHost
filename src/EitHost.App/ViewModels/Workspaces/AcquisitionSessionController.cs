@@ -23,7 +23,50 @@ internal sealed class AcquisitionSessionController : IDisposable
         new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CapturedRawBlock> captures =
         new(StringComparer.OrdinalIgnoreCase);
+    // Writes can finish out of order. Never join two failed buffers, since a
+    // successfully saved run may separate them. Only failed writes need a retry.
+    private readonly ConcurrentDictionary<CapturedRawBlock, byte> pendingRecovery =
+        new(ReferenceEqualityComparer.Instance);
     private int disposeStarted;
+    private PendingHardwareOperation? pendingOperation;
+
+    // A scan opens USB handles, and sync-start owns them before the sessions
+    // can be handed off. Neither phase is represented by the live session map.
+    internal bool IsHardwareBusy => Volatile.Read(ref pendingOperation) is not null || IsStoppingAll;
+    internal bool IsStoppingAll { get; set; }
+
+    internal async Task RunExclusiveAsync(
+        Func<CancellationToken, Task> action, Action notifyState, bool requireIdleReaders = true)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        using var cancellation = new CancellationTokenSource();
+        var pending = new PendingHardwareOperation(cancellation, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        if ((requireIdleReaders && ActiveCount != 0) || IsStoppingAll ||
+            Interlocked.CompareExchange(ref pendingOperation, pending, null) is not null)
+            throw new InvalidOperationException("设备正在使用，请等待当前操作完成。");
+        try
+        {
+            notifyState();
+            await action(cancellation.Token).ConfigureAwait(true);
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref pendingOperation, null, pending);
+            pending.Completion.TrySetResult();
+            if (!IsDisposed) notifyState();
+        }
+    }
+
+    internal Task CancelPendingOperationAsync()
+    {
+        var pending = Volatile.Read(ref pendingOperation);
+        if (pending is null) return Task.CompletedTask;
+        try { pending.Cancellation.Cancel(); }
+        catch (ObjectDisposedException) { }
+        return pending.Completion.Task;
+    }
+
+    private sealed record PendingHardwareOperation(CancellationTokenSource Cancellation, TaskCompletionSource Completion);
 
     internal AcquisitionSessionController(
         IUsb2070NativeApi nativeApi,
@@ -49,9 +92,26 @@ internal sealed class AcquisitionSessionController : IDisposable
 
     internal int ActiveCount => sessions.Count + stoppingSessions.Count;
 
-    internal int CaptureCount => captures.Count;
+    internal int CaptureCount => pendingRecovery.IsEmpty ? captures.Count : GetCaptures().Count;
+
+    internal bool HasPendingRecovery => !pendingRecovery.IsEmpty;
+    internal bool IsAutoSavePaused => sessions.Values.Any(s => s.AutoSaveWriteFailed);
+
+    internal void RetainFailedWrite(CapturedRawBlock capture) => pendingRecovery.TryAdd(capture, 0);
+
+    internal IReadOnlyList<CapturedRawBlock> PendingRecovery(string setLabel) =>
+        pendingRecovery.Keys.Where(capture => string.Equals(capture.Pairing.Title, setLabel, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(capture => capture.CapturedAt).ToArray();
+
+    internal void AcknowledgeSavedCapture(CapturedRawBlock capture)
+    {
+        if (pendingRecovery.TryRemove(capture, out _))
+            captures.TryRemove(new KeyValuePair<string, CapturedRawBlock>(capture.Pairing.Title, capture));
+    }
 
     internal Task DrainTask { get; private set; } = Task.CompletedTask;
+
+    internal event Action<string, string?>? BackgroundStopFinished;
 
     internal IReadOnlyCollection<string> ActiveSetLabels => sessions.Keys
         .Concat(stoppingSessions.Keys)
@@ -60,18 +120,26 @@ internal sealed class AcquisitionSessionController : IDisposable
 
     internal bool IsActive(string setLabel) => sessions.ContainsKey(setLabel) || stoppingSessions.ContainsKey(setLabel);
 
+    internal bool IsStopping(string setLabel) => stoppingSessions.ContainsKey(setLabel);
+
     internal bool CanStop(string setLabel) =>
         sessions.ContainsKey(setLabel) && !stoppingSessions.ContainsKey(setLabel);
 
-    internal bool HasCapture(string setLabel) => captures.ContainsKey(setLabel);
+    internal bool HasCapture(string setLabel) => captures.ContainsKey(setLabel) ||
+        pendingRecovery.Any(pair => string.Equals(pair.Key.Pairing.Title, setLabel, StringComparison.OrdinalIgnoreCase));
 
     internal bool TryGetCapture(string setLabel, out CapturedRawBlock capture) =>
         captures.TryGetValue(setLabel, out capture!);
 
-    internal IReadOnlyList<CapturedRawBlock> GetCaptures() =>
-        captures.Values
+    internal IReadOnlyList<CapturedRawBlock> GetCaptures()
+    {
+        var retry = pendingRecovery.Keys;
+        var recovering = retry.Select(item => item.Pairing.Title).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return captures.Values.Where(item => !recovering.Contains(item.Pairing.Title)).Concat(retry)
             .OrderBy(capture => capture.Pairing.Title, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(capture => capture.CapturedAt)
             .ToArray();
+    }
 
     internal HardwareSyncController CreateSyncController(
         PairingSummaryItem pairing,
@@ -126,6 +194,8 @@ internal sealed class AcquisitionSessionController : IDisposable
         AcquisitionBufferPolicy bufferPolicy)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (IsHardwareBusy)
+            throw new InvalidOperationException("设备正在使用，请等待当前操作完成。");
         if (IsActive(pairing.Title))
         {
             throw new InvalidOperationException($"{pairing.Title} 已经在采集中。");
@@ -158,6 +228,7 @@ internal sealed class AcquisitionSessionController : IDisposable
                 throw new InvalidOperationException($"{pairing.Title} 已经在采集中。");
             }
 
+            _ = ObserveReaderAsync(activeSession);
             log($"{DateTime.Now:HH:mm:ss} {pairing.Title} AD buffer start {settings.SampleRateHz}Hz {settings.Range}");
         }
         catch
@@ -183,6 +254,31 @@ internal sealed class AcquisitionSessionController : IDisposable
         {
             throw new InvalidOperationException($"{setLabel} 已经在采集中。");
         }
+        _ = ObserveReaderAsync(session);
+    }
+
+    private async Task ObserveReaderAsync(ActiveBufferedAcquisitionSession<PairingSummaryItem> session)
+    {
+        // The controller is started/adopted on the UI context. Return to it
+        // even if the first read failed before the session could be registered.
+        await Task.Yield();
+        await session.ReaderCompletion.ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext | ConfigureAwaitOptions.SuppressThrowing);
+        if (IsDisposed || (session.ReaderFailure is null && !session.ReaderCompletion.IsFaulted)) return;
+        var pairing = session.Pairing;
+        string? summary;
+        try
+        {
+            var result = await StopAsync(pairing, "AD reader stopped", session).ConfigureAwait(true);
+            if (!result.WasActive || result.IsDraining) return;
+            summary = result.CaptureSummary;
+        }
+        catch (Exception ex)
+        {
+            summary = $"{pairing.Title} 采集中断：{ex.Message}";
+            LogLifecycleBestEffort(summary);
+        }
+        if (!IsDisposed && !IsActive(pairing.Title))
+            BackgroundStopFinished?.Invoke(pairing.Title, summary);
     }
 
     internal async Task<CapturedRawBlock> CaptureAsync(
@@ -194,9 +290,15 @@ internal sealed class AcquisitionSessionController : IDisposable
         int readSampleRows)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (IsHardwareBusy)
+            throw new InvalidOperationException("设备正在使用，请等待当前操作完成。");
+        if (IsStopping(pairing.Title))
+            throw new InvalidOperationException($"{pairing.Title} 正在停止采集，请等待清理完成。");
         if (sessions.TryGetValue(pairing.Title, out var activeSession))
         {
             await activeSession.WaitForBufferedDataAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(true);
+            if (!sessions.TryGetValue(pairing.Title, out var current) || !ReferenceEquals(current, activeSession))
+                throw new InvalidOperationException($"{pairing.Title} 采集会话已结束，请重新读取。");
             if (activeSession.BufferedValueCount <= 0)
             {
                 throw new InvalidOperationException($"{pairing.Title} 当前内存缓存为空，数据可能已自动保存为 HDF5。");
@@ -214,7 +316,7 @@ internal sealed class AcquisitionSessionController : IDisposable
             var metadata = session.LastAcquisitionMetadata ?? fallbackMetadata;
             var rawValueCount = checked((uint)(readSampleRows * Usb2070Constants.RequiredMeasurementChannelCount));
             var buffer = new ushort[rawValueCount];
-            var readCount = session.Read(buffer, rawValueCount);
+            var readCount = session.ReadContiguous(buffer, rawValueCount);
             var capture = CreateCapturedRawBlock(
                 pairing,
                 DateTimeOffset.Now,
@@ -232,22 +334,22 @@ internal sealed class AcquisitionSessionController : IDisposable
         }
     }
 
-    internal async Task<AcquisitionStopOutcome> StopAsync(PairingSummaryItem pairing, string? logMessage)
+    internal async Task<AcquisitionStopOutcome> StopAsync(PairingSummaryItem pairing, string? logMessage,
+        ActiveBufferedAcquisitionSession<PairingSummaryItem>? expectedSession = null)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         if (!sessions.TryGetValue(pairing.Title, out var activeSession)
+            || (expectedSession is not null && !ReferenceEquals(expectedSession, activeSession))
             || !stoppingSessions.TryAdd(pairing.Title, activeSession))
         {
             return new AcquisitionStopOutcome(false, null);
         }
 
-        if (!sessions.TryRemove(pairing.Title, out var removedSession))
+        if (!sessions.TryRemove(new KeyValuePair<string, ActiveBufferedAcquisitionSession<PairingSummaryItem>>(pairing.Title, activeSession)))
         {
             stoppingSessions.TryRemove(pairing.Title, out _);
             return new AcquisitionStopOutcome(false, null);
         }
-
-        activeSession = removedSession;
 
         var stopTask = activeSession.StopAsync();
         if (!stopTask.IsCompleted)
@@ -279,13 +381,15 @@ internal sealed class AcquisitionSessionController : IDisposable
         Task stopTask,
         string? logMessage)
     {
+        string? summary = null;
         try
         {
-            _ = await FinalizeStoppingSessionAsync(
+            var result = await FinalizeStoppingSessionAsync(
                 pairing,
                 activeSession,
                 stopTask,
                 logMessage).ConfigureAwait(true);
+            summary = result.CaptureSummary;
         }
         catch (Exception ex)
         {
@@ -293,7 +397,13 @@ internal sealed class AcquisitionSessionController : IDisposable
             {
                 LogLifecycleBestEffort(
                     $"{DateTime.Now:HH:mm:ss} {pairing.Title} AD background stop failed {ex.Message}");
+                summary = $"{pairing.Title} 采集收尾失败：{ex.Message}";
             }
+        }
+        finally
+        {
+            if (!IsDisposed && !IsActive(pairing.Title))
+                BackgroundStopFinished?.Invoke(pairing.Title, summary);
         }
     }
 
@@ -307,9 +417,11 @@ internal sealed class AcquisitionSessionController : IDisposable
         {
             await stopTask.ConfigureAwait(true);
             string summary;
+            var recovery = activeSession.AutoSaveWriteFailed || PendingRecovery(pairing.Title).Count > 0;
             if (activeSession.BufferedValueCount > 0)
             {
                 var capture = CaptureBuffered(activeSession, logMessage ?? "AD buffer stop");
+                if (recovery) RetainFailedWrite(capture);
                 summary = $"{pairing.Title} 内存采集 {capture.AdcCounts.GetLength(0)} 行 x {capture.AdcCounts.GetLength(1)} 通道";
             }
             else if (activeSession.AutoFlushResults.Count > 0)
@@ -318,12 +430,22 @@ internal sealed class AcquisitionSessionController : IDisposable
                 summary = $"{pairing.Title} 已自动保存 {savedRows} 行 x {Usb2070Constants.RequiredMeasurementChannelCount} 通道，内存缓存已清空。";
                 log($"{DateTime.Now:HH:mm:ss} {logMessage ?? $"{pairing.Title} AD buffer stop"} auto-saved {activeSession.AutoFlushResults.Count} files / {savedRows} rows");
             }
+            else if (recovery)
+            {
+                summary = pairing.Title;
+            }
             else
             {
                 summary = $"{pairing.Title} 未采集到有效数据。";
                 log($"{DateTime.Now:HH:mm:ss} {logMessage ?? $"{pairing.Title} AD buffer stop"} no buffered data");
             }
 
+            if (recovery && PendingRecovery(pairing.Title).Count > 0)
+                summary += " · 自动保存失败，未写入的数据已转入补存列表。";
+            if (activeSession.DroppedValueCount > 0)
+                summary += $" · 缓冲区已覆盖 {activeSession.DroppedValueCount / Usb2070Constants.RequiredMeasurementChannelCount} 行。";
+            if (activeSession.ReaderFailure is { } readError)
+                summary += $" · 采集中断：{readError.Message}";
             return new AcquisitionStopOutcome(true, summary, IsDraining: false);
         }
         finally
@@ -337,8 +459,8 @@ internal sealed class AcquisitionSessionController : IDisposable
             }
             finally
             {
-                activeSession.Dispose();
-                stoppingSessions.TryRemove(pairing.Title, out _);
+                try { activeSession.Dispose(); }
+                finally { stoppingSessions.TryRemove(pairing.Title, out _); }
             }
         }
     }
@@ -388,6 +510,10 @@ internal sealed class AcquisitionSessionController : IDisposable
             selected.Value.Acquisition);
         return true;
     }
+
+    internal IReadOnlyList<PairingSummaryItem> GetActivePairings() =>
+        sessions.Values.Concat(stoppingSessions.Values).Select(session => session.Pairing)
+            .DistinctBy(pairing => pairing.Title, StringComparer.OrdinalIgnoreCase).ToArray();
 
     internal void UpdateExcitationMetadata(
         string setLabel,

@@ -139,4 +139,5 @@ public sealed record ReconstructionFramePresentation(
     string? BoundaryChangeAction = null,
     string? ImageComponent = null,
     double? OtherComponentScaleCenter = null,
-    double? OtherComponentScaleRange = null);
+    double? OtherComponentScaleRange = null,
+    string? MeasurementFlag = null);

@@ -62,7 +62,7 @@ internal sealed class OperatorStatusPresenter(Action<string> appendActivityLog) 
 
     internal void Report(string message, StatusSeverity severity)
     {
-        var operatorMessage = OperatorMessageText.Format(message);
+        var operatorMessage = OperatorMessageText.Format(message, severity: severity);
         SetProperty(ref statusMessage, operatorMessage, nameof(StatusMessage));
         StatusMessageSeverity = severity;
         if (string.Equals(message, lastReportedMessage, StringComparison.Ordinal) && severity == lastReportedSeverity) return;

@@ -1,4 +1,5 @@
 using EitHost.Core.Diagnostics;
+using EitHost.Core.Demodulation;
 
 namespace EitHost.Core.Reconstruction;
 
@@ -17,6 +18,58 @@ public record BoundaryVoltagePhasors
     public double[] ReferenceImaginary { get; }
     public double[] TargetReal { get; }
     public double[] TargetImaginary { get; }
+
+    // Partial physics reconstruction is permitted only for observations that
+    // passed the normal support and angular coverage tests. Padding is confined
+    // to excluded channels and cannot contribute to the weighted inverse.
+    public static BoundaryVoltagePhasors? FromTrustedPartial(
+        DemodulatedObservationAggregate? partial,
+        EcdCwrDegradedDemodulationSelection selection,
+        double[]? referenceReal, double[]? referenceImaginary,
+        IReadOnlyList<double> processedAmplitude, PhysicsPhaseCalibration? phaseCalibration = null) =>
+        FromPartialMeasurements(TrustedPartialMeasurements.From(partial), selection,
+            referenceReal, referenceImaginary, processedAmplitude, phaseCalibration);
+
+    internal static BoundaryVoltagePhasors? FromPartialMeasurements(
+        TrustedPartialMeasurements? partial, EcdCwrDegradedDemodulationSelection selection,
+        double[]? referenceReal, double[]? referenceImaginary,
+        IReadOnlyList<double> processedAmplitude, PhysicsPhaseCalibration? phaseCalibration = null)
+    {
+        if (partial is not { Amplitudes.Length: 208, Real.Length: 208, Imaginary.Length: 208, Counts.Length: 208 } ||
+            !selection.CanReconstruct ||
+            selection.MeasurementWeight208.Length != 208 || referenceReal is not { Length: 208 } ||
+            referenceImaginary is not { Length: 208 } || processedAmplitude.Count != 208)
+            return null;
+
+        var real = partial.Real.ToArray();
+        var imaginary = partial.Imaginary.ToArray();
+        var counts = partial.Counts;
+        var amplitudes = partial.Amplitudes.ToArray();
+        var processed = processedAmplitude.ToArray();
+        var effective = 0;
+        for (var i = 0; i < real.Length; i++)
+        {
+            var weight = selection.MeasurementWeight208[i];
+            if (weight == 0)
+            {
+                real[i] = referenceReal[i];
+                imaginary[i] = referenceImaginary[i];
+                amplitudes[i] = processed[i] = 0;
+                continue;
+            }
+
+            if (!double.IsFinite(weight) || weight is < 0 or > 1 || counts[i] <= 0 ||
+                !double.IsFinite(real[i]) || !double.IsFinite(imaginary[i]) ||
+                (real[i] == 0 && imaginary[i] == 0) ||
+                !double.IsFinite(amplitudes[i]) || amplitudes[i] <= 0 ||
+                !double.IsFinite(processed[i]) || processed[i] <= 0) return null;
+            if (weight >= EcdCwrDegradedDemodulationSelector.MinimumEffectiveWeight) effective++;
+        }
+
+        return effective >= EcdCwrDegradedDemodulationSelector.MinimumEffectiveMeasurementCount
+            ? ForPhysics(referenceReal, referenceImaginary, real, imaginary, amplitudes, processed, phaseCalibration)
+            : null;
+    }
 
     // Apply the same amplitude normalization and temporal repairs as the selected
     // center block, preserving each observed phase. A zero phasor has no phase.

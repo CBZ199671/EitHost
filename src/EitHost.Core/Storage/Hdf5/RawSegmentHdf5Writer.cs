@@ -413,6 +413,7 @@ public sealed record RawAcquisitionDiscontinuityEvent(
     string Reason = RawAcquisitionDiscontinuityEvent.UsbBufferOverflowReason)
 {
     public const string UsbBufferOverflowReason = "usb-buffer-overflow";
+    public const string UsbReadRestartReason = "usb-read-restarted";
 }
 
 public sealed record RawSegmentDemodulationMetadata(

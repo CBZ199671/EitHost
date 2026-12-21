@@ -51,8 +51,13 @@ public sealed class PhysicsPhaseCalibrationStore(string dataRoot)
     public static string DeviceKey(EitSetPairing pairing) =>
         pairing.Usb2070Candidate.DeviceId + "\n" + pairing.DdsSerialCandidate.DeviceId;
 
-    public PhysicsPhaseCalibration? Resolve(string key, PhaseTestSettings settings) =>
-        List(key).SingleOrDefault(p => p.Settings.Matches(settings));
+    public PhysicsPhaseCalibration? Resolve(string key, PhaseTestSettings settings)
+    {
+        var (calibration, ambiguous) = settings.FindCalibration(List(key), p => p.Settings);
+        if (ambiguous)
+            throw new InvalidOperationException($"当前采集设置（{settings.FrequencyHz:G} Hz）同时匹配本设备的多套相位标定，请确认并解绑多余的标定。");
+        return calibration;
+    }
 
     public PhysicsPhaseCalibration[] List(string key)
     {

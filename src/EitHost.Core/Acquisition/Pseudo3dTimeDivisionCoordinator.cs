@@ -75,11 +75,22 @@ public sealed class Pseudo3dTimeDivisionCoordinator
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         await devices[1 - slot].QuiesceAsync(cancellationToken).ConfigureAwait(false);
-                        captures[slot] = await devices[slot].CaptureAsync(SessionId, round, slot, cancellationToken).ConfigureAwait(false);
-                        // Finish the off confirmation and hand off an already completed burst,
-                        // even if the operator presses stop between capture and admission.
-                        using (var offTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3)))
-                            await devices[slot].QuiesceAsync(offTimeout.Token).ConfigureAwait(false);
+                        Exception? stopFailure = null;
+                        try
+                        {
+                            captures[slot] = await devices[slot].CaptureAsync(SessionId, round, slot, cancellationToken).ConfigureAwait(false);
+                        }
+                        catch (CompletedSlotShutdownException error)
+                        {
+                            captures[slot] = error.Capture;
+                            stopFailure = error.InnerException!;
+                        }
+                        if (stopFailure is null)
+                        {
+                            using var offTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                            try { await devices[slot].QuiesceAsync(offTimeout.Token).ConfigureAwait(false); }
+                            catch (Exception error) { stopFailure = error; }
+                        }
                         var completed = captures[slot].CompletedStatus;
                         var stamp = captures[slot].Block.TimeDivision;
                         if (captures[slot].SetLabel != devices[slot].SetLabel || stamp is null ||
@@ -90,8 +101,19 @@ public sealed class Pseudo3dTimeDivisionCoordinator
                             completed.CurrentStep != 15 || completed.TargetCycles != Pseudo3dAcquisitionProfile.ScanFrames ||
                             completed.CompletedCycles != completed.TargetCycles)
                             throw new InvalidDataException("分时扫描没有确认精确完成，禁止切换至另一套设备。");
-                        if (acceptSlot is not null)
-                            await acceptSlot(captures[slot]).ConfigureAwait(false);
+                        if (stopFailure is not null)
+                        {
+                            // Never hand off to the other device or publish a pair. Retain the
+                            // verified finite burst for storage, explicitly excluded from pairing.
+                            if (acceptSlot is not null)
+                            {
+                                var block = captures[slot].Block with { TimeDivision = stamp with { Qualified = false } };
+                                try { await acceptSlot(captures[slot] with { Block = block }).ConfigureAwait(false); }
+                                catch (Exception error) { throw new AggregateException(stopFailure, error); }
+                            }
+                            throw new AggregateException($"{devices[slot].SetLabel} 第 {round} 轮已采完，停止确认失败。", stopFailure);
+                        }
+                        if (acceptSlot is not null) await acceptSlot(captures[slot]).ConfigureAwait(false);
                     }
                 }
                 catch (Pseudo3dTimingUncertaintyException exception) when (

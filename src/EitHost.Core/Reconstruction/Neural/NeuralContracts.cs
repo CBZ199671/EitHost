@@ -1,4 +1,5 @@
 using System.Text.Json;
+using EitHost.Core.Acquisition;
 
 namespace EitHost.Core.Reconstruction.Neural;
 
@@ -28,9 +29,32 @@ public sealed record NeuralDeviceProfile(
     double FrequencyHz = 10000,
     string Component = "real");
 
+// The pair is ordered by the selected electrode planes, never by the device
+// currently displayed in the 2-D editor.
+public sealed record NeuralPseudo3dPair(NeuralDeviceProfile Lower, NeuralDeviceProfile Upper)
+{
+    public bool Matches(string lower, string upper, string architecture) =>
+        Lower.DeviceIdentity == lower && Upper.DeviceIdentity == upper &&
+        Lower.Architecture == architecture && Upper.Architecture == architecture;
+
+    public bool IsCompatible =>
+        Lower.DeviceIdentity != Upper.DeviceIdentity && Lower.Architecture == Upper.Architecture &&
+        Lower.Component == Upper.Component &&
+        Lower.FrequencyHz == Pseudo3dAcquisitionProfile.FrequencyHz &&
+        Upper.FrequencyHz == Pseudo3dAcquisitionProfile.FrequencyHz &&
+        (Lower.Geometry, Upper.Geometry) is (4, 5) or (3, 3);
+
+    public NeuralDeviceProfile ForSlot(int slot) => slot switch
+    {
+        0 => Lower,
+        1 => Upper,
+        _ => throw new ArgumentOutOfRangeException(nameof(slot))
+    };
+}
+
 public sealed record NeuralRuntimeSettings(
     string Distro = "Ubuntu-22.04",
-    string Repository = "/home/tom/workspace/wccn_eit");
+    string Repository = "");
 
 public static class NeuralJson
 {

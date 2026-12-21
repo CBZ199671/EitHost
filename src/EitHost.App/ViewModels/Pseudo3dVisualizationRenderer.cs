@@ -8,12 +8,13 @@ namespace EitHost.App.ViewModels;
 internal static class Pseudo3dVisualizationRenderer
 {
     private const int BackgroundColor = unchecked((int)0xFFF8FAFC);
-    private const int OutlineColor = unchecked((int)0xB8475569);
-    private const int ConnectorColor = unchecked((int)0x90475569);
+    private const int OutlineColor = unchecked((int)0xFF475569);
 
-    internal static ImageSource Render(LayeredPseudo3dVolume volume, int pixelSize = 512, (double Center, double Range)? lockedScale = null, int[]? reusablePixels = null)
+    internal static ImageSource Render(LayeredPseudo3dVolume volume, int pixelSize = 512,
+        (double Center, double Range)? lockedScale = null, int[]? reusablePixels = null, double[,]? nodalValues = null)
     {
         ArgumentNullException.ThrowIfNull(volume);
+        nodalValues ??= volume.DisplayLayerNodalConductivity;
         var edge = Math.Clamp(pixelSize, 192, 1024);
         var pixels = reusablePixels is { } buffer && buffer.Length == edge * edge ? buffer : new int[checked(edge * edge)];
         Array.Fill(pixels, BackgroundColor);
@@ -22,51 +23,61 @@ internal static class Pseudo3dVisualizationRenderer
         var triangles = volume.SourceTriangleConnectivity;
         var values = volume.DisplayLayerTriangleConductivity;
         ValidatePayload(nodes, triangles, values, volume.DisplayLayerCount);
-        var relativeVariance = volume.DisplayLayerTriangleRelativeVariance;
-        if (relativeVariance is not null)
-        {
-            ValidatePayload(nodes, triangles, relativeVariance, volume.DisplayLayerCount);
-        }
+        var variance = volume.DisplayLayerTriangleRelativeVariance;
+        if (variance is not null) ValidatePayload(nodes, triangles, variance, volume.DisplayLayerCount);
+        var nodeCount = nodes.GetLength(0);
+        var cellCount = triangles.GetLength(0);
+        if (nodalValues is not null &&
+            (nodalValues.GetLength(0) != volume.DisplayLayerCount || nodalValues.GetLength(1) != nodeCount))
+            throw new InvalidDataException("Pseudo-3D nodal values do not match the display mesh.");
 
         var bounds = FindBounds(nodes, volume.NormalizedHeight);
-        var colorScale = lockedScale ?? FindColorScale(values);
-        DrawLayerConnectors(pixels, edge, bounds);
+        var camera = new Projection(bounds, edge, volume.DisplayLayerCount);
+        var scale = lockedScale ?? FindColorScale(nodalValues ?? values);
+        var projected = new (double X, double Y)[nodeCount];
+        var vertexValues = new double[nodeCount];
+        var cellValues = new double[cellCount];
+        var areas = new double[cellCount];
+        var weights = new double[nodeCount];
+        for (var i = 0; i < nodeCount; i++) projected[i] = camera.Map(nodes, i, 0.5);
+        // The orthographic projection multiplies all triangle areas by the same factor.
+        for (var i = 0; i < cellCount; i++)
+            areas[i] = Math.Abs(Edge(projected[triangles[i, 0]], projected[triangles[i, 1]], projected[triangles[i, 2]]));
+
+        DrawConnectors(pixels, edge, camera);
         for (var layer = 0; layer < volume.DisplayLayerCount; layer++)
         {
-            var zFraction = (volume.DisplayLayerZ[layer] - volume.DisplayLayerZ[0]) / volume.NormalizedHeight;
-            for (var triangle = 0; triangle < triangles.GetLength(0); triangle++)
+            if (nodalValues is null)
             {
-                var p0 = Project(nodes, triangles[triangle, 0], zFraction, bounds, edge);
-                var p1 = Project(nodes, triangles[triangle, 1], zFraction, bounds, edge);
-                var p2 = Project(nodes, triangles[triangle, 2], zFraction, bounds, edge);
-                var color = ColorFor(values[layer, triangle], colorScale.Center, colorScale.Range);
-                var alpha = relativeVariance is null
-                    ? (byte)174
-                    : (byte)Math.Round(
-                        174.0 * (1.0 - (0.55 * Math.Sqrt(Math.Clamp(
-                            relativeVariance[layer, triangle],
-                            0.0,
-                            1.0)))));
-                FillTriangle(pixels, edge, p0, p1, p2, color, alpha);
+                Buffer.BlockCopy(values, layer * cellCount * sizeof(double), cellValues, 0, cellCount * sizeof(double));
+                VisualizationRenderer.RealtimeImageRasterCache.ProjectCellValuesToNodes(
+                    cellValues, triangles, areas, vertexValues, weights);
+            }
+            else
+            {
+                // Keep the solver's nodal output. Averaging to triangles and back blurs the two source planes.
+                Buffer.BlockCopy(nodalValues, layer * nodeCount * sizeof(double), vertexValues, 0, nodeCount * sizeof(double));
             }
 
-            DrawLayerOutline(
-                pixels,
-                edge,
-                bounds,
-                zFraction,
-                layer == 0 || layer == volume.DisplayLayerCount - 1 ? (byte)210 : (byte)120);
+            var fraction = (volume.DisplayLayerZ[layer] - volume.DisplayLayerZ[0]) / volume.NormalizedHeight;
+            var offset = camera.VerticalOffset(fraction);
+            var uncertainty = 0.0;
+            for (var i = 0; i < cellCount; i++)
+            {
+                var a = triangles[i, 0];
+                var b = triangles[i, 1];
+                var c = triangles[i, 2];
+                FillTriangle(pixels, edge, offset, projected[a], projected[b], projected[c],
+                    vertexValues[a], vertexValues[b], vertexValues[c], scale);
+                if (variance is not null) uncertainty += variance[layer, i];
+            }
+
+            // Use the outline for confidence so the same value always has the same color.
+            var measured = layer == 0 || layer == volume.DisplayLayerCount - 1;
+            DrawOutline(pixels, edge, camera, offset, measured ? 190 : 120 - 55 * Math.Sqrt(uncertainty / cellCount));
         }
 
-        var bitmap = BitmapSource.Create(
-            edge,
-            edge,
-            96,
-            96,
-            PixelFormats.Bgra32,
-            null,
-            pixels,
-            checked(edge * 4));
+        var bitmap = BitmapSource.Create(edge, edge, 96, 96, PixelFormats.Bgra32, null, pixels, checked(edge * 4));
         bitmap.Freeze();
         return bitmap;
     }
@@ -122,105 +133,101 @@ internal static class Pseudo3dVisualizationRenderer
         return (minX, maxX, minY, maxY, height);
     }
 
-    internal static (double Center, double Range) FindColorScale(double[,] values)
+    internal static (double Center, double Range) FindColorScale(double[,] values,
+        RealtimeImageColorScaleTracker? tracker = null) => FindColorScale(values, tracker, 1, out _);
+
+    internal static (double Center, double Range) FindColorScale(double[,] values,
+        RealtimeImageColorScaleTracker? tracker, double displayRangeFactor, out bool driftLimited)
     {
-        var finite = new List<double>(values.Length);
-        foreach (double value in values)
-            if (double.IsFinite(value)) finite.Add(value);
-        if (finite.Count == 0) return (0, 1);
-        finite.Sort();
-        var middle = finite.Count / 2;
-        var center = finite.Count % 2 == 0 ? (finite[middle - 1] + finite[middle]) * 0.5 : finite[middle];
-        var range = Math.Max(Math.Abs(finite[0] - center), Math.Abs(finite[^1] - center));
-        // A uniform first frame still establishes a finite locked scale. Subsequent
-        // global changes must be visible rather than being re-centered each frame.
-        return (center, Math.Max(range, Math.Max(Math.Abs(center) * 0.01, 1.0e-6)));
+        var count = values.GetLength(1);
+        var rowBytes = count * sizeof(double);
+        var endpoints = new double[2 * count];
+        Buffer.BlockCopy(values, 0, endpoints, 0, rowBytes);
+        Buffer.BlockCopy(values, (values.GetLength(0) - 1) * rowBytes, endpoints, rowBytes, rowBytes);
+        var scale = (tracker ?? new RealtimeImageColorScaleTracker()).Update(endpoints);
+        // Apply only to this display, outside the tracker. A subsequent
+        // strong target should not inherit a previous frame's drift floor.
+        var floor = scale.CandidateRange * displayRangeFactor;
+        driftLimited = displayRangeFactor > 1 && double.IsFinite(floor) && floor > scale.Range;
+        return (scale.Center, driftLimited ? floor : scale.Range);
     }
-    internal static (double X, double Y) Project(
-        double[,] nodes,
-        int nodeIndex,
-        double zFraction,
-        (double MinX, double MaxX, double MinY, double MaxY, double Height) bounds,
-        int edge)
+
+    // Reduce the viewing angle for closely spaced planes. A single orthographic
+    // camera preserves the model dimensions and keeps adjacent slices separate.
+    private readonly struct Projection
     {
-        var width = bounds.MaxX - bounds.MinX;
-        var depth = bounds.MaxY - bounds.MinY;
-        var x = nodes[nodeIndex, 0] - (bounds.MinX + bounds.MaxX) * 0.5;
-        var y = nodes[nodeIndex, 1] - (bounds.MinY + bounds.MaxY) * 0.5;
-        var z = (zFraction - 0.5) * bounds.Height;
-        // One uniform model-to-pixel scale preserves the actual axial / radial ratio.
-        // Orthographic camera pitched 30 degrees around X: no roll and no z→x shear.
-        const double vertical = 0.8660254037844386;
-        var scale = edge * 0.84 / Math.Max(width, depth * 0.5 + bounds.Height * vertical);
-        return (edge * 0.5 + x * scale,
-            edge * 0.5 - (y * 0.5 + z * vertical) * scale);
+        private readonly double originX, originY, scale, depthScale;
+        internal readonly double RadiusX, RadiusY, HalfHeight;
+
+        internal Projection((double MinX, double MaxX, double MinY, double MaxY, double Height) bounds,
+            int edge, int layerCount)
+        {
+            var width = bounds.MaxX - bounds.MinX;
+            var depth = bounds.MaxY - bounds.MinY;
+            var spacing = bounds.Height / Math.Max(1, layerCount - 1);
+            var pitch = Math.Atan(Math.Min(1 / Math.Sqrt(3), 0.86 * spacing / depth));
+            var (sine, cosine) = Math.SinCos(pitch);
+            scale = edge * 0.92 / Math.Max(width, depth * sine + bounds.Height * cosine);
+            depthScale = scale * sine;
+            originX = edge * 0.5 - (bounds.MinX + bounds.MaxX) * 0.5 * scale;
+            originY = edge * 0.5 + (bounds.MinY + bounds.MaxY) * 0.5 * depthScale;
+            RadiusX = width * scale * 0.5;
+            RadiusY = depth * depthScale * 0.5;
+            HalfHeight = bounds.Height * cosine * scale * 0.5;
+        }
+
+        internal double VerticalOffset(double fraction) => (1 - 2 * fraction) * HalfHeight;
+
+        internal (double X, double Y) Map(double[,] nodes, int index, double fraction) =>
+            (originX + nodes[index, 0] * scale, originY - nodes[index, 1] * depthScale + VerticalOffset(fraction));
     }
-    private static void DrawLayerConnectors(
-        int[] pixels,
-        int edge,
-        (double MinX, double MaxX, double MinY, double MaxY, double Height) bounds)
+
+    internal static (double X, double Y) Project(double[,] nodes, int nodeIndex, double zFraction,
+        (double MinX, double MaxX, double MinY, double MaxY, double Height) bounds, int edge, int layerCount = 5) =>
+        new Projection(bounds, edge, layerCount).Map(nodes, nodeIndex, zFraction);
+
+    private static void DrawConnectors(int[] pixels, int edge, Projection camera)
     {
-        var nodes = new double[,]
+        var left = (int)Math.Floor(edge * 0.5 - camera.RadiusX);
+        var top = (int)Math.Ceiling(edge * 0.5 - camera.HalfHeight);
+        for (var y = top; y < edge - top; y++)
         {
-            { bounds.MinX, (bounds.MinY + bounds.MaxY) * 0.5 },
-            { bounds.MaxX, (bounds.MinY + bounds.MaxY) * 0.5 },
-            { (bounds.MinX + bounds.MaxX) * 0.5, bounds.MinY },
-            { (bounds.MinX + bounds.MaxX) * 0.5, bounds.MaxY }
-        };
-        var nodeBounds = bounds;
-        for (var node = 0; node < nodes.GetLength(0); node++)
-        {
-            DrawLine(
-                pixels,
-                edge,
-                Project(nodes, node, 0.0, nodeBounds, edge),
-                Project(nodes, node, 1.0, nodeBounds, edge),
-                ConnectorColor,
-                150);
+            BlendPixel(pixels, y * edge + left, OutlineColor, 65);
+            BlendPixel(pixels, y * edge + edge - left - 1, OutlineColor, 65);
         }
     }
 
-    private static void DrawLayerOutline(
-        int[] pixels,
-        int edge,
-        (double MinX, double MaxX, double MinY, double MaxY, double Height) bounds,
-        double zFraction,
-        byte alpha)
+    private static void DrawOutline(int[] pixels, int edge, Projection camera, double offset, double opacity)
     {
-        const int samples = 96;
-        var outline = new double[samples, 2];
-        var centerX = 0.5 * (bounds.MinX + bounds.MaxX);
-        var centerY = 0.5 * (bounds.MinY + bounds.MaxY);
-        var radiusX = 0.5 * (bounds.MaxX - bounds.MinX);
-        var radiusY = 0.5 * (bounds.MaxY - bounds.MinY);
-        for (var index = 0; index < samples; index++)
+        var cy = edge * 0.5 + offset;
+        var rx = camera.RadiusX;
+        var ry = camera.RadiusY;
+        var left = Math.Max(0, (int)(edge * 0.5 - rx - 2));
+        var top = Math.Max(0, (int)(cy - ry - 2));
+        var bottom = Math.Min(edge, (int)Math.Ceiling(cy + ry + 2));
+        for (var y = top; y < bottom; y++)
         {
-            var angle = 2.0 * Math.PI * index / samples;
-            outline[index, 0] = centerX + (Math.Cos(angle) * radiusX);
-            outline[index, 1] = centerY + (Math.Sin(angle) * radiusY);
-        }
-
-        for (var index = 0; index < samples; index++)
-        {
-            DrawLine(
-                pixels,
-                edge,
-                Project(outline, index, zFraction, bounds, edge),
-                Project(outline, (index + 1) % samples, zFraction, bounds, edge),
-                OutlineColor,
-                alpha);
+            var dy = (y + 0.5 - cy) / ry;
+            for (var x = left; x < edge - left; x++)
+            {
+                var dx = (x + 0.5 - edge * 0.5) / rx;
+                var f = Math.Abs(dx * dx + dy * dy - 1);
+                if (f > 3 / Math.Min(rx, ry)) continue;
+                var gradient = 2 * Math.Sqrt(dx * dx / (rx * rx) + dy * dy / (ry * ry));
+                var coverage = Math.Max(0, 1.05 - f / Math.Max(gradient, 1e-12));
+                if (coverage > 0) BlendPixel(pixels, y * edge + x, OutlineColor, (byte)Math.Round(opacity * coverage));
+            }
         }
     }
 
-    private static void FillTriangle(
-        int[] pixels,
-        int edge,
-        (double X, double Y) p0,
-        (double X, double Y) p1,
-        (double X, double Y) p2,
-        int color,
-        byte alpha)
+    private static void FillTriangle(int[] pixels, int edge, double offset,
+        (double X, double Y) p0, (double X, double Y) p1, (double X, double Y) p2,
+        double v0, double v1, double v2, (double Center, double Range) scale)
     {
+        if (!double.IsFinite(v0) || !double.IsFinite(v1) || !double.IsFinite(v2)) return;
+        p0.Y += offset;
+        p1.Y += offset;
+        p2.Y += offset;
         var minX = Math.Max(0, (int)Math.Floor(Math.Min(p0.X, Math.Min(p1.X, p2.X))));
         var maxX = Math.Min(edge - 1, (int)Math.Ceiling(Math.Max(p0.X, Math.Max(p1.X, p2.X))));
         var minY = Math.Max(0, (int)Math.Floor(Math.Min(p0.Y, Math.Min(p1.Y, p2.Y))));
@@ -241,29 +248,9 @@ internal static class Pseudo3dVisualizationRenderer
                 var w2 = Edge(p0, p1, point);
                 if (area > 0 ? w0 >= 0 && w1 >= 0 && w2 >= 0 : w0 <= 0 && w1 <= 0 && w2 <= 0)
                 {
-                    BlendPixel(pixels, checked((y * edge) + x), color, alpha);
+                    var value = (v0 * w0 + v1 * w1 + v2 * w2) / area;
+                    pixels[y * edge + x] = VisualizationRenderer.ColorFor(value, scale.Center, scale.Range);
                 }
-            }
-        }
-    }
-
-    private static void DrawLine(
-        int[] pixels,
-        int edge,
-        (double X, double Y) start,
-        (double X, double Y) end,
-        int color,
-        byte alpha)
-    {
-        var steps = Math.Max(1, (int)Math.Ceiling(Math.Max(Math.Abs(end.X - start.X), Math.Abs(end.Y - start.Y))));
-        for (var step = 0; step <= steps; step++)
-        {
-            var fraction = (double)step / steps;
-            var x = (int)Math.Round(start.X + ((end.X - start.X) * fraction));
-            var y = (int)Math.Round(start.Y + ((end.Y - start.Y) * fraction));
-            if (x >= 0 && x < edge && y >= 0 && y < edge)
-            {
-                BlendPixel(pixels, checked((y * edge) + x), color, alpha);
             }
         }
     }
@@ -276,20 +263,6 @@ internal static class Pseudo3dVisualizationRenderer
         var green = ((((foreground >> 8) & 0xFF) * alpha) + (((background >> 8) & 0xFF) * inverse)) / 255;
         var blue = (((foreground & 0xFF) * alpha) + ((background & 0xFF) * inverse)) / 255;
         pixels[index] = unchecked((int)(0xFF000000u | (uint)(red << 16) | (uint)(green << 8) | (uint)blue));
-    }
-
-    private static int ColorFor(double value, double center, double range)
-    {
-        var t = Math.Clamp((value - center) / range, -1.0, 1.0);
-        var magnitude = Math.Abs(t);
-        var white = (R: 248, G: 250, B: 252);
-        var cold = (R: 37, G: 99, B: 235);
-        var hot = (R: 220, G: 38, B: 38);
-        var target = t >= 0.0 ? hot : cold;
-        var red = (byte)Math.Round(white.R + ((target.R - white.R) * magnitude));
-        var green = (byte)Math.Round(white.G + ((target.G - white.G) * magnitude));
-        var blue = (byte)Math.Round(white.B + ((target.B - white.B) * magnitude));
-        return unchecked((int)(0xFF000000u | (uint)(red << 16) | (uint)(green << 8) | blue));
     }
 
     private static double Edge(

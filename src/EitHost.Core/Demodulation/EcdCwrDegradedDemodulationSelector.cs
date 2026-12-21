@@ -1,5 +1,17 @@
 namespace EitHost.Core.Demodulation;
 
+// Physical observations from accepted windows only. Keep them separate from
+// the strict average and the diagnostic average, which can include rejected data.
+internal sealed record TrustedPartialMeasurements(
+    double[] Amplitudes, double[] Real, double[] Imaginary, int[] Counts)
+{
+    internal static TrustedPartialMeasurements? From(DemodulatedObservationAggregate? partial) =>
+        partial is { IncludesRejectedWindows: false }
+            ? new(partial.FlattenAmplitudesRowMajor(), partial.FlattenRealRowMajor(),
+                partial.FlattenImaginaryRowMajor(), partial.FlattenSampleCountsRowMajor())
+            : null;
+}
+
 public sealed record EcdCwrDegradedDemodulationSelection(
     bool CanReconstruct,
     double[] TargetVoltage208,
@@ -15,7 +27,7 @@ public sealed record EcdCwrDegradedDemodulationSelection(
 
 public sealed class EcdCwrDegradedDemodulationSelector
 {
-    public const string PolicyVersion = "ecd-cwr-degraded-window-mask-v1";
+    public const string PolicyVersion = "ecd-cwr-degraded-window-mask-v2";
     public const int MinimumTrustedMeasurementCount = 104;
     public const int MinimumEffectiveMeasurementCount = 64;
     public const int MinimumTrustedStimulationCount = 8;
@@ -26,9 +38,21 @@ public sealed class EcdCwrDegradedDemodulationSelector
     public EcdCwrDegradedDemodulationSelection Select(
         RealtimeDemodulatedBlock block,
         IReadOnlyList<double> referenceVoltage208,
-        IReadOnlyList<double>? contactWeight208 = null)
+        IReadOnlyList<double>? contactWeight208 = null,
+        bool requirePhase = false)
     {
         ArgumentNullException.ThrowIfNull(block);
+        return SelectMeasured(TrustedPartialMeasurements.From(block.TrustedPartialAverage),
+            referenceVoltage208, contactWeight208, block.DiagnosticAverage?.FiniteMeasurementCount, requirePhase);
+    }
+
+    internal static EcdCwrDegradedDemodulationSelection SelectMeasured(
+        TrustedPartialMeasurements? partial,
+        IReadOnlyList<double> referenceVoltage208,
+        IReadOnlyList<double>? contactWeight208,
+        int? diagnosticCount = null,
+        bool requirePhase = false)
+    {
         ArgumentNullException.ThrowIfNull(referenceVoltage208);
         if (referenceVoltage208.Count != DemodulatedFrame.FlattenedMeasurementCount ||
             referenceVoltage208.Any(value => !double.IsFinite(value)))
@@ -49,58 +73,66 @@ public sealed class EcdCwrDegradedDemodulationSelector
 
         var target = referenceVoltage208.ToArray();
         var weights = new double[DemodulatedFrame.FlattenedMeasurementCount];
-        var partial = block.TrustedPartialAverage;
-        if (partial is null)
+        if (partial is not { Amplitudes.Length: 208, Real.Length: 208, Imaginary.Length: 208, Counts.Length: 208 })
         {
-            return CreateUnavailableSelection(block, target, weights, "健康窗部分平均不可用");
+            return CreateUnavailableSelection(diagnosticCount, target, weights, "健康窗部分平均不可用");
         }
 
-        var partialAmplitude = partial.FlattenAmplitudesRowMajor();
-        var partialCounts = partial.FlattenSampleCountsRowMajor();
-        var maximumSampleCount = Math.Max(1, partial.MaximumSampleCount);
+        var partialAmplitude = partial.Amplitudes;
+        var partialCounts = partial.Counts;
+        var maximumSampleCount = Math.Max(1, partialCounts.Max());
         var trustedRows = new bool[DemodulatedFrame.StimulationCount];
         var trustedMeasurementCount = 0;
+        var effectiveRows = 0;
         for (var stimulation = 0; stimulation < DemodulatedFrame.StimulationCount; stimulation++)
         {
-            var rowTrusted = true;
+            var trustedInRow = 0;
+            var hasEffectiveChannel = false;
             for (var column = 0; column < DemodulatedFrame.MeasurementsPerStimulation; column++)
             {
                 var index = (stimulation * DemodulatedFrame.MeasurementsPerStimulation) + column;
                 var value = partialAmplitude[index];
                 var sampleCount = partialCounts[index];
-                if (sampleCount <= 0 || !double.IsFinite(value))
+                if (sampleCount <= 0 || !double.IsFinite(value) || value <= 0 ||
+                    requirePhase && (!double.IsFinite(partial.Real[index]) || !double.IsFinite(partial.Imaginary[index]) ||
+                        partial.Real[index] == 0 && partial.Imaginary[index] == 0))
                 {
-                    rowTrusted = false;
                     target[index] = referenceVoltage208[index];
                     weights[index] = 0.0;
                     continue;
                 }
 
+                trustedInRow++;
                 trustedMeasurementCount++;
                 target[index] = value;
                 var support = Math.Clamp(sampleCount / (double)maximumSampleCount, 0.0, 1.0);
                 weights[index] = support * contactWeight208[index];
+                hasEffectiveChannel |= weights[index] >= MinimumEffectiveWeight;
             }
 
-            trustedRows[stimulation] = rowTrusted;
+            if (hasEffectiveChannel) effectiveRows++;
+            // One bad channel need not invalidate a whole drive. Require a
+            // majority of physically measured channels in each counted row.
+            trustedRows[stimulation] = trustedInRow > DemodulatedFrame.MeasurementsPerStimulation / 2;
         }
 
         var trustedStimulationCount = trustedRows.Count(trusted => trusted);
         var maximumMissingGap = FindMaximumMissingRingGap(trustedRows);
         var effectiveMeasurementCount = weights.Count(weight => weight >= MinimumEffectiveWeight);
-        var diagnosticMeasurementCount = block.DiagnosticAverage?.FiniteMeasurementCount
+        var diagnosticMeasurementCount = diagnosticCount
             ?? trustedMeasurementCount;
         var canReconstruct = trustedMeasurementCount >= MinimumTrustedMeasurementCount &&
             effectiveMeasurementCount >= MinimumEffectiveMeasurementCount &&
+            effectiveRows >= MinimumTrustedStimulationCount &&
             trustedStimulationCount >= MinimumTrustedStimulationCount &&
             maximumMissingGap <= MaximumAllowedMissingStimulationGap;
         var imageQualityCap = Math.Min(
             MaximumImageQualityCap,
             0.65 * effectiveMeasurementCount / DemodulatedFrame.FlattenedMeasurementCount);
         var status = canReconstruct
-            ? $"降级重构可用：健康 {trustedMeasurementCount}/208，有效 {effectiveMeasurementCount}/208，激励行 {trustedStimulationCount}/16"
-            : $"降级重构覆盖不足：健康 {trustedMeasurementCount}/208，有效 {effectiveMeasurementCount}/208，激励行 {trustedStimulationCount}/16，最大缺口 {maximumMissingGap}";
-        var policy = $"{PolicyVersion}:trusted={trustedMeasurementCount}:effective={effectiveMeasurementCount}:rows={trustedStimulationCount}:gap={maximumMissingGap}";
+            ? $"降级重构可用：健康 {trustedMeasurementCount}/208，有效 {effectiveMeasurementCount}/208，激励行 {trustedStimulationCount}/16，有效行 {effectiveRows}/16"
+            : $"降级重构覆盖不足：健康 {trustedMeasurementCount}/208，有效 {effectiveMeasurementCount}/208，激励行 {trustedStimulationCount}/16，有效行 {effectiveRows}/16，最大缺口 {maximumMissingGap}";
+        var policy = $"{PolicyVersion}:trusted={trustedMeasurementCount}:effective={effectiveMeasurementCount}:rows={trustedStimulationCount}:effective-rows={effectiveRows}:gap={maximumMissingGap}";
         return new EcdCwrDegradedDemodulationSelection(
             canReconstruct,
             target,
@@ -116,7 +148,7 @@ public sealed class EcdCwrDegradedDemodulationSelector
     }
 
     private static EcdCwrDegradedDemodulationSelection CreateUnavailableSelection(
-        RealtimeDemodulatedBlock block,
+        int? diagnosticCount,
         double[] target,
         double[] weights,
         string reason)
@@ -127,7 +159,7 @@ public sealed class EcdCwrDegradedDemodulationSelector
             weights,
             TrustedMeasurementCount: 0,
             EffectiveMeasurementCount: 0,
-            DiagnosticMeasurementCount: block.DiagnosticAverage?.FiniteMeasurementCount ?? 0,
+            DiagnosticMeasurementCount: diagnosticCount ?? 0,
             TrustedStimulationCount: 0,
             MaximumMissingStimulationGap: DemodulatedFrame.StimulationCount,
             ImageQualityCap: 0.0,

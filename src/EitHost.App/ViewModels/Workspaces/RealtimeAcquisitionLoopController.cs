@@ -49,6 +49,7 @@ internal sealed class RealtimeAcquisitionLoopController
         RealtimeRunState state,
         CancellationToken cancellationToken)
     {
+        using var power = AcquisitionPowerRequest.TryAcquire(callbacks.Diagnostic);
         if (config.TimeDivisionGroup is { } group)
         {
             await group.RunMemberAsync(config, state, usb2070NativeApi, callbacks, cancellationToken).ConfigureAwait(false);
@@ -117,7 +118,9 @@ internal sealed class RealtimeAcquisitionLoopController
                 $"tick={ddsStartup.Execution.TimerTicks}；正在打开 USB2070 #{config.UsbDevice.DeviceNumber}。");
             callbacks.PublishStatus($"{config.SetLabel} 实时成像启动中：正在启动采集卡。");
             var service = new Usb2070Service(usb2070NativeApi);
-            session = service.Open(config.UsbDevice);
+            session = await service.OpenForAcquisitionAsync(config.UsbDevice, cancellationToken, callbacks.Diagnostic)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             session.StartAcquisition(config.AcquisitionSettings);
             var acquisitionMetadata = session.LastAcquisitionMetadata ?? CreateAcquisitionMetadata(config.AcquisitionSettings);
             state.RawRingAcquisitionMetadata = acquisitionMetadata;
@@ -156,13 +159,15 @@ internal sealed class RealtimeAcquisitionLoopController
 
             var valuesPerRead = checked(config.ReadRows * Usb2070Constants.RequiredMeasurementChannelCount);
             var buffer = new ushort[valuesPerRead];
+            var reader = new Usb2070ContinuousReader(session, config.AcquisitionSettings);
             var loggedFirstRead = false;
             long nextSampleIndex = 0;
             while (!cancellationToken.IsCancellationRequested)
             {
                 state.RunCoordinator.EnsureConsumerRunning();
+                pipeline.ThrowIfFaulted();
                 rawPersistenceQueue?.ThrowIfFaulted();
-                var readCount = session.Read(buffer, checked((uint)buffer.Length));
+                var readCount = reader.Read(buffer, cancellationToken, out var restarted);
                 var readCompletedAt = DateTimeOffset.UtcNow;
                 if (!loggedFirstRead)
                 {
@@ -178,12 +183,19 @@ internal sealed class RealtimeAcquisitionLoopController
                 var readEndSampleIndex = checked(nextSampleIndex + matrix.GetLength(0));
                 var bufferOverflow = session.LastReadBufferOverflow;
                 RawAcquisitionDiscontinuityEvent? discontinuity = null;
-                if (bufferOverflow)
+                if (restarted)
+                {
+                    callbacks.Diagnostic($"{config.SetLabel} USB2070 #{session.Device.DeviceNumber} stale transfer rejected; AD restarted at row={nextSampleIndex}");
+                    callbacks.PublishStatus($"{config.SetLabel} 未收到新样本，已重新启动本卡采集。断点已标记，正在重新同步解调。");
+                }
+                if (bufferOverflow || restarted)
                 {
                     discontinuity = new RawAcquisitionDiscontinuityEvent(
                         nextSampleIndex,
                         readEndSampleIndex,
-                        readCompletedAt);
+                        readCompletedAt,
+                        bufferOverflow ? RawAcquisitionDiscontinuityEvent.UsbBufferOverflowReason :
+                            RawAcquisitionDiscontinuityEvent.UsbReadRestartReason);
                     state.RecordAcquisitionDiscontinuity(discontinuity);
                 }
 
@@ -195,7 +207,7 @@ internal sealed class RealtimeAcquisitionLoopController
                         nextSampleIndex,
                         discontinuity);
 
-                _ = pipeline.TryEnqueue(matrix, nextSampleIndex, bufferOverflow);
+                _ = pipeline.TryEnqueue(matrix, nextSampleIndex, bufferOverflow, restarted);
                 nextSampleIndex = readEndSampleIndex;
                 state.TotalRawSamples = nextSampleIndex;
                 if (rawBatch is not null && rawPersistenceQueue is not null)
@@ -229,42 +241,36 @@ internal sealed class RealtimeAcquisitionLoopController
         {
             realtimeLoopFailure = ex;
             callbacks.Diagnostic($"{config.SetLabel} loop failed: {ex}");
-            callbacks.PublishSummary(config.SetLabel, $"{config.SetLabel} 实时成像异常：{ex.Message}");
-            callbacks.PublishStatus($"{config.SetLabel} 实时成像异常：{ex.Message}");
-            callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime loop failed {ex.Message}");
-            throw;
         }
         finally
         {
+            // Hardware shutdown must not depend on the preview, dispatcher, or error UI.
             callbacks.Diagnostic($"{config.SetLabel} loop cleanup begin");
+            var usbFailed = realtimeLoopFailure is Usb2070NativeException;
+            void RecordShutdownFailure(Exception error)
+            {
+                callbacks.Diagnostic($"{config.SetLabel} hardware shutdown failed: {error}");
+                realtimeLoopFailure = realtimeLoopFailure is null ? error : new AggregateException(realtimeLoopFailure, error);
+            }
             try
             {
                 session?.StopAcquisition();
             }
-            catch (Exception ex)
-            {
-                callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime AD stop warning {ex.Message}");
-            }
-            finally
-            {
-                session?.Dispose();
-            }
+            catch (Exception ex) { RecordShutdownFailure(ex); }
+            try { session?.Dispose(); }
+            catch (Exception ex) { RecordShutdownFailure(ex); }
 
             if (ddsTransport is not null)
             {
                 try
                 {
                     await state.DdsCommands!.CloseAsync(
-                        ddsClient => callbacks.SendDdsCommand(
-                            config.SetLabel,
-                            "停止激励",
-                            () => ddsClient.StopExcitationAsync()),
+                        ddsClient => RealtimeDdsCommandChannel.ConfirmStopAsync(config.SetLabel, config.DdsPortName,
+                            () => callbacks.SendDdsCommand(config.SetLabel, "停止激励", () => ddsClient.StopExcitationAsync()),
+                            callbacks.Diagnostic),
                         ddsTransport.Dispose).ConfigureAwait(false);
                 }
-                catch (Exception ex)
-                {
-                    callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime DDS stop warning {ex.Message}");
-                }
+                catch (Exception ex) { RecordShutdownFailure(ex); }
                 finally
                 {
                     state.DdsCommands = null;
@@ -294,11 +300,19 @@ internal sealed class RealtimeAcquisitionLoopController
 
             rawBatchCollector?.Dispose();
 
+            if (realtimeLoopFailure is not null)
+            {
+                state.RequestStop();
+                callbacks.PublishStatus($"{config.SetLabel} 实时成像异常：{realtimeLoopFailure.Message}");
+                state.ReportedLoopFailure = realtimeLoopFailure;
+                callbacks.PanelLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime loop failed {realtimeLoopFailure.Message}");
+            }
+
             if (pipeline is not null)
             {
                 try
                 {
-                    if (config.PersistAllDemodulatedBlocks && realtimeLoopFailure is null)
+                    if (config.PersistAllDemodulatedBlocks && (realtimeLoopFailure is null || usbFailed))
                     {
                         var drained = pipeline.CompleteAsync();
                         var consumer = state.RunCoordinator.WaitForConsumerAsync();
@@ -352,7 +366,10 @@ internal sealed class RealtimeAcquisitionLoopController
                 }
             }
 
-            await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
+            // An outstanding neutral write may still attach the first mesh.
+            var awaitingGeometry = state.FlushRemainingNeutral is not null;
+            if (!awaitingGeometry)
+                await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
 
             Exception? rawPersistenceFailure = rawEnqueueFailure;
             if (rawPersistenceQueue is not null)
@@ -365,6 +382,8 @@ internal sealed class RealtimeAcquisitionLoopController
                 {
                     rawPersistenceFailure = ex;
                     callbacks.Diagnostic($"{config.SetLabel} raw persistence queue failed: {ex}");
+                    if (rawPersistenceQueue.CleanupFailure is { } cleanup)
+                        callbacks.Diagnostic($"{config.SetLabel} raw batch release also failed: {cleanup}");
                 }
 
                 try
@@ -402,17 +421,21 @@ internal sealed class RealtimeAcquisitionLoopController
                 derivedPersistenceFailure = ex;
                 callbacks.Diagnostic($"{config.SetLabel} derived persistence queue failed: {ex}");
             }
+            if (awaitingGeometry)
+                await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
 
+            // Dispose awaits the same processing task. Its failure must not bypass
+            // recording the run outcome and resetting the acquisition controls.
+            if (pipeline is not null)
+            {
+                try { await pipeline.DisposeAsync().ConfigureAwait(false); }
+                catch (Exception ex) { realtimeLoopFailure ??= ex; }
+            }
             state.RawRingBuffer = null;
             callbacks.CompleteExperimentRun(
                 config,
                 state,
                 realtimeLoopFailure ?? consumerFailure ?? rawPersistenceFailure ?? derivedPersistenceFailure);
-
-            if (pipeline is not null)
-            {
-                await pipeline.DisposeAsync().ConfigureAwait(false);
-            }
 
             var totals = $"{config.SetLabel} 已停止：解调 {state.BlocksProcessed} 块，高质量 {state.HighQualityBlocks} 块，" +
                 $"已重构 {state.ReconstructionFrames} 块，跳过实时重构 {state.SkippedReconstructionBlocks} 块。";
@@ -421,6 +444,8 @@ internal sealed class RealtimeAcquisitionLoopController
             callbacks.PublishSummary(config.SetLabel, totals);
             await callbacks.CompleteUi(config, state).ConfigureAwait(false);
             callbacks.Diagnostic($"{config.SetLabel} loop cleanup complete");
+            if (realtimeLoopFailure is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(realtimeLoopFailure).Throw();
             if (realtimeLoopFailure is null && consumerFailure is not null)
             {
                 throw new InvalidOperationException(

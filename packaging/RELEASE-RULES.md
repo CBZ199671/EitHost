@@ -3,7 +3,7 @@
 完成影响 EitHost 程序、运行配置或构建/打包流程的修改后，应构建对应版本并替换同一个日常运行目录。纯文档、注释或 agent 指令修改按其影响检查即可。该规则与根目录 `AGENTS.md` 一起执行。
 
 唯一入口：`release/EitHost-Windows-x64/EitHost.App.exe`。
-本工作区的绝对目录：`C:\Users\huolo\Desktop\EIT updata\EitHost\release\EitHost-Windows-x64`。
+路径相对于当前仓库根目录解析。请勿把本机绝对路径写入公开说明。
 
 ## 程序更新的完成要求
 

@@ -31,7 +31,7 @@ public static class Pseudo3dTimeDivisionContract
         lower is not null && upper is not null && lower.SessionId == upper.SessionId &&
         lower.Round == upper.Round && lower.Slot == 0 && upper.Slot == 1;
 
-    internal static bool AreConsecutiveAcquisitions(Pseudo3dAcquisitionStamp? previous, Pseudo3dAcquisitionStamp? current)
+    public static bool AreConsecutiveAcquisitions(Pseudo3dAcquisitionStamp? previous, Pseudo3dAcquisitionStamp? current)
     {
         if (previous is null || current is null || previous.Slot is not (0 or 1) ||
             previous.SessionId != current.SessionId || previous.Slot != current.Slot ||

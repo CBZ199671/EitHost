@@ -15,7 +15,7 @@ internal static class Hdf5BlockStageInspector
         IReadOnlyList<string> stages)
     {
         var file = Hdf5IncrementalStageAppender.OpenFileWithStrongClose(
-            access => H5F.open(path, H5F.ACC_RDONLY, access), $"inspect derived artifact '{path}'",
+            access => Hdf5NativeFile.Open(path, H5F.ACC_RDONLY, access), $"inspect derived artifact '{path}'",
             leaseProbePath: path, leaseProbeAccess: FileAccess.Read);
         using var nativeCall = Hdf5NativeCallGate.Enter();
         Exception? primaryException = null;

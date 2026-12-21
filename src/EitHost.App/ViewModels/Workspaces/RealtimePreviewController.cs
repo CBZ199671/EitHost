@@ -22,7 +22,6 @@ internal sealed record RealtimePreviewCallbacks(
 internal sealed class RealtimePreviewController
 {
     private const int CoalescedLogLimit = 32;
-    private const double LowImageQualityThreshold = 0.65;
     private static readonly TimeSpan PreviewInterval = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan DemodPreviewInterval = TimeSpan.FromMilliseconds(125);
     private static readonly TimeSpan BoundaryFitPreviewInterval = TimeSpan.FromMilliseconds(125);
@@ -158,7 +157,7 @@ internal sealed class RealtimePreviewController
         int referenceEpoch)
     {
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!state.TryCommitReconstructionState(
+        if (!stateStore.TryCommitResultState(state,
                 dynamicGeneration,
                 referenceEpoch,
                 () => stateStore.PublishReconstructionActivity(setLabel, displayed, activity)))
@@ -211,15 +210,14 @@ internal sealed class RealtimePreviewController
         string setLabel,
         RealtimeRunState state,
         ElectrodeContactDiagnosticResult? contactResult,
-        string stats,
-        string activity)
-        => PostNeutralImage(setLabel, state, contactResult, new RealtimeNeutralImagePresentation(stats, activity));
+        RealtimeNeutralImagePresentation neutral)
+        => PostNeutralImage(setLabel, state, contactResult, neutral);
 
     private void PostNeutralImage(string setLabel, RealtimeRunState state,
         ElectrodeContactDiagnosticResult? contactResult, RealtimeNeutralImagePresentation neutral)
     {
         state.ImageRasterCache.ResetColorScale();
-        if (state.VisualizationWorker?.TryPost(new RealtimeVisualizationWorkItem(
+        if (!state.QueueVisualization(new RealtimeVisualizationWorkItem(
                 null,
                 [],
                 [],
@@ -232,7 +230,7 @@ internal sealed class RealtimePreviewController
                 state.ReferenceEpoch,
                 state.DynamicKalmanGeneration,
                 NeutralPresentation: neutral,
-                NonReplaceable: true)) != true)
+                NonReplaceable: true)))
         {
             callbacks.AddDiagnostic($"{setLabel} neutral visualization request rejected");
         }
@@ -291,7 +289,7 @@ internal sealed class RealtimePreviewController
         string? roiReadiness = null)
     {
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!state.TryCommitReconstructionState(
+        if (!stateStore.TryCommitResultState(state,
                 dynamicGeneration,
                 referenceEpoch,
                 () => stateStore.PublishQualityAxes(
@@ -470,9 +468,12 @@ internal sealed class RealtimePreviewController
             callbacks.DemodDisplayMode());
     }
 
-    internal RealtimePreviewUiUpdate CreatePendingUpdate()
+    internal RealtimePreviewUiUpdate CreatePendingUpdate(
+        Func<Guid, bool> hasPendingLivePresentation, Guid? completingRun = null)
     {
-        return workspace.RealtimePreviewPresenter.ApplyPending(stateStore.TakePending());
+        var batch = stateStore.TakePending(hasPendingLivePresentation, completingRun);
+        if (batch.LiveImageDeferred) workspace.RealtimePreviewPump.RetryOnNextTick();
+        return workspace.RealtimePreviewPresenter.ApplyPending(batch);
     }
 
     internal void ProcessVisualization(
@@ -517,10 +518,10 @@ internal sealed class RealtimePreviewController
         }
 
         var started = Stopwatch.GetTimestamp();
-        var renderNeutral = item.BoundaryChangeDecision is { Action: not EcdCwrBoundaryChangeAction.Change };
-        var lowConfidence = !renderNeutral &&
-            item.ImageQualityScore is { } quality &&
-            quality < LowImageQualityThreshold;
+        var showQuietMeasurement = result.TimeDivision?.UnconfirmedMeasuredChange == true;
+        var renderNeutral = !showQuietMeasurement &&
+            item.BoundaryChangeDecision is { Action: not EcdCwrBoundaryChangeAction.Change };
+        var lowConfidence = IsLowConfidence(item.ImageQualityScore, renderNeutral);
         var imagePolarity = VisualizationRenderer.NormalizeRealtimeImagePolarity(callbacks.ImagePolarity());
         var imageGain = Math.Clamp(callbacks.ImageGain(), 0.1, 5.0);
         VisualizationRenderer.RealtimeRenderedImage? rendered = null;
@@ -571,9 +572,7 @@ internal sealed class RealtimePreviewController
         if (renderNeutral)
         {
             var decision = item.BoundaryChangeDecision!;
-            var stateText = decision.Action == EcdCwrBoundaryChangeAction.PendingChange
-                ? $"候选变化 {decision.ConsecutiveChangeCount}/3"
-                : "无变化";
+            var stateText = RealtimeNeutralImagePresentation.Describe(decision);
             stats =
                 $"block {result.BlockNumber} · 逆求解已完成 · ΔV {stateText} · " +
                 $"score {decision.GlobalScore:F2}/{decision.Threshold:F2} · 3σ通道 {decision.ExcursionCount}/208 · " +
@@ -584,6 +583,8 @@ internal sealed class RealtimePreviewController
             var scaleLabel = ReconstructionScale.ToDisplayLabel(result.ReconstructionScaleStatus);
             var ranges = RealtimeVisualizationProjection.FormatImageRange(result);
             stats = $"block {result.BlockNumber} · {config.ReconstructionRoute} · {scaleLabel} {ranges} · backend {result.BackendElapsed.TotalMilliseconds:F0} ms · render {renderMilliseconds:F0} ms{contactSuffix}";
+            if (showQuietMeasurement && item.BoundaryChangeDecision is { } quiet)
+                stats += $" · ΔV {RealtimeNeutralImagePresentation.Describe(quiet)} · score {quiet.GlobalScore:F2}/{quiet.Threshold:F2}";
         }
 
         if (config.EnableDynamicKalman && !renderNeutral)
@@ -607,12 +608,17 @@ internal sealed class RealtimePreviewController
                     ScaleRange: rendered?.ColorScale?.Range,
                     OverlayDisposition: renderNeutral ? "neutral" : "conductivity",
                     LowConfidence: lowConfidence,
-                    Stats: stats))
+                    Stats: stats,
+                    MeasurementFlag: result.MeasurementFlag,
+                    ContactSummary: item.ContactResult?.Summary,
+                    ElectrodeStates: item.ContactResult?.States.Select(s => s.ToString()).ToArray()))
             : null;
         _ = PublishImageIfCurrent(
             config.SetLabel,
             new RealtimeImagePreviewSnapshot(image, stats, lowConfidence, liveCommit, components,
-                renderNeutral ? "中性基线 · 尚未检出可信变化" : null),
+                renderNeutral ? RealtimeNeutralImagePresentation.NoticeFor(item.BoundaryChangeDecision!) :
+                    showQuietMeasurement ? "变化未确认 · 显示实测重构" :
+                    ContactImagingPolicy.Describe(result.MeasurementFlag) is { Length: > 0 } notice ? notice : null),
             ComposeImagingSummary(config.SetLabel, state),
             state,
             item);
@@ -636,7 +642,7 @@ internal sealed class RealtimePreviewController
         }
 
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!state.TryCommitReconstructionState(
+        if (!stateStore.TryCommitResultState(state,
                 item.DynamicGeneration,
                 item.ReferenceEpoch,
                 () =>
@@ -662,7 +668,7 @@ internal sealed class RealtimePreviewController
         RealtimeVisualizationWorkItem item)
     {
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!state.TryCommitReconstructionState(
+        if (!stateStore.TryCommitResultState(state,
                 item.DynamicGeneration,
                 item.ReferenceEpoch,
                 () => stateStore.PublishBoundary(setLabel, displayed, snapshot)))
@@ -682,7 +688,7 @@ internal sealed class RealtimePreviewController
         RealtimeVisualizationWorkItem item)
     {
         var displayed = callbacks.IsDisplayedSet(setLabel);
-        if (!state.TryCommitReconstructionState(
+        if (!stateStore.TryCommitResultState(state,
                 item.DynamicGeneration,
                 item.ReferenceEpoch,
                 () => stateStore.PublishImage(setLabel, displayed, snapshot, summary)))

@@ -119,6 +119,8 @@ public sealed record RealtimeReconstructionRequest
 
     public BoundaryVoltagePhasors? ComplexMeasurements { get; init; }
 
+    public Neural.NeuralDeviceProfile? NeuralProfile { get; init; }
+
     public BoundReconstructionMesh? BoundMesh { get; init; }
 
     // Historical algorithm manifests and signed-real comparison studies

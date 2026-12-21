@@ -17,13 +17,15 @@ internal sealed record RealtimeReconstructionCallbacks(
     Action<RealtimeRunState, int, int, IReadOnlyList<string>, string?> PublishUi,
     Func<RealtimeRunState, bool> ShouldRenderBoundaryFit,
     Func<RealtimeRunState, bool> ShouldRenderImage,
-    Func<RealtimeRunState, bool> ShouldPublishStatus);
+    Func<RealtimeRunState, bool> ShouldPublishStatus,
+    Action<RealtimeRunState, RealtimeDemodulatedBlock, int, int, string>? MarkReconstructionGap = null);
 
 internal sealed class RealtimeReconstructionController
 {
     private const int MaxConsecutiveFailures = 3;
     internal static readonly TimeSpan WarmupTimeout = Timeout.InfiniteTimeSpan;
     internal static readonly TimeSpan BackendResetTimeout = TimeSpan.FromSeconds(20);
+    internal static readonly TimeSpan BackendRecoveryTimeout = TimeSpan.FromSeconds(90);
     internal static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(3);
 
     private readonly IRealtimeReconstructionBackend backend;
@@ -59,12 +61,11 @@ internal sealed class RealtimeReconstructionController
         bool backendSessionResetPending,
         bool backendSessionWarmupPending,
         string? reconstructionRoute = null) =>
-        reconstructionRoute == EitHost.Core.Reconstruction.Neural.NeuralRoutes.ResidualUNet ||
-        completedReconstructionFrames <= 0 || backendSessionWarmupPending
-            ? WarmupTimeout
-            : backendSessionResetPending
-                ? BackendResetTimeout
-                : RequestTimeout;
+        backendSessionWarmupPending
+            ? BackendRecoveryTimeout
+            : reconstructionRoute == NeuralRoutes.ResidualUNet || completedReconstructionFrames <= 0
+                ? WarmupTimeout
+                : backendSessionResetPending ? BackendResetTimeout : RequestTimeout;
 
     internal bool TryDeferComplexReconstruction(
         RealtimeImagingRunConfig config,
@@ -76,7 +77,9 @@ internal sealed class RealtimeReconstructionController
         var requiresFormalReference = EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute);
         var waitingForReference = (requiresFormalReference && state.ReferenceIsProvisional) ||
             state.ReferenceReal208 is null || state.ReferenceImaginary208 is null;
-        if (!waitingForReference && !diagnosticOnly && state.StartupDegradedReference is null)
+        // A masked startup reference includes measured phase. Physics routes
+        // accept it with the original electrode exclusions and a confidence cap.
+        if (!waitingForReference && !diagnosticOnly && (!requiresFormalReference || state.StartupDegradedReference is null))
             return false;
 
         // Reference preparation and diagnostic-only blocks are expected acquisition
@@ -115,10 +118,13 @@ internal sealed class RealtimeReconstructionController
         double? imageQualityCap,
         string? degradedStatus,
         bool publishRoiMeasurement,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        BoundaryVoltagePhasors? partialPhasors = null)
     {
-        // A high-quality physics preview already carries both components of its provisional reference.
-        var diagnosticOnly = !block.IsHighQuality || (degradedDemodulation && !state.ReferenceIsProvisional);
+        var trustedPartial = degradedDemodulation && partialPhasors is not null &&
+            !NeuralRoutes.IsNeural(config.ReconstructionRoute);
+        var diagnosticOnly = !trustedPartial && (!block.IsHighQuality ||
+            (degradedDemodulation && !state.ReferenceIsProvisional && state.StartupDegradedReference is null));
         if (TryDeferComplexReconstruction(config, state, diagnosticOnly))
             return;
 
@@ -135,6 +141,7 @@ internal sealed class RealtimeReconstructionController
         var timeoutLabel = hasAutomaticTimeout
             ? FormattableString.Invariant($"{timeout.TotalSeconds:F0}s")
             : "manual-cancel-only";
+        if (publishRoiMeasurement) state.BeginRoiSolve(block.BlockNumber, dynamicGeneration, referenceEpoch);
         try
         {
             if (ShouldLogMilestone(block.BlockNumber))
@@ -152,15 +159,17 @@ internal sealed class RealtimeReconstructionController
                 string.Equals(config.DynamicKalmanMode, "auto", StringComparison.Ordinal)
                     ? "fast_image"
                     : config.DynamicKalmanMode;
-            var holdDynamic = boundaryChangeDecision is not null &&
-                EcdCwrBoundaryChangeReconstructionDisposition.FromDecision(boundaryChangeDecision).HoldDynamicState;
+            var disposition = boundaryChangeDecision is null
+                ? null : EcdCwrBoundaryChangeReconstructionDisposition.FromDecision(boundaryChangeDecision);
+            var holdDynamic = disposition?.HoldDynamicState == true;
             var neuralRoute = EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(config.ReconstructionRoute);
             var dynamicKalman = config.EnableDynamicKalman && !neuralRoute && !degradedDemodulation && !holdDynamic
                 ? new RealtimeDynamicKalmanOptions(
                     sessionId: $"{config.ImagingRunId:N}:ref{dynamicGeneration}",
                     fingerprint: FormattableString.Invariant(
                         $"set={config.SetLabel};run={config.ImagingRunId:N};ref={dynamicGeneration};profile={config.BackendProfile};route={config.ReconstructionRoute};mesh={config.MeshSize:G17};freq={config.DacSettings.ActualFrequencyHz:G17};orientation={config.DifferenceOrientation};dynamic={dynamicMode}"),
-                    resetSession: state.DynamicKalmanResetPending,
+                    resetSession: state.DynamicKalmanResetPending ||
+                        state.LastDynamicFrameFlagged != (block.MeasurementFlag is not null),
                     innovationCandidate: temporalInnovationCandidate,
                     upstreamLatencyFrames: 2,
                     processNoiseRelativeStd: dynamicMode == "fast_image"
@@ -193,7 +202,8 @@ internal sealed class RealtimeReconstructionController
                     ? ReconstructionScale.CommonScaleNormalizedRelativeProvenance
                     : ReconstructionScale.NormalizedModelProvenance)
             {
-                BoundMesh = persistence.GetWorkerMesh()
+                BoundMesh = persistence.GetWorkerMesh(),
+                NeuralProfile = config.TimeDivisionGroup?.GetNeuralProfile(config.SetLabel)
             };
             if (config.RequiresBoundaryPhasors)
             {
@@ -203,8 +213,12 @@ internal sealed class RealtimeReconstructionController
                         ? new ComplexBoundaryMeasurements(state.ReferenceReal208!, state.ReferenceImaginary208!,
                             block.MeanReal208, block.MeanImaginary208,
                             ApplicationCoordinatorViewModel.NeuralIdentity(config.Pairing))
-                        : BoundaryVoltagePhasors.ForPhysics(state.ReferenceReal208!, state.ReferenceImaginary208!,
-                            block.MeanReal208, block.MeanImaginary208, block.MeanAmplitude208, target, config.PhaseCalibration)
+                        : trustedPartial ? partialPhasors
+                        : disposition?.UseZeroDifferenceInput == true
+                            ? BoundaryVoltagePhasors.ForPhysics(state.ReferenceReal208!, state.ReferenceImaginary208!,
+                                state.ReferenceReal208!, state.ReferenceImaginary208!, reference, reference, config.PhaseCalibration)
+                            : BoundaryVoltagePhasors.ForPhysics(state.ReferenceReal208!, state.ReferenceImaginary208!,
+                                block.MeanReal208, block.MeanImaginary208, block.MeanAmplitude208, target, config.PhaseCalibration)
                 };
             }
             var reconstructionTask = backend.ReconstructAsync(request, requestTimeout.Token);
@@ -271,7 +285,7 @@ internal sealed class RealtimeReconstructionController
             }
 
             await persistence.RecordReconstructionFailureAsync(config, state, block, error).ConfigureAwait(false);
-            if (!TryRegisterFailure(state, dynamicGeneration, referenceEpoch, error, out var failures))
+            if (!TryRegisterFailure(state, block, dynamicGeneration, referenceEpoch, error, out var failures))
             {
                 LogStaleReconstruction(config.SetLabel, block.BlockNumber, dynamicGeneration, referenceEpoch, "failure-after-persistence", state);
                 return;
@@ -347,8 +361,12 @@ internal sealed class RealtimeReconstructionController
                 return;
             }
 
-            await persistence.RecordReconstructionFailureAsync(config, state, block, ex.Message).ConfigureAwait(false);
-            if (!TryRegisterFailure(state, dynamicGeneration, referenceEpoch, ex.Message, out var failures))
+            var backendTimeout = ex is PyEidorsReconstructionException { ErrorType: "TimeoutError" };
+            await persistence.RecordReconstructionFailureAsync(config, state, block,
+                backendTimeout ? $"reconstruction timeout: {ex.Message}" : ex.Message).ConfigureAwait(false);
+            var transient = IsTransientBackendFailure(ex);
+            if (!TryRegisterFailure(state, block, dynamicGeneration, referenceEpoch, ex.Message, out var failures, transient,
+                    timeout: backendTimeout))
             {
                 LogStaleReconstruction(config.SetLabel, block.BlockNumber, dynamicGeneration, referenceEpoch, "exception-after-persistence", state);
                 return;
@@ -388,7 +406,14 @@ internal sealed class RealtimeReconstructionController
                 referenceEpoch,
                 $"{DateTime.Now:HH:mm:ss} {config.SetLabel} recon exception {ex.Message}",
                 failures,
-                $"{config.SetLabel} 连续 {failures} 次重构异常，已暂停重构；采集和解调继续运行。");
+                transient
+                    ? $"{config.SetLabel} 后端通信异常，采集继续，稍后自动重试重构。"
+                    : $"{config.SetLabel} 连续 {failures} 次重构异常，已暂停重构，采集和解调继续运行。");
+        }
+        finally
+        {
+            if (publishRoiMeasurement && state.EndRoiSolve() is { } gap)
+                PublishRoiGap(state, gap, dynamicGeneration, referenceEpoch, gap.MeasurementFlag ?? ContactImagingPolicy.Missing);
         }
     }
 
@@ -461,10 +486,17 @@ internal sealed class RealtimeReconstructionController
         result = result with
         {
             ImageQualityScore = imageQualityScore,
+            MeasurementFlag = block.MeasurementFlag,
+            AcquiredAt = acquiredAt,
+            Pseudo3dDisplayRangeFactor = config.UsesTimeDivisionPhysics &&
+                boundaryChangeDecision is { Action: EcdCwrBoundaryChangeAction.Change, GlobalScore: > 0 } change
+                    ? Math.Max(1, change.ReferenceDriftScore / change.GlobalScore) : 1,
             TimeDivision = block.TimeDivision is { } stamp ? stamp with
             {
                 TrustedZeroDifference = boundaryChangeDecision is not null &&
-                    EcdCwrBoundaryChangeReconstructionDisposition.FromDecision(boundaryChangeDecision).UseZeroDifferenceInput
+                    EcdCwrBoundaryChangeReconstructionDisposition.FromDecision(boundaryChangeDecision).UseZeroDifferenceInput,
+                UnconfirmedMeasuredChange = boundaryChangeDecision?.IsMeasuredContinuation == true,
+                PendingBoundaryChange = boundaryChangeDecision?.Action == EcdCwrBoundaryChangeAction.PendingChange
             } : null
         };
 
@@ -505,8 +537,12 @@ internal sealed class RealtimeReconstructionController
                     if (result.DynamicKalmanApplied && !advancedGeneration)
                     {
                         state.DynamicKalmanResetPending = false;
+                        state.LastDynamicFrameFlagged = block.MeasurementFlag is not null;
                     }
 
+                    if (config.UsesTimeDivisionPhysics && block.TimeDivision is { Qualified: true } &&
+                        boundaryChangeDecision?.Action == EcdCwrBoundaryChangeAction.Change)
+                        Volatile.Write(ref state.ConfirmedBoundaryEpoch, referenceEpoch);
                     Volatile.Write(ref state.BackendSessionWarmupPending, false);
                     UpdateContactSubspaceEvidence(state, result);
                     state.RoiGeometry = new RealtimeRoiGeometry(
@@ -534,7 +570,9 @@ internal sealed class RealtimeReconstructionController
             config.SetLabel,
             null,
             null,
-            degradedDemodulation
+            block.MeasurementFlag is not null
+                ? $"重构质量：{ContactImagingPolicy.Describe(block.MeasurementFlag)} · 低置信度，原始值已保留"
+                : degradedDemodulation
                 ? $"重构质量：受限 · {degradedStatus ?? "健康通道降级重构"}"
                 : imageQualityScore is { } quality
                     ? $"重构质量：成功 · Q={quality:F3} · condition={result.WeightedSystemConditionNumber:G3}"
@@ -557,11 +595,10 @@ internal sealed class RealtimeReconstructionController
             referenceEpoch);
         var renderBoundaryFit = callbacks.ShouldRenderBoundaryFit(state);
         var renderImage = callbacks.ShouldRenderImage(state);
-        if ((renderBoundaryFit || renderImage) &&
-            state.VisualizationWorker?.TryPost(new RealtimeVisualizationWorkItem(
+        if (!state.QueueVisualization(new RealtimeVisualizationWorkItem(
                 result,
-                reference.ToArray(),
-                target.ToArray(),
+                renderBoundaryFit ? reference.ToArray() : [],
+                renderBoundaryFit ? target.ToArray() : [],
                 contactResult,
                 templateDisplayPackage,
                 imageQualityScore,
@@ -572,7 +609,7 @@ internal sealed class RealtimeReconstructionController
                 acceptedDynamicGeneration,
                 degradedStatus,
                 boundaryChangeDecision,
-                PersistedLiveEvidence: persistedLiveEvidence)) != true)
+                PersistedLiveEvidence: persistedLiveEvidence)))
         {
             callbacks.Diagnostic($"{config.SetLabel} visualization rejected block={result.BlockNumber}");
         }
@@ -716,24 +753,10 @@ internal sealed class RealtimeReconstructionController
         }
 
         await persistence.RecordReconstructionFailureAsync(config, state, block, persistenceMessage).ConfigureAwait(false);
-        if (!TryRegisterFailure(state, dynamicGeneration, referenceEpoch, "reconstruction timeout", out var failures))
+        if (!TryRegisterFailure(state, block, dynamicGeneration, referenceEpoch, "reconstruction timeout",
+                out var failures, transient: true, timeout: true))
         {
             LogStaleReconstruction(config.SetLabel, block.BlockNumber, dynamicGeneration, referenceEpoch, "timeout-after-persistence", state);
-            return;
-        }
-
-        if (!state.TryCommitReconstructionState(
-                dynamicGeneration,
-                referenceEpoch,
-                () => Volatile.Write(ref state.BackendSessionWarmupPending, true)))
-        {
-            LogStaleReconstruction(
-                config.SetLabel,
-                block.BlockNumber,
-                dynamicGeneration,
-                referenceEpoch,
-                "timeout-before-presentation",
-                state);
             return;
         }
 
@@ -771,32 +794,72 @@ internal sealed class RealtimeReconstructionController
             referenceEpoch,
             $"{DateTime.Now:HH:mm:ss} {config.SetLabel} recon timeout block {block.BlockNumber}",
             failures,
-            $"{config.SetLabel} 连续 {failures} 次重构超时，已暂停重构；采集和解调继续运行。");
+            $"{config.SetLabel} 连续 {failures} 次重构超时，采集和解调继续运行，稍后自动重试重构。");
     }
+
+    internal static bool IsTransientBackendFailure(Exception error) => error switch
+    {
+        TimeoutException or IOException => true,
+        PyEidorsReconstructionException { Origin: PyEidorsReconstructionFailureOrigin.Backend } backend =>
+            backend.ErrorType is "TimeoutError" or "BrokenPipeError" or "ConnectionResetError" or "EOFError"
+                or "WorkerProcessExit" or "WorkerTerminationPending" or "WorkerTransportError",
+        _ => false
+    };
 
     private bool TryRegisterFailure(
         RealtimeRunState state,
+        RealtimeDemodulatedBlock block,
         int dynamicGeneration,
         int referenceEpoch,
         string message,
-        out int failures)
+        out int failures,
+        bool transient = false,
+        bool timeout = false)
     {
         if (!state.TryRecordReconstructionFailure(
                 dynamicGeneration,
                 referenceEpoch,
                 message,
                 MaxConsecutiveFailures,
-                out failures))
+                out failures,
+                transient ? Environment.TickCount64 : null))
         {
             return false;
         }
 
+        // The worker may have lost its session even on the first interruption.
+        // Keep the reference, but allow a cold start on the next fresh block.
+        if (transient && !state.TryCommitReconstructionState(dynamicGeneration, referenceEpoch, () =>
+            {
+                state.DynamicKalmanResetPending = true;
+                Volatile.Write(ref state.BackendSessionWarmupPending, true);
+            }))
+            return false;
+
+        // A solver failure has no ROI value. Preserve the failed request's
+        // epoch and generation so a late callback cannot mark a newer run.
+        PublishRoiGap(state, block, dynamicGeneration, referenceEpoch,
+            timeout ? ContactImagingPolicy.ReconstructionTimeout : ContactImagingPolicy.ReconstructionFailed);
         if (state.ReconstructionSuspended)
         {
             callbacks.Diagnostic($"{state.SetLabel} reconstruction suspended after {failures} failures: {message}");
         }
 
         return true;
+    }
+
+    private void PublishRoiGap(RealtimeRunState state, RealtimeDemodulatedBlock block,
+        int generation, int epoch, string reason)
+    {
+        try
+        {
+            callbacks.MarkReconstructionGap?.Invoke(state, block, generation, epoch, reason);
+        }
+        catch (Exception ex)
+        {
+            // A presentation failure cannot count as another failed solve.
+            callbacks.Diagnostic($"{state.SetLabel} ROI gap failed block={block.BlockNumber}: {ex}");
+        }
     }
 
     private bool IsCurrentReconstruction(

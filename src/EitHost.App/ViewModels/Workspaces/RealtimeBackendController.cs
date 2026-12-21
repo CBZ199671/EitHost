@@ -137,6 +137,33 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
 
     internal IReadOnlyList<SelectionOption> ProfileOptions { get; private set; }
 
+    // The picker offers portable packages before a WSL repository has been configured.
+    // Keep these actions separate from the profiles actually declared by a running backend.
+    internal const string WindowsCpuPicker = "windows-pyeidors-1.5";
+
+    internal IReadOnlyList<SelectionOption> PickerOptions
+    {
+        get
+        {
+            if (Options.UsesWindowsRuntime && Options.WindowsRuntime == WindowsPyEidors.RuntimeId)
+                return ProfileOptions;
+            var choices = ProfileOptions.ToList();
+            if (!choices.Any(item => item.Value == WindowsCpuPicker))
+                choices.Add(new SelectionOption("PyEIDORS 1.5 · Windows CPU", WindowsCpuPicker));
+            if (!choices.Any(item => item.Value == WindowsPyEidors.DockerProfile))
+                choices.Add(new SelectionOption(WindowsPyEidors.DockerProfile, WindowsPyEidors.DockerProfile));
+            return choices;
+        }
+    }
+
+    internal string? PortableSelection(string profileName) => profileName switch
+    {
+        WindowsCpuPicker when !ProfileOptions.Any(item => item.Value == profileName) => WindowsPyEidors.CpuProfile,
+        WindowsPyEidors.DockerProfile when !ProfileOptions.Any(item => item.Value == profileName)
+            => WindowsPyEidors.DockerProfile,
+        _ => null
+    };
+
     internal bool OwnsBackend => ownsBackend;
 
     internal bool UsesSharedPseudo3dWorker => ReferenceEquals(backend, pseudo3dBackend);
@@ -161,6 +188,8 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
     internal string GetValidatedStartProfile()
     {
         ThrowIfDisposed();
+        if (configurationGate.CurrentCount == 0)
+            throw new InvalidOperationException("正在切换或验证 PyEIDORS 后端，请等待完成后再开始测量。");
         var options = Options;
         if (string.IsNullOrWhiteSpace(options.BackendRepositoryPath))
         {
@@ -180,13 +209,13 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
                 $"PyEIDORS 后端路线尚未就绪。请在后端设置中选择本机后端目录和有效路线，再启动测量。{Status}");
         }
 
-        if (string.IsNullOrWhiteSpace(options.DistroName))
+        if (!options.UsesWindowsRuntime && string.IsNullOrWhiteSpace(options.DistroName))
         {
             throw new InvalidOperationException(
                 "PyEIDORS 后端缺少 WSL 发行版。请重新选择本机 WSL 中的 PyEIDORS 安装根目录，再启动测量。");
         }
 
-        if (string.IsNullOrWhiteSpace(options.WorkerLaunchCommand)
+        if (!options.UsesWindowsRuntime && string.IsNullOrWhiteSpace(options.WorkerLaunchCommand)
             && !options.UseNixDevelop
             && string.IsNullOrWhiteSpace(options.WorkerExecutable))
         {
@@ -259,7 +288,8 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
 
     internal async Task<string> SelectRepositoryPathAsync(
         string selectedPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? windowsProfile = null)
     {
         ThrowIfDisposed();
         ArgumentException.ThrowIfNullOrWhiteSpace(selectedPath);
@@ -270,7 +300,7 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
             await configurationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
             entered = true;
             var selection = await Task.Run(() =>
-                ResolveRepositorySelection(Options, selectedPath), cancellationToken).ConfigureAwait(false);
+                ResolveRepositorySelection(Options, selectedPath, windowsProfile), cancellationToken).ConfigureAwait(false);
             var configPath = await ApplyOptionsCoreAsync(
                 selection.Updated,
                 CreateProfileOptions(selection.Updated, selection.Profiles),
@@ -391,8 +421,33 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
     }
 
     private (WslPyEidorsReconstructionOptions Updated, IReadOnlyList<WslPyEidorsBackendProfile> Profiles)
-        ResolveRepositorySelection(WslPyEidorsReconstructionOptions current, string selectedPath)
+        ResolveRepositorySelection(WslPyEidorsReconstructionOptions current, string selectedPath, string? windowsProfile)
     {
+        if (windowsProfile is not null || WindowsPyEidors.HasRuntime(selectedPath) ||
+            (WindowsPyEidors.IsDrivePath(selectedPath) && Directory.Exists(Path.Combine(selectedPath, "runtime", "win64"))))
+        {
+            if (!WindowsPyEidors.HasRuntime(selectedPath))
+                throw new InvalidOperationException("请完整解压 Windows 便携包，选择包含 pyeidors.backend.json 的目录。");
+            var root = Path.GetFullPath(selectedPath);
+            var local = loadBackendSnapshot(string.Empty, root, false);
+            // 1.5 shares a Docker-first manifest with WSL. New native packages choose
+            // their own default, so a CPU-only or GPU-only package needs no UI change.
+            var preferred = windowsProfile ?? (local.Profiles.Any(profile =>
+                profile.WindowsRuntime == WindowsPyEidors.RuntimeId && profile.ProfileName == WindowsPyEidors.CpuProfile)
+                    ? WindowsPyEidors.CpuProfile : local.DefaultProfile);
+            if (string.IsNullOrWhiteSpace(preferred))
+                throw new InvalidOperationException("此 Windows 后端未指定默认路线 defaultProfile。");
+            var portable = CreateOptionsWithoutDerivedLaunchState(current with
+            {
+                DistroName = string.Empty,
+                BackendRepositoryPath = root
+            }, preferred);
+            var selected = WslPyEidorsBackendManifest.ApplyProfile(portable, local);
+            if (!selected.UsesWindowsRuntime)
+                throw new InvalidOperationException("此包未提供受支持的 Windows 直连接口。旧后端请通过 WSL 目录接入。");
+            return (selected, local.Profiles.Where(profile => profile.SupportsWindowsPortable).ToArray());
+        }
+
         var unresolved = CreateUnresolvedOptionsFromSelectedPath(current, selectedPath);
         if (usesLegacyManifestDelegates)
         {
@@ -455,8 +510,12 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
                 ThrowIfBackendConfigurationUnavailable();
             }
 
-            await backendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // Admission can be synchronous while the caller still owns a layer's
+            // reconstruction lock. Worker startup / I/O must never run under it:
+            // the UI also needs both layer locks to present a volume.
+            await backendGate.WaitAsync(cancellationToken).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
             entered = true;
+            cancellationToken.ThrowIfCancellationRequested();
             if (EitHost.Core.Reconstruction.Neural.NeuralRoutes.IsNeural(request.ReconstructionRoute))
             {
                 var neural = NeuralBackend ?? throw new InvalidOperationException("神经网络后端尚未配置。");
@@ -572,6 +631,9 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
         bool persist = false,
         CancellationToken cancellationToken = default)
     {
+        if (persist && options.UsesWindowsRuntime)
+            await WindowsPyEidors.VerifyAsync(options, cancellationToken).ConfigureAwait(false);
+
         return await Task.Run(
             async () =>
             {
@@ -821,12 +883,12 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
     }
 
     private string CreateStatus() =>
-        $"PyEIDORS 后端：{Options.DistroName}:{Options.BackendRepositoryPath} · {ProfileLabel}" +
+        $"PyEIDORS 后端：{(Options.UsesWindowsRuntime ? Options.BackendRepositoryPath : Options.DistroName + ":" + Options.BackendRepositoryPath)} · {ProfileLabel}" +
         (ownsBackend && UsesDedicatedPseudo3dWorker ? " · 伪三维按需独立轻量进程" : string.Empty);
 
     private void ThrowIfBackendConfigurationUnavailable()
     {
-        if (!string.IsNullOrWhiteSpace(Options.WorkerLaunchCommand)
+        if (Options.UsesWindowsRuntime || !string.IsNullOrWhiteSpace(Options.WorkerLaunchCommand)
             || Options.UseNixDevelop
             || (string.Equals(
                     Options.BackendProfile,
@@ -898,6 +960,7 @@ internal sealed class RealtimeBackendController : IRealtimeReconstructionBackend
         IReadOnlyList<WslPyEidorsBackendProfile> profiles)
     {
         var optionsList = profiles
+            .Where(profile => !options.UsesWindowsRuntime || profile.SupportsWindowsPortable)
             .Select(profile => new SelectionOption(CreateProfileLabel(profile), profile.ProfileName))
             .ToList();
         if (string.IsNullOrWhiteSpace(options.BackendProfile))

@@ -67,7 +67,7 @@ internal sealed class RawShardHdf5Appender
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
         var fullPath = Path.GetFullPath(filePath);
         var file = Hdf5IncrementalStageAppender.OpenFileWithStrongClose(
-            access => H5F.open(fullPath, H5F.ACC_RDWR, access),
+            access => Hdf5NativeFile.Open(fullPath, H5F.ACC_RDWR, access),
             $"open raw shard '{fullPath}' read-write",
             leaseProbePath: fullPath,
             leaseProbeAccess: FileAccess.ReadWrite);
@@ -122,7 +122,7 @@ internal sealed class RawShardHdf5Appender
         int valueCount)
     {
         var file = Hdf5IncrementalStageAppender.OpenFileWithStrongClose(
-            access => H5F.create(filePath, H5F.ACC_TRUNC, H5P.DEFAULT, access),
+            access => Hdf5NativeFile.Create(filePath, H5F.ACC_TRUNC, H5P.DEFAULT, access),
             $"create raw shard '{filePath}'",
             leaseProbePath: filePath,
             leaseProbeAccess: FileAccess.ReadWrite);

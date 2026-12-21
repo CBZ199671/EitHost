@@ -147,7 +147,7 @@ internal static class VisualizationRenderer
         return (c.X - a.X) * (b.Y - a.Y) - (c.Y - a.Y) * (b.X - a.X);
     }
 
-    private static int ColorFor(double value, double center, double range, bool invert, double gain)
+    internal static int ColorFor(double value, double center, double range, bool invert = false, double gain = 1.0)
     {
         var delta = value - center;
         if (invert)
@@ -563,7 +563,8 @@ internal static class VisualizationRenderer
                 // Derive the second from this frame so a replay seek is deterministic.
                 var scale = center is double c && double.IsFinite(c) && range is double v && double.IsFinite(v) && v > 0
                     ? new RealtimeImageColorScaleSnapshot(c, v, v, true)
-                    : (replay ? new RealtimeImageColorScaleTracker() : tracker).Update(values);
+                    : (replay || result.MeasurementFlag is not null
+                        ? new RealtimeImageColorScaleTracker() : tracker).Update(values);
                 var component = result with { Conductivity = values };
                 return new(new Lazy<ImageSource>(() => RenderWithPersistedPresentation(
                     component, polarity, gain, scale.Center, scale.Range, electrodes, edge)), scale);
@@ -650,7 +651,8 @@ internal static class VisualizationRenderer
             {
                 var scale = persistedScaleCenter is { } center && persistedScaleRange is { } range
                     ? new RealtimeImageColorScaleSnapshot(center, range, range, true)
-                    : colorScale.Update(result.Conductivity);
+                    : (result.MeasurementFlag is null ? colorScale : new RealtimeImageColorScaleTracker())
+                        .Update(result.Conductivity);
                 appliedScale = scale;
                 var appliedCenter = scale.Center;
                 var appliedRange = scale.Range;
@@ -662,7 +664,7 @@ internal static class VisualizationRenderer
                     ReconstructionParameterEntity.Node,
                     StringComparison.Ordinal)
                     ? result.Conductivity
-                    : ProjectCellValuesToNodes(result.Conductivity);
+                    : ProjectCellValuesToNodes(result.Conductivity, result.CellConnectivity);
                 var rasterCells = cellByPixel;
                 var weight0ByPixel = barycentricWeight0ByPixel;
                 var weight1ByPixel = barycentricWeight1ByPixel;
@@ -881,7 +883,7 @@ internal static class VisualizationRenderer
         /// This is presentation-only: the persisted conductivity and every downstream calculation
         /// continue to use the original element values.
         /// </summary>
-        private double[] ProjectCellValuesToNodes(double[] conductivity)
+        private double[] ProjectCellValuesToNodes(double[] conductivity, int[,] cells)
         {
             if (rasterNodeCount <= 0
                 || node0ByCell is null
@@ -898,29 +900,28 @@ internal static class VisualizationRenderer
                 nodeWeightBuffer = new double[rasterNodeCount];
             }
 
-            var values = nodeValueBuffer;
-            var weights = nodeWeightBuffer!;
+            return ProjectCellValuesToNodes(conductivity, cells, cellAreaWeights, nodeValueBuffer, nodeWeightBuffer!);
+        }
+
+        internal static double[] ProjectCellValuesToNodes(ReadOnlySpan<double> conductivity, int[,] cells,
+            double[] cellAreaWeights, double[] values, double[] weights)
+        {
             Array.Clear(values);
             Array.Clear(weights);
 
-            var projectedCellCount = Math.Min(conductivity.Length, node0ByCell.Length);
+            var projectedCellCount = Math.Min(conductivity.Length, cells.GetLength(0));
             for (var cell = 0; cell < projectedCellCount; cell++)
             {
                 var value = conductivity[cell];
                 var areaWeight = cellAreaWeights[cell];
-                var node0 = node0ByCell[cell];
-                var node1 = node1ByCell[cell];
-                var node2 = node2ByCell[cell];
-                if (!double.IsFinite(value)
-                    || !double.IsFinite(areaWeight)
-                    || areaWeight <= 0.0
-                    || node0 < 0
-                    || node1 < 0
-                    || node2 < 0)
+                if (!double.IsFinite(value) || !double.IsFinite(areaWeight) || areaWeight <= 0.0)
                 {
                     continue;
                 }
 
+                var node0 = cells[cell, 0];
+                var node1 = cells[cell, 1];
+                var node2 = cells[cell, 2];
                 values[node0] += value * areaWeight;
                 values[node1] += value * areaWeight;
                 values[node2] += value * areaWeight;

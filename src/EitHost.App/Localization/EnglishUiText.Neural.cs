@@ -18,6 +18,20 @@ internal static partial class EnglishUiText
         ["轻量 WCCN · 快速成像 · 47,298 参数"] = "Lightweight WCCN · fast imaging · 47,298 parameters",
         ["深层残差 U-Net · 质量优先 · 4,368,258 参数"] = "Deep residual U-Net · quality first · 4,368,258 parameters",
         ["神经网络权重与设备适配…"] = "Neural weights and device adaptation…",
+        ["上下层神经网络权重…"] = "Neural weights for both planes…",
+        ["伪三维 · 两层共用下层算法 · "] = "Pseudo-3D · Both planes use the lower device’s solver · ",
+        ["伪三维 · 上下层神经网络权重"] = "Pseudo-3D · Neural weights for both planes",
+        ["检查两层并开始采集"] = "Check both planes and start acquisition",
+        ["检查并启用两层权重"] = "Check and enable both sets of weights",
+        ["两层共用下层的网络架构和 10 kHz 频率。请核对上下层接线，权重路径留空时使用所选网络的作者预训练权重。单设备权重设置单独保留。"] = "Both planes use the lower device’s network at 10 kHz. Check the wiring for each plane. Leave a path blank to use the author’s pretrained weights. Single-device settings are kept separately.",
+        ["94 mm 双层 · 下平面和上平面分别使用三维算子"] = "94 mm dual-plane tank · separate 3D operators for each plane",
+        ["下层设备 · "] = "Lower device · ",
+        ["上层设备 · "] = "Upper device · ",
+        ["上下层模型已确认 · "] = "Both plane models confirmed · ",
+        ["设备或成像模式已切换，请重新打开权重设置。"] = "The device or imaging mode has changed. Reopen the weights window.",
+        ["已取消上下层模型检查，未启动采集。"] = "Model check cancelled. Acquisition did not start.",
+        ["请先确认伪三维上下层的神经网络权重。"] = "Confirm neural weights for both pseudo-3D planes first.",
+        ["请核对伪三维上下层设备、平面、网络、频率和显示分量。"] = "Check the pseudo-3D devices, planes, networks, frequencies and displayed components.",
         ["物理运行环境（规范网格）"] = "Physics runtime (canonical mesh)",
         ["模型设置"] = "Model settings",
         ["当前设备微调"] = "Device fine-tuning",
@@ -43,6 +57,12 @@ internal static partial class EnglishUiText
         ["WSL 发行版"] = "WSL distribution",
         ["EIT 网络项目的 WSL 路径"] = "EIT neural project WSL path",
         ["后端连接设置"] = "Backend connection settings",
+        ["请在后端连接设置中填写已安装的 WSL 发行版。"] = "Enter an installed WSL distribution in the backend connection settings.",
+        ["找不到指定的 WSL 发行版，请在后端连接设置中填写本机已安装的发行版。"] = "WSL distribution not found. Enter an installed distribution in the backend connection settings.",
+        ["无法进入神经网络项目目录，请检查后端连接设置中的路径。"] = "Cannot open the neural project directory. Check the path in the backend connection settings.",
+        ["神经网络项目缺少可读的 run.sh，请检查安装目录和文件权限。"] = "Cannot read run.sh in the neural project. Check the installation directory and permissions.",
+        ["神经网络 CUDA 环境不可用，请检查 PyEIDORS 的 complex64-cuda 运行环境和显卡。"] = "Neural CUDA runtime unavailable. Check the PyEIDORS complex64-cuda runtime and GPU.",
+        ["神经网络后端已退出，请检查后端连接设置和运行环境。"] = "The neural backend exited. Check the connection settings and runtime.",
         ["检查模型并保存设备设置"] = "Check model and save device settings",
         ["恢复预训练权重路径"] = "Restore pretrained checkpoint path",
         ["每段有效采集时间（10～300 秒；至少 24 个合格块）"] = "Capture duration per stage (10–300 s; at least 24 qualified blocks)",
@@ -96,8 +116,6 @@ internal static partial class EnglishUiText
     private static string TranslateNeuralSegments(string text)
     {
         text = TranslateDeviceAdaptation(text);
-        foreach (var pair in NeuralExact)
-            text = text.Replace(pair.Key, pair.Value, StringComparison.Ordinal);
         text = System.Text.RegularExpressions.Regex.Replace(text, "^神经网络与设备适配 · ", "Neural weights and device adaptation · ");
         text = System.Text.RegularExpressions.Regex.Replace(text, "本段仅 (\\d+) 个合格块（至少 24），请重新采集本段。", "Only $1 qualified blocks (24 required); capture this stage again.");
         text = System.Text.RegularExpressions.Regex.Replace(text, "已完成 (\\d+)/3 段，保留 (\\d+) 个合格块。", "Completed $1/3 stages; retained $2 qualified blocks.");

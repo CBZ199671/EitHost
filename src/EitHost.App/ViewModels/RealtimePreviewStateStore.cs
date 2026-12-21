@@ -32,6 +32,42 @@ internal sealed class RealtimePreviewStateStore
 
     internal IReadOnlyDictionary<string, RealtimeDevicePreviewCache> PreviewBySetUnsafe => previewBySet;
 
+    // A device label can be reused by the next run. Check ownership under the
+    // same lock used by Clear and publish, after taking the reference lock.
+    internal bool TryCommitResultState(
+        RealtimeRunState state,
+        int? expectedDynamicGeneration,
+        int? referenceEpoch,
+        Action commit)
+    {
+        var committed = false;
+        void CommitForCurrentRun()
+        {
+            lock (Gate)
+            {
+                if (state.VisualizationClosed || (previewBySet.TryGetValue(state.SetLabel, out var cache) &&
+                    cache.ImagingRunId is { } runId && runId != state.Config?.ImagingRunId))
+                {
+                    return;
+                }
+
+                commit();
+                committed = true;
+            }
+        }
+
+        if (expectedDynamicGeneration is { } generation && referenceEpoch is { } epoch)
+        {
+            state.TryCommitReconstructionState(generation, epoch, CommitForCurrentRun);
+        }
+        else
+        {
+            CommitForCurrentRun();
+        }
+
+        return committed;
+    }
+
     internal RealtimeRoiPreviewSnapshot? PendingRoiUnsafe
     {
         get => pendingRoi;
@@ -44,8 +80,85 @@ internal sealed class RealtimePreviewStateStore
     internal Dictionary<string, List<FixedRoiTemporalSample>> FixedRoiSamplesBySet { get; } =
         new(StringComparer.OrdinalIgnoreCase);
 
-    internal Dictionary<string, HashSet<int>> FixedRoiPinnedFramesBySet { get; } =
+    internal sealed class FixedRoiFramePins
+    {
+        internal HashSet<int> Frames { get; } = [];
+        internal int BaselineCount;
+        internal int NeutralCount;
+    }
+
+    internal Dictionary<string, FixedRoiFramePins> FixedRoiPinnedFramesBySet { get; } =
         new(StringComparer.OrdinalIgnoreCase);
+
+    internal Dictionary<string, RoiCurvePoint> RoiNoiseAnchorsBySet { get; } = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RoiSessionHistory<RoiCurvePoint>> pastCurves = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, RoiSessionHistory<FixedRoiTemporalSample>> fixedHistories = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, DeferredNeutralHistory> DeferredNeutralBySet { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    internal void ArchiveCurvePointUnsafe(string label, RoiCurvePoint point, Action<string> report)
+    {
+        if (!pastCurves.TryGetValue(label, out var history))
+            pastCurves[label] = history = new(report);
+        history.Append(point);
+    }
+
+    internal void ArchiveFixedSampleUnsafe(string label, FixedRoiTemporalSample sample, Action<string> report)
+    {
+        if (!fixedHistories.TryGetValue(label, out var history))
+            fixedHistories[label] = history = new(report);
+        history.Append(sample);
+    }
+
+    internal RoiHistorySnapshot<RoiCurvePoint>? CaptureCurve(string label)
+    {
+        lock (Gate)
+        {
+            if (!RoiSeriesBySet.TryGetValue(label, out var points) || points.Count == 0) return null;
+            RoiHistorySnapshot<RoiCurvePoint> recent;
+            if (pastCurves.TryGetValue(label, out var history)) recent = history.Capture(points);
+            else
+            {
+                var snapshot = points.ToArray();
+                recent = new(() => snapshot, () => { }, snapshot.Length);
+            }
+
+            return DeferredNeutralBySet.TryGetValue(label, out var earlier) ? earlier.WithCurveHistory(recent) : recent;
+        }
+    }
+
+    internal RoiHistorySnapshot<FixedRoiTemporalSample>? CaptureFixed(string label)
+    {
+        lock (Gate)
+        {
+            if (fixedHistories.TryGetValue(label, out var history))
+            {
+                var recent = history.Capture();
+                return DeferredNeutralBySet.TryGetValue(label, out var earlier) ? earlier.WithFixedHistory(recent) : recent;
+            }
+            if (!FixedRoiSamplesBySet.TryGetValue(label, out var samples) || samples.Count == 0) return null;
+            var snapshot = samples.ToArray();
+            return new(() => snapshot, () => { }, snapshot.Length);
+        }
+    }
+
+    private void ClearHistoryUnsafe(string? label = null)
+    {
+        if (!string.IsNullOrWhiteSpace(label))
+        {
+            RoiNoiseAnchorsBySet.Remove(label);
+            if (pastCurves.Remove(label, out var old)) old.Dispose();
+            if (fixedHistories.Remove(label, out var fixedHistory)) fixedHistory.Dispose();
+            if (DeferredNeutralBySet.Remove(label, out var earlier)) earlier.Dispose();
+            return;
+        }
+        foreach (var history in pastCurves.Values) history.Dispose();
+        foreach (var history in fixedHistories.Values) history.Dispose();
+        foreach (var history in DeferredNeutralBySet.Values) history.Dispose();
+        DeferredNeutralBySet.Clear();
+        RoiNoiseAnchorsBySet.Clear();
+        pastCurves.Clear();
+        fixedHistories.Clear();
+    }
 
     internal RealtimeDevicePreviewCache GetOrCreateUnsafe(string setLabel)
     {
@@ -62,6 +175,7 @@ internal sealed class RealtimePreviewStateStore
     {
         lock (Gate)
         {
+            ClearHistoryUnsafe(setLabel);
             if (!string.IsNullOrWhiteSpace(setLabel))
             {
                 if (nextRunId is { } runId)
@@ -368,15 +482,21 @@ internal sealed class RealtimePreviewStateStore
         }
     }
 
-    internal RealtimePreviewPendingBatch TakePending()
+    internal RealtimePreviewPendingBatch TakePending(
+        Func<Guid, bool>? hasPendingLivePresentation = null, Guid? completingRun = null)
     {
         lock (Gate)
         {
+            // Backpressure belongs to one experiment. On its last UI flush the
+            // final record must enter the FIFO before its revision is published.
+            var heldImage = pendingImage?.LiveFrameCommit?.Frame.ExperimentRunId is { } runId &&
+                runId != completingRun && hasPendingLivePresentation?.Invoke(runId) == true
+                ? pendingImage : null;
             var batch = new RealtimePreviewPendingBatch(
                 pendingRaw,
                 pendingDemod,
                 pendingBoundaryFit,
-                pendingImage,
+                heldImage is null ? pendingImage : null,
                 pendingRoi,
                 pendingSummary,
                 pendingImageStats,
@@ -391,9 +511,11 @@ internal sealed class RealtimePreviewStateStore
                 pendingRoiReadinessStatus,
                 pendingReferenceInvalidated,
                 pendingLogLines.Count == 0 ? [] : [.. pendingLogLines],
-                pendingPseudo3d);
+                pendingPseudo3d,
+                LiveImageDeferred: heldImage is not null);
             pendingPseudo3d = null;
             ClearPendingUnsafe(clearLogs: true);
+            pendingImage = heldImage;
             return batch;
         }
     }
@@ -402,6 +524,7 @@ internal sealed class RealtimePreviewStateStore
     {
         lock (Gate)
         {
+            ClearHistoryUnsafe();
             RoiSeriesBySet.Clear();
             FixedRoiSamplesBySet.Clear();
             FixedRoiPinnedFramesBySet.Clear();
@@ -459,4 +582,5 @@ internal sealed record RealtimePreviewPendingBatch(
     string? RoiReadinessStatus,
     bool? ReferenceInvalidated,
     IReadOnlyList<string> LogLines,
-    Pseudo3dVisualizationPresentation? Pseudo3d = null);
+    Pseudo3dVisualizationPresentation? Pseudo3d = null,
+    bool LiveImageDeferred = false);

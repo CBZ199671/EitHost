@@ -1,4 +1,6 @@
+using EitHost.Core.Acquisition;
 using EitHost.Core.Demodulation;
+using EitHost.Core.Diagnostics.Baseline;
 
 namespace EitHost.Core.Diagnostics.ElectrodeContact;
 
@@ -12,7 +14,8 @@ public sealed record EcdCwrRobustReferenceOptions(
     bool NormalizeCommonScale = false,
     double PhysicalAdcLsbVolts = 10.0 / ushort.MaxValue,
     bool DetrendNoiseModel = false,
-    bool UseShortTermNoiseModel = false);
+    bool UseShortTermNoiseModel = false,
+    bool TimeDivisionPhysics = false);
 
 public sealed record EcdCwrRobustReference(
     double[] Voltage208,
@@ -23,7 +26,14 @@ public sealed record EcdCwrRobustReference(
     EcdCwrBoundaryNoiseModel? NoiseModel = null,
     bool CommonScaleNormalized = false,
     double MedianInputCommonScale = 1.0,
-    string CommonScaleNormalizationPolicy = "none");
+    string CommonScaleNormalizationPolicy = "none")
+{
+    public EcdCwrComplexBoundaryNoise? ComplexNoise { get; init; }
+    public bool UsesWindowEnd { get; init; }
+
+    public EcdCwrBoundaryChangeGate? CreateChangeGate() =>
+        NoiseModel is null ? null : new EcdCwrBoundaryChangeGate(NoiseModel, complexNoise: ComplexNoise);
+}
 
 public sealed record EcdCwrRobustReferenceObservation(
     double[] Voltage208,
@@ -32,6 +42,8 @@ public sealed record EcdCwrRobustReferenceObservation(
 
 public sealed class EcdCwrRobustReferenceBuilder
 {
+    public const string TimeDivisionPhysicsPolicy = "tdm-physics-window-end-v1";
+    public const int WindowEndFrames = 8 * Pseudo3dAcquisitionProfile.FramesPerBlock;
     private const double MinimumStabilityWeight = 0.05;
 
     public EcdCwrRobustReference Create(
@@ -134,29 +146,119 @@ public sealed class EcdCwrRobustReferenceBuilder
                 NormalizedRms(vector, robustCenter, robustScale, stabilityWeight208),
                 options.HuberTuningConstant))
             .ToArray();
+        var stableReal = stable.Select(observation => observation.FullReal256).ToArray();
+        var stableImaginary = stable.Select(observation => observation.FullImaginary256).ToArray();
         var voltage208 = WeightedChannelMean(stableVoltage, frameWeights);
+        var real256 = WeightedChannelMean(stableReal, frameWeights);
+        var imaginary256 = WeightedChannelMean(stableImaginary, frameWeights);
+        var noiseOptions = new EcdCwrBoundaryNoiseModelOptions(
+            PhysicalAdcLsbVolts: options.PhysicalAdcLsbVolts,
+            DetrendLinearTrend: options.DetrendNoiseModel,
+            UseShortTermResiduals: options.UseShortTermNoiseModel);
+        var builder = new EcdCwrBoundaryNoiseModelBuilder();
+        var noise = builder.Create(stableVoltage, noiseOptions, voltage208);
+        EcdCwrComplexBoundaryNoise? complexNoise = null;
+        var usesWindowEnd = false;
+        if (options.TimeDivisionPhysics)
+        {
+            var retainedReal = stableReal.Select(EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements).ToArray();
+            var retainedImaginary = stableImaginary.Select(EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements).ToArray();
+            var realNoise = builder.Create(retainedReal, noiseOptions, EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(real256));
+            var imaginaryNoise = builder.Create(retainedImaginary, noiseOptions, EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(imaginary256));
+
+            // The mean of a long, drifting TDM window can already be seconds out of
+            // date at prepare time. Learn noise from the full retained window, but
+            // estimate its endpoint only when the last four rounds consistently
+            // disagree with that mean. Never bridge rejected frames or track targets.
+            if (stable.Length >= WindowEndFrames && stable[^WindowEndFrames..].SequenceEqual(prepared[^WindowEndFrames..]) &&
+                (HasSustainedDrift(stableVoltage, noise, noiseOptions) ||
+                 HasSustainedDrift(retainedReal, realNoise, noiseOptions) ||
+                 HasSustainedDrift(retainedImaginary, imaginaryNoise, noiseOptions)))
+            {
+                var endWeights = WindowEndWeights(frameWeights[^WindowEndFrames..]);
+                var endVoltage = EstimateEnd(stableVoltage, endWeights);
+                var endReal = EstimateEnd(stableReal, endWeights);
+                var endImaginary = EstimateEnd(stableImaginary, endWeights);
+                if (endVoltage.All(value => double.IsFinite(value) && value >= 0) &&
+                    endReal.All(double.IsFinite) && endImaginary.All(double.IsFinite))
+                {
+                    voltage208 = endVoltage;
+                    real256 = endReal;
+                    imaginary256 = endImaginary;
+                    noise = Anchor(noise, stableVoltage, voltage208.ToArray());
+                    realNoise = Anchor(realNoise, retainedReal, EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(real256));
+                    imaginaryNoise = Anchor(imaginaryNoise, retainedImaginary, EitBaselineIntegrityAnalyzer.SelectRetainedMeasurements(imaginary256));
+                    usesWindowEnd = true;
+                }
+            }
+            complexNoise = new(realNoise, imaginaryNoise);
+        }
+
         return new EcdCwrRobustReference(
             voltage208,
-            WeightedChannelMean(
-                stable.Select(observation => observation.FullReal256).ToArray(),
-                frameWeights),
-            WeightedChannelMean(
-                stable.Select(observation => observation.FullImaginary256).ToArray(),
-                frameWeights),
+            real256,
+            imaginary256,
             stable.Length,
             inputCount - stable.Length,
-            new EcdCwrBoundaryNoiseModelBuilder().Create(
-                stableVoltage,
-                new EcdCwrBoundaryNoiseModelOptions(
-                    PhysicalAdcLsbVolts: options.PhysicalAdcLsbVolts,
-                    DetrendLinearTrend: options.DetrendNoiseModel,
-                    UseShortTermResiduals: options.UseShortTermNoiseModel),
-                centerVoltage208: voltage208),
+            noise,
             options.NormalizeCommonScale,
             Median(normalizationScales),
             options.NormalizeCommonScale
                 ? EcdCwrCommonScaleNormalizer.PolicyVersion
-                : "none");
+                : "none")
+        {
+            ComplexNoise = complexNoise,
+            UsesWindowEnd = usesWindowEnd
+        };
+    }
+
+    private static EcdCwrBoundaryNoiseModel Anchor(EcdCwrBoundaryNoiseModel model, double[][] frames, double[] center)
+    {
+        var anchored = model with { CenterVoltage208 = center };
+        // The median of the first four accepted bursts resists isolated startup spikes.
+        var start = ChannelMedian(frames[..(WindowEndFrames / 2)]);
+        return anchored with { ReferenceDriftScore = anchored.CalculateGlobalScore(start) };
+    }
+
+    private static bool HasSustainedDrift(double[][] vectors, EcdCwrBoundaryNoiseModel model,
+        EcdCwrBoundaryNoiseModelOptions options)
+    {
+        const int half = 2 * Pseudo3dAcquisitionProfile.FramesPerBlock;
+        var previous = ChannelMedian(vectors[^(2 * half)..^half]);
+        var recent = ChannelMedian(vectors[^half..]);
+        if (!AboveNoise(previous) || !AboveNoise(recent)) return false;
+
+        var alignment = 0.0;
+        for (var i = 0; i < recent.Length; i++)
+            alignment += (previous[i] - model.CenterVoltage208[i]) * (recent[i] - model.CenterVoltage208[i]);
+        return alignment > 0;
+
+        bool AboveNoise(double[] vector) =>
+            model.CalculateGlobalScore(vector) > model.GlobalScoreThreshold &&
+            model.CountExcursions(vector, options.ChannelExcursionThreshold) >= options.MinimumCoherentChannels;
+    }
+
+    // Weighted local linear regression evaluated at the final observed frame.
+    // Every voltage and both quadratures share the same physical frame weights.
+    private static double[] WindowEndWeights(double[] weights)
+    {
+        var sum = weights.Sum();
+        var mean = weights.Select((w, i) => w * i).Sum() / sum;
+        var variance = weights.Select((w, i) => w * (i - mean) * (i - mean)).Sum();
+        var offset = weights.Length - 1 - mean;
+        return weights.Select((w, i) => w * (1 / sum + offset * (i - mean) / variance)).ToArray();
+    }
+
+    private static double[] EstimateEnd(double[][] vectors, double[] weights)
+    {
+        var result = new double[vectors[0].Length];
+        for (var i = 0; i < weights.Length; i++)
+        {
+            var frame = vectors[vectors.Length - weights.Length + i];
+            for (var channel = 0; channel < result.Length; channel++)
+                result[channel] += frame[channel] * weights[i];
+        }
+        return result;
     }
 
     public static bool IsStrictGreenFrame(DemodulatedFrame frame)

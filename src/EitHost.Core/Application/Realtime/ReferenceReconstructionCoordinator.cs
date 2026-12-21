@@ -234,7 +234,9 @@ public class ReferenceReconstructionCoordinator
 
     public int ConsecutiveReconstructionFailures;
 
-    public bool ReconstructionSuspended;
+    public volatile bool ReconstructionSuspended;
+    private long? retryAfterMilliseconds;
+    private int retryReferenceEpoch;
 
     public long LastReconstructionScheduleTicks;
 
@@ -278,6 +280,7 @@ public class ReferenceReconstructionCoordinator
         }
 
         Interlocked.Exchange(ref ConsecutiveReconstructionFailures, 0);
+        retryAfterMilliseconds = null;
         ReconstructionSuspended = false;
         if (degraded)
         {
@@ -308,13 +311,18 @@ public class ReferenceReconstructionCoordinator
         }
     }
 
-    public int RecordReconstructionFailure(string message, int suspensionThreshold)
+    public int RecordReconstructionFailure(string message, int suspensionThreshold, long? transientFailureAt = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(message);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(suspensionThreshold);
         var failures = Interlocked.Increment(ref ConsecutiveReconstructionFailures);
         if (failures >= suspensionThreshold)
         {
+            // Use the monotonic system clock. Retain the failure count until the
+            // first successful solve, so failed probes back off instead of looping.
+            var seconds = Math.Min(60, 5 << Math.Clamp(failures - suspensionThreshold, 0, 4));
+            retryReferenceEpoch = ReferenceEpoch;
+            retryAfterMilliseconds = transientFailureAt + seconds * 1_000L;
             ReconstructionSuspended = true;
         }
 
@@ -327,7 +335,8 @@ public class ReferenceReconstructionCoordinator
         int expectedReferenceEpoch,
         string message,
         int suspensionThreshold,
-        out int failures)
+        out int failures,
+        long? transientFailureAt = null)
     {
         lock (reconstructionGate)
         {
@@ -337,9 +346,27 @@ public class ReferenceReconstructionCoordinator
                 return false;
             }
 
-            failures = RecordReconstructionFailure(message, suspensionThreshold);
+            failures = RecordReconstructionFailure(message, suspensionThreshold, transientFailureAt);
             return true;
         }
+    }
+
+    public bool TryResumeAfterTransientFailure(long nowMilliseconds)
+    {
+        lock (reconstructionGate)
+        {
+            if (!ReconstructionSuspended || retryAfterMilliseconds is not { } due || nowMilliseconds < due ||
+                ReferenceInvalidated || ReferenceResetRequested || ReferenceEpoch != retryReferenceEpoch ||
+                ReferenceVoltage208 is not { Length: 208 } || ReconstructionTask is { IsCompleted: false })
+                return false;
+
+            retryAfterMilliseconds = null;
+            DynamicKalmanResetPending = true;
+            ReconstructionSuspended = false;
+        }
+
+        PublishSnapshot("reconstruction_retry");
+        return true;
     }
 
     public bool IsReconstructionContextCurrent(
@@ -494,10 +521,17 @@ public class ReferenceReconstructionCoordinator
         lock (reconstructionGate)
         {
             Interlocked.Exchange(ref ConsecutiveReconstructionFailures, 0);
+            retryAfterMilliseconds = null;
             ReconstructionSuspended = ReferenceInvalidated;
         }
 
         PublishSnapshot(reason.Trim());
+    }
+
+    public (int Epoch, string LockKind) CaptureReferenceIdentity()
+    {
+        lock (reconstructionGate)
+            return (ReferenceEpoch, ActiveReferenceLockKind);
     }
 
     public void ActivateReferenceEpoch(
@@ -533,6 +567,7 @@ public class ReferenceReconstructionCoordinator
         lock (reconstructionGate)
         {
             ReferenceInvalidated = true;
+            retryAfterMilliseconds = null;
             ReconstructionSuspended = true;
             DynamicKalmanGeneration++;
             DynamicKalmanResetPending = true;

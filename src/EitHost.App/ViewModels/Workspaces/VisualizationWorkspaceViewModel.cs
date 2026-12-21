@@ -38,6 +38,8 @@ public sealed class VisualizationWorkspaceViewModel
     private Geometry? replayCurveGeometry;
     private FixedRoiTemporalVisualSnapshot replayFixedRoiTemporal = FixedRoiTemporalVisualSnapshot.Empty;
     private Geometry? replayRoiCurveGeometry;
+    private RoiObservationTrace? replayRoiObservation;
+    private RoiObservationTrace? realtimeRoiObservation;
     private IReadOnlyList<RoiCurveMarker> replayRoiMarkers = [];
     private string replayRoiAxisStart = string.Empty;
     private string replayRoiAxisMiddle = string.Empty;
@@ -56,6 +58,7 @@ public sealed class VisualizationWorkspaceViewModel
     private string roiMode = RoiModeCustom;
     private FixedRoiCell selectedFixedRoiCell;
     private int roiDefinitionRevision;
+    private int roiHistoryRevision;
     private string roiShape = RoiShapeSquare;
     private string roiSizePreset = RoiPresetMedium;
     private double roiCenterX = 0.5;
@@ -252,6 +255,18 @@ public sealed class VisualizationWorkspaceViewModel
     }
 
     public ObservableCollection<FixedRoiMapCellVisual> ReplayFixedRoiMapCells { get; } = [];
+
+    public RoiObservationTrace? ReplayRoiObservation
+    {
+        get => replayRoiObservation;
+        internal set => SetProperty(ref replayRoiObservation, value);
+    }
+
+    public RoiObservationTrace? RealtimeRoiObservation
+    {
+        get => realtimeRoiObservation;
+        internal set => SetProperty(ref realtimeRoiObservation, value);
+    }
 
     public Geometry? ReplayRoiCurveGeometry
     {
@@ -856,6 +871,7 @@ public sealed class VisualizationWorkspaceViewModel
     internal FixedRoiCell SelectedFixedRoiCell => selectedFixedRoiCell;
 
     internal int RoiDefinitionRevision => Volatile.Read(ref roiDefinitionRevision);
+    internal int RoiHistoryRevision => Volatile.Read(ref roiHistoryRevision);
 
     internal ReplayVisualizationController ReplayController { get; private set; } = null!;
 
@@ -1020,6 +1036,7 @@ public sealed class VisualizationWorkspaceViewModel
 
     internal void InvalidateRoiRevision()
     {
+        Interlocked.Increment(ref roiHistoryRevision);
         Interlocked.Increment(ref roiDefinitionRevision);
     }
 
@@ -1076,6 +1093,7 @@ public sealed class VisualizationWorkspaceViewModel
 
     private void PublishRoiDefinitionChanged(bool fixedCellChanged)
     {
+        if (!fixedCellChanged) Interlocked.Increment(ref roiHistoryRevision);
         Interlocked.Increment(ref roiDefinitionRevision);
         OnPropertyChanged(nameof(RoiOverlayLeft));
         OnPropertyChanged(nameof(RoiOverlayTop));

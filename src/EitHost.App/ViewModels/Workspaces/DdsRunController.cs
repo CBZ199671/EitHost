@@ -10,14 +10,14 @@ internal sealed class DdsRunController : IDisposable
     private readonly Func<PairingSummaryItem, DdsScanStatus, Task> completeScan;
     private readonly Action<PairingSummaryItem, Exception> reportMonitorFailure;
     private readonly HashSet<string> activeSetLabels = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, DdsExecutionReceipt> executionReceipts =
+    private readonly Dictionary<string, (DdsExecutionReceipt Receipt, bool AcceptUpdates)> executionReceipts =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly object monitorGate = new();
     private readonly Dictionary<string, DdsMonitorCancellation> monitorCancellations =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Task> monitorTasks =
         new(StringComparer.OrdinalIgnoreCase);
-    private bool disposed;
+    private volatile bool disposed;
 
     internal DdsRunController(
         Action<Action> postToUi,
@@ -31,39 +31,83 @@ internal sealed class DdsRunController : IDisposable
         this.reportMonitorFailure = reportMonitorFailure ?? throw new ArgumentNullException(nameof(reportMonitorFailure));
     }
 
-    internal IReadOnlyCollection<string> ActiveSetLabels => activeSetLabels.ToArray();
+    internal IReadOnlyCollection<string> ActiveSetLabels
+    {
+        get { lock (monitorGate) return activeSetLabels.ToArray(); }
+    }
 
-    internal bool IsActive(string setLabel) => activeSetLabels.Contains(setLabel);
+    internal bool IsActive(string setLabel)
+    {
+        lock (monitorGate) return activeSetLabels.Contains(setLabel);
+    }
 
     internal void MarkActive(string setLabel)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        activeSetLabels.Add(setLabel);
+        lock (monitorGate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            activeSetLabels.Add(setLabel);
+            executionReceipts.Remove(setLabel);
+        }
     }
 
     internal void MarkStarted(string setLabel, DdsExecutionReceipt execution)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        activeSetLabels.Add(setLabel);
-        executionReceipts[setLabel] = execution;
+        lock (monitorGate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            activeSetLabels.Add(setLabel);
+            executionReceipts[setLabel] = (execution, true);
+        }
     }
 
-    internal void MarkStopped(string setLabel)
+    internal void MarkStopped(string setLabel) => MarkStopped(setLabel, null);
+
+    internal bool MarkStopped(string setLabel, DdsExecutionReceipt? expected)
     {
-        activeSetLabels.Remove(setLabel);
-        executionReceipts.Remove(setLabel);
+        lock (monitorGate)
+        {
+            if (expected is not null && !IsCurrentScan(setLabel, expected)) return false;
+            activeSetLabels.Remove(setLabel);
+            executionReceipts.Remove(setLabel);
+            return true;
+        }
     }
 
-    internal bool TryGetExecution(string setLabel, out DdsExecutionReceipt execution) =>
-        executionReceipts.TryGetValue(setLabel, out execution!);
+    internal bool TryGetExecution(string setLabel, out DdsExecutionReceipt execution)
+    {
+        lock (monitorGate)
+        {
+            var found = executionReceipts.TryGetValue(setLabel, out var current);
+            execution = current.Receipt;
+            return found;
+        }
+    }
+
+    internal bool IsCurrentScan(string setLabel, DdsExecutionReceipt execution)
+    {
+        // Each start ACK is a new receipt object, even for identical settings.
+        // A completed monitor may still have work queued on the UI dispatcher.
+        lock (monitorGate)
+            return !disposed && executionReceipts.TryGetValue(setLabel, out var current) &&
+                current.AcceptUpdates && ReferenceEquals(current.Receipt, execution);
+    }
+
+    internal void PostScanUpdate(string setLabel, DdsExecutionReceipt execution, Action update)
+    {
+        postToUi(() =>
+        {
+            if (IsCurrentScan(setLabel, execution)) update();
+        });
+    }
 
     internal void StartFiniteScanMonitor(PairingSummaryItem pairing, DdsExecutionReceipt execution)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
         CancelMonitor(pairing.Title);
-        var cancellation = new DdsMonitorCancellation();
         lock (monitorGate)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var cancellation = new DdsMonitorCancellation();
             monitorCancellations[pairing.Title] = cancellation;
             try
             {
@@ -85,6 +129,8 @@ internal sealed class DdsRunController : IDisposable
         Task? monitorTask;
         lock (monitorGate)
         {
+            if (executionReceipts.TryGetValue(setLabel, out var current))
+                executionReceipts[setLabel] = (current.Receipt, false);
             monitorCancellations.Remove(setLabel, out cancellation);
             monitorTasks.Remove(setLabel, out monitorTask);
         }
@@ -105,18 +151,16 @@ internal sealed class DdsRunController : IDisposable
 
     public void Dispose()
     {
-        if (disposed)
-        {
-            return;
-        }
-
-        disposed = true;
         DdsMonitorCancellation[] cancellations;
         lock (monitorGate)
         {
+            if (disposed) return;
+            disposed = true;
             cancellations = monitorCancellations.Values.ToArray();
             monitorCancellations.Clear();
             monitorTasks.Clear();
+            activeSetLabels.Clear();
+            executionReceipts.Clear();
         }
 
         foreach (var cancellation in cancellations)
@@ -131,8 +175,6 @@ internal sealed class DdsRunController : IDisposable
             }
         }
 
-        activeSetLabels.Clear();
-        executionReceipts.Clear();
     }
 
     private async Task MonitorFiniteScanAsync(
@@ -162,7 +204,7 @@ internal sealed class DdsRunController : IDisposable
 
                 if (status.State == DdsScanState.Completed)
                 {
-                    postToUi(() => _ = completeScan(pairing, status));
+                    PostScanUpdate(pairing.Title, execution, () => _ = completeScan(pairing, status));
                     return;
                 }
 
@@ -171,7 +213,7 @@ internal sealed class DdsRunController : IDisposable
                     throw new DdsProtocolException($"{pairing.Title} 有限扫描在完成前意外进入空闲状态。");
                 }
 
-                postToUi(() => applyStatus(pairing, status));
+                PostScanUpdate(pairing.Title, execution, () => applyStatus(pairing, status));
                 await Task.Delay(TimeSpan.FromMilliseconds(100), cancellation.Token).ConfigureAwait(false);
             }
         }
@@ -181,7 +223,7 @@ internal sealed class DdsRunController : IDisposable
         }
         catch (Exception ex)
         {
-            postToUi(() => reportMonitorFailure(pairing, ex));
+            PostScanUpdate(pairing.Title, execution, () => reportMonitorFailure(pairing, ex));
         }
         finally
         {

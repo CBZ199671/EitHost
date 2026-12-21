@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using EitHost.Core.Acquisition;
 
 namespace EitHost.Core.Reconstruction.Neural;
 
@@ -8,6 +9,8 @@ public sealed class NeuralBackendService : IDisposable
     private readonly string settingsPath;
     private readonly ConcurrentDictionary<string, NeuralDeviceProfile> profiles = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> verifiedProfiles = new(StringComparer.Ordinal);
+    private NeuralPseudo3dPair[] savedPairs = [];
+    private readonly HashSet<NeuralPseudo3dPair> verifiedPairs = [];
     private readonly ConcurrentDictionary<string, RealtimeReconstructionResult> meshes = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim inferenceGate = new(1, 1);
     private NeuralWorkerClient worker;
@@ -28,6 +31,7 @@ public sealed class NeuralBackendService : IDisposable
             var saved = JsonSerializer.Deserialize<SavedSettings>(File.ReadAllText(settingsPath), NeuralJson.Options)
                 ?? throw new InvalidDataException("神经网络配置为空。");
             Settings = saved.Runtime;
+            savedPairs = saved.Pseudo3dPairs ?? [];
             foreach (var profile in saved.Profiles) profiles[ProfileKey(profile.DeviceIdentity, profile.Architecture)] = profile;
         }
         worker = new(Settings);
@@ -38,10 +42,15 @@ public sealed class NeuralBackendService : IDisposable
 
     private static string ProfileKey(string identity, string architecture) => identity + "\n" + architecture;
 
-    public void ValidateStart(string identity, string route, double frequencyHz)
+    private void EnsureNotAdapting()
     {
         if (Volatile.Read(ref adapting) != 0)
             throw new InvalidOperationException("设备微调正在使用后端，请等待完成或取消微调后再开始采集。");
+    }
+
+    public void ValidateStart(string identity, string route, double frequencyHz)
+    {
+        EnsureNotAdapting();
         if (!NeuralRoutes.IsNeural(route)) return;
         if (!profiles.TryGetValue(ProfileKey(identity, NeuralRoutes.Architecture(route)), out var profile))
             throw new InvalidOperationException("请先打开神经网络权重与设备适配，检查模型并保存当前设备的网络设置。");
@@ -51,29 +60,83 @@ public sealed class NeuralBackendService : IDisposable
             throw new InvalidOperationException("当前设备的神经模型频率与采集频率不一致。");
     }
 
-    public void SaveProfile(NeuralRuntimeSettings settings, NeuralDeviceProfile profile)
+    public NeuralPseudo3dPair GetPseudo3dPair(string lower, string upper, string architecture)
     {
-        if (profile.Geometry is < 0 or > 5 || profile.Architecture is not ("wccn" or "resunet") ||
+        var saved = savedPairs.FirstOrDefault(p => p.Matches(lower, upper, architecture));
+        if (saved is not null) return saved;
+
+        var a = GetProfile(lower, architecture);
+        var b = GetProfile(upper, architecture);
+        var approximate = a.Geometry == 3 && b.Geometry == 3;
+        // Never borrow an adapted checkpoint from another device, plane or network.
+        NeuralDeviceProfile Plane(NeuralDeviceProfile source, int geometry) =>
+            new(source.DeviceIdentity, architecture, source.Geometry == geometry ? source.Checkpoint : "",
+                geometry, FrequencyHz: Pseudo3dAcquisitionProfile.FrequencyHz, Component: a.Component);
+        return new(Plane(a, approximate ? 3 : 4), Plane(b, approximate ? 3 : 5));
+    }
+
+    public NeuralPseudo3dPair? GetConfirmedPseudo3dPair(string lower, string upper, string architecture)
+    {
+        EnsureNotAdapting();
+        var saved = savedPairs.FirstOrDefault(p => p.Matches(lower, upper, architecture));
+        if (saved is not null) return verifiedPairs.Contains(saved) ? saved : null;
+        // Two individually checked profiles are also usable if the planes agree.
+        if (!verifiedProfiles.ContainsKey(ProfileKey(lower, architecture)) ||
+            !verifiedProfiles.ContainsKey(ProfileKey(upper, architecture))) return null;
+        var pair = new NeuralPseudo3dPair(GetProfile(lower, architecture), GetProfile(upper, architecture));
+        return pair.IsCompatible ? pair : null;
+    }
+
+    public void SavePseudo3dPair(NeuralRuntimeSettings settings, NeuralPseudo3dPair pair)
+    {
+        EnsureNotAdapting();
+        ValidateProfile(pair.Lower);
+        ValidateProfile(pair.Upper);
+        if (!pair.IsCompatible)
+            throw new ArgumentException("请核对伪三维上下层设备、平面、网络、频率和显示分量。");
+        var updated = savedPairs.Where(p => !p.Matches(pair.Lower.DeviceIdentity,
+            pair.Upper.DeviceIdentity, pair.Lower.Architecture)).Append(pair).ToArray();
+        Persist(settings, profiles.Values.ToArray(), updated);
+        verifiedPairs.RemoveWhere(p => !updated.Contains(p));
+        verifiedPairs.Add(pair);
+    }
+
+    private static void ValidateProfile(NeuralDeviceProfile profile)
+    {
+        if (string.IsNullOrWhiteSpace(profile.DeviceIdentity) ||
+            profile.Geometry is < 0 or > 5 || profile.Architecture is not ("wccn" or "resunet") ||
             profile.Component is not ("real" or "imaginary") ||
             !double.IsFinite(profile.FrequencyHz) || profile.FrequencyHz <= 0 ||
             !double.IsFinite(profile.TankDiameterMm) || profile.TankDiameterMm <= 0 ||
             !double.IsFinite(profile.ElectrodeWidthMm) || profile.ElectrodeWidthMm <= 0)
             throw new ArgumentException("神经网络的架构、几何或频率设置无效。");
+    }
+
+    public void SaveProfile(NeuralRuntimeSettings settings, NeuralDeviceProfile profile)
+    {
+        ValidateProfile(profile);
         var updated = profiles.Values.Where(p => p.DeviceIdentity != profile.DeviceIdentity
             || p.Architecture != profile.Architecture).Append(profile).ToArray();
+        Persist(settings, updated, savedPairs);
+        profiles[ProfileKey(profile.DeviceIdentity, profile.Architecture)] = profile;
+        verifiedProfiles[ProfileKey(profile.DeviceIdentity, profile.Architecture)] = 0;
+    }
+
+    private void Persist(NeuralRuntimeSettings settings, NeuralDeviceProfile[] singles, NeuralPseudo3dPair[] pairs)
+    {
         var temporary = settingsPath + ".tmp";
         Directory.CreateDirectory(Path.GetDirectoryName(settingsPath)!);
-        File.WriteAllText(temporary, JsonSerializer.Serialize(new SavedSettings(settings, updated), NeuralJson.Options));
+        File.WriteAllText(temporary, JsonSerializer.Serialize(new SavedSettings(settings, singles, pairs), NeuralJson.Options));
         File.Move(temporary, settingsPath, overwrite: true);
+        savedPairs = pairs;
         if (Settings != settings)
         {
             worker.Dispose();
             worker = new(settings);
             Settings = settings;
             verifiedProfiles.Clear();
+            verifiedPairs.Clear();
         }
-        profiles[ProfileKey(profile.DeviceIdentity, profile.Architecture)] = profile;
-        verifiedProfiles[ProfileKey(profile.DeviceIdentity, profile.Architecture)] = 0;
     }
 
     public Task<JsonElement> InspectAsync(NeuralDeviceProfile profile, CancellationToken token) =>
@@ -104,8 +167,8 @@ public sealed class NeuralBackendService : IDisposable
     {
         var complex = request.ComplexMeasurements as ComplexBoundaryMeasurements ?? throw new InvalidOperationException(
             "神经网络需要同一参考代次的完整复数输入；此输入来源尚未提供，不能用幅值替代。");
-        var profile = GetProfile(complex.DeviceIdentity, NeuralRoutes.Architecture(request.ReconstructionRoute));
-        if (profile.Architecture != NeuralRoutes.Architecture(request.ReconstructionRoute))
+        var profile = request.NeuralProfile ?? GetProfile(complex.DeviceIdentity, NeuralRoutes.Architecture(request.ReconstructionRoute));
+        if (profile.DeviceIdentity != complex.DeviceIdentity || profile.Architecture != NeuralRoutes.Architecture(request.ReconstructionRoute))
             throw new InvalidOperationException("当前设备的权重架构与所选网络不一致，请在设备适配窗口确认。");
         if (Math.Abs(profile.FrequencyHz - request.ExcitationFrequencyHz) > Math.Max(1, profile.FrequencyHz * 1e-4))
             throw new InvalidOperationException("当前采集频率与神经网络设备档案不一致。");
@@ -190,5 +253,6 @@ public sealed class NeuralBackendService : IDisposable
         worker.Dispose();
         Calibration.CancelStage();
     }
-    private sealed record SavedSettings(NeuralRuntimeSettings Runtime, NeuralDeviceProfile[] Profiles);
+    private sealed record SavedSettings(NeuralRuntimeSettings Runtime, NeuralDeviceProfile[] Profiles,
+        NeuralPseudo3dPair[]? Pseudo3dPairs = null);
 }

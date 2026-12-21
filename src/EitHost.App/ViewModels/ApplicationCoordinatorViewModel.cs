@@ -143,7 +143,6 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         nameof(RealtimeEnableTemporalDespiking),
         nameof(RealtimeEnableDynamicKalman),
         nameof(RealtimeDynamicKalmanMode),
-        nameof(RealtimeReconstructionRoute),
         nameof(RealtimeUseCustomLambda),
         nameof(RealtimeUseFrequencyDivisionLockIn),
         nameof(RealtimeDifferenceOrientation),
@@ -390,7 +389,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 realtimeDiagnostics.RecordForRun,
                 () => PostToUi(ReplaceExperimentRunsFromCurrentSources),
                 message => PostToUi(() => StatusMessage = message),
-                message => PostToUi(() => ExperimentWorkspace.ApplyCatchUpProgress(message))));
+                message => PostToUi(() => ExperimentWorkspace.ApplyCatchUpProgress(message)),
+                runId => PostToUi(() => replayController.MarkOfflinePublished(runId))));
         canonicalReplaySource = new CanonicalExperimentReplaySource(dataLayout, experimentCatalog);
         Workspaces = new ApplicationWorkspaces(
             new ExperimentWorkspaceViewModel(
@@ -442,8 +442,13 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 (setLabel, readiness) => realtimePreview!.PublishQualityAxes(setLabel, roiReadiness: readiness),
                 realtimePreview.RequestFlush,
                 () => PostToUi(() => SaveRoiCurveCommand?.RaiseCanExecuteChanged()),
-                (block, state) => derivedPersistence!.QueueTrustedNeutralEvidenceAsync(block, state),
-                AddRealtimeDiagnostic));
+                (sample, state) => derivedPersistence!.QueueTrustedNeutralEvidenceAsync(sample, state),
+                AddRealtimeDiagnostic,
+                message =>
+                {
+                    AddRealtimeDiagnostic(message);
+                    PostToUi(() => StatusMessage = message);
+                }));
         roiInteractions = new RoiInteractionController(
             VisualizationWorkspace,
             realtimePreviewState,
@@ -553,7 +558,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 }),
                 state => ShowRealtimeAuxiliary && RealtimePreviewController.ShouldUpdateBoundaryFitPreview(state),
                 RealtimePreviewController.ShouldUpdateImagePreview,
-                RealtimePreviewController.ShouldUpdateStatus));
+                RealtimePreviewController.ShouldUpdateStatus,
+                realtimeRoi.MarkReconstructionGap));
         realtimeContactDiagnostics = new RealtimeContactDiagnosticController(
             new RealtimeContactDiagnosticCallbacks(
                 AddRealtimeDiagnostic,
@@ -661,7 +667,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 realtimePreview.PublishSignal,
                 RaiseRealtimeReferenceCommandsChanged,
                 CreateRealtimeReferenceModeStatus,
-                RealtimePreviewController.ComposeImagingSummary));
+                RealtimePreviewController.ComposeImagingSummary,
+                realtimeRoi.MarkMeasurementGap));
         realtimeBlockConsumer.CalibrationObserver = (config, state, block, eligible) =>
         {
             var acquired = RealtimeDerivedPersistenceController.CalculateBlockAcquiredAt(config, state, block);
@@ -758,7 +765,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                  message => AddPanelLog(AcquisitionLogs, message),
                  message => AddPanelLog(RealtimeImagingLogs, message),
                  message => StatusMessage = message,
-                 AddRealtimeDiagnostic));
+                 AddRealtimeDiagnostic,
+                 RaiseSaveCanExecuteChanged));
         realtimeRunCommands = new RealtimeRunCommandController(
             realtimeSessions,
             acquisitionController,
@@ -797,13 +805,14 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 (pairing, parameters) => NeuralBackend.ValidateStart(NeuralIdentity(pairing),
                     parameters.RealtimeReconstructionRoute, parameters.DdsFrequencyHz),
                 () => backendController.Options.ComplexPrecision,
-                config => PhaseCalibrations.Resolve(PhysicsPhaseCalibrationStore.DeviceKey(config.Pairing.Pairing), config.PhaseSettings)));
+                config => PhaseCalibrations.Resolve(PhysicsPhaseCalibrationStore.DeviceKey(config.Pairing.Pairing), config.PhaseSettings),
+                PrepareNeuralPair));
         pairingRecovery = new RealtimePairingRecoveryController(
             HardwareWorkspace,
             new RealtimePairingRecoveryCallbacks(
                 PostToUi,
                 AddRealtimeDiagnostic,
-                message => StatusMessage = message,
+                message => operatorStatus.Report(message, StatusSeverity.Warning),
                 (setLabel, message) =>
                 {
                     realtimePreview.PublishReconstructionActivity(setLabel, "重构状态：拓扑自检提示 · 请核对信号与绑定");
@@ -867,8 +876,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         VisualizationWorkspace.TemporalViewOptionsChanged += roiInteractions.RebuildTemporalViews;
         InitializeBaselineCommand = new AsyncRelayCommand(hardwareDiscovery.InitializeBaselineAsync);
         DetectNewDevicesCommand = new AsyncRelayCommand(hardwareDiscovery.DetectNewDevicesAsync);
-        ScanUsb2070NumbersCommand = new AsyncRelayCommand(hardwareDiscovery.ScanUsb2070NumbersAsync);
-        GenerateHardwareSmokeReportCommand = new AsyncRelayCommand(hardwareEvidence.GenerateHardwareSmokeReportAsync);
+        ScanUsb2070NumbersCommand = new AsyncRelayCommand(
+            () => hardwareRunCommands.RunUsbProbeAsync(hardwareDiscovery.ScanUsb2070NumbersAsync), hardwareRunCommands.CanProbeUsb);
+        GenerateHardwareSmokeReportCommand = new AsyncRelayCommand(
+            () => hardwareRunCommands.RunUsbProbeAsync(hardwareEvidence.GenerateHardwareSmokeReportAsync), hardwareRunCommands.CanProbeUsb);
         GenerateT25SmokePlanCommand = new AsyncRelayCommand(hardwareEvidence.GenerateT25SmokePlanAsync, hardwareEvidence.CanGenerateT25SmokePlan);
         ExportPairingManifestCommand = new AsyncRelayCommand(hardwareEvidence.ExportPairingManifestAsync, hardwareEvidence.CanExportPairingManifest);
         ExportEvidenceIndexCommand = new AsyncRelayCommand(hardwareEvidence.ExportEvidenceIndexAsync);
@@ -920,8 +931,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             realtimeCalibrationArtifacts.CanSaveSelectedDeviceCalibration);
         SyncStartCommand = new AsyncRelayCommand(hardwareRunCommands.SyncStartAsync, hardwareRunCommands.CanSyncStart);
         StopAllDevicesCommand = new AsyncRelayCommand(hardwareRunCommands.StopAllAsync, hardwareRunCommands.CanStopAll);
-        SaveCapturedBlockCommand = new AsyncRelayCommand(rawPersistence.SaveSelectedAsync, rawPersistence.CanSaveSelected);
-        SaveAllCapturedBlocksCommand = new AsyncRelayCommand(rawPersistence.SaveAllAsync, rawPersistence.CanSaveAll);
+        SaveCapturedBlockCommand = new AsyncRelayCommand(rawPersistence.SaveSelectedAsync, CanSaveSelectedCapture);
+        SaveAllCapturedBlocksCommand = new AsyncRelayCommand(rawPersistence.SaveAllAsync, CanSaveCapturedBatch);
+        SaveCapturedBlockCommand.ExecutionStateChanged += RaiseSaveCanExecuteChanged;
+        SaveAllCapturedBlocksCommand.ExecutionStateChanged += RaiseSaveCanExecuteChanged;
         DemodulateHdf5Command = ExperimentWorkspace.DataTools.DemodulateHdf5Command;
         DemodulateRecentRunsCommand = ExperimentWorkspace.DataTools.DemodulateRecentRunsCommand;
         InspectHdf5Command = ExperimentWorkspace.DataTools.InspectHdf5Command;
@@ -1027,6 +1040,12 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     internal void ReportFontRecovery() =>
         operatorStatus.Report("系统字体读取失败，已切换到内置字体。", StatusSeverity.Warning);
 
+    internal void OnSystemSuspending()
+    {
+        if (!realtimeSessions.StopForSystemSleep()) return;
+        operatorStatus.Report("系统即将睡眠，已请求停止采集。唤醒后请检查设备并重新开始采集。", StatusSeverity.Warning);
+    }
+
     public string DataRootStorageSummary => ExperimentWorkspace.DataRootStorageSummary;
 
     public string SelectedExperimentStorageSummary => ExperimentWorkspace.SelectedExperimentStorageSummary;
@@ -1044,6 +1063,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         get => lastCaptureSummary;
         private set => SetProperty(ref lastCaptureSummary, value);
     }
+
+    internal bool HasPendingCaptureRecovery => acquisitionController.HasPendingRecovery;
+    public Visibility CaptureRecoveryVisibility => HasPendingCaptureRecovery ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility AutoSavePausedVisibility => acquisitionController.IsAutoSavePaused ? Visibility.Visible : Visibility.Collapsed;
 
     public int PairingUsb2070DeviceNumber
     {
@@ -1108,10 +1131,11 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private void OnRunParameterPropertyChanged(object? sender, PropertyChangedEventArgs args)
     {
-        UpdateExpectedImageComponents();
+        if (args.PropertyName is null or "" or nameof(RealtimeReconstructionRoute))
+            RefreshSolverSelection();
+        else
+            OnPropertyChanged(nameof(CurrentRunParameterProfileSummary));
         RaiseRunParameterPropertyChanges();
-        OnPropertyChanged(nameof(RealtimeSolverFamily));
-        OnPropertyChanged(nameof(RealtimeReconstructionRouteOptions));
         OnPropertyChanged(nameof(RealtimeOperatingPointHint));
         OnPropertyChanged(nameof(DemodEffectiveDiscardSummary));
         OnPropertyChanged(nameof(RealtimeBlockModeCode));
@@ -1129,8 +1153,6 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         {
             Usb2070DeviceNumber = value.Pairing.Usb2070DeviceNumber;
             runParameters.Load(value);
-            OnPropertyChanged(nameof(RealtimeSolverFamily));
-            OnPropertyChanged(nameof(RealtimeReconstructionRouteOptions));
         }
 
         RaiseDdsCanExecuteChanged();
@@ -1150,10 +1172,18 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     public string SelectedRealtimeDisplayLabel =>
         SelectedRealtimeDisplayPairing?.Title ?? SelectedBoundPairing?.Title ?? "未选择";
 
-    public string CurrentRunParameterProfileSummary =>
-        SelectedBoundPairing is { } pairing
-            ? $"{pairing.Title} 独立参数档 · {DdsFrequencyHz}Hz · {DeviceRunParameterEditor.FormatCurrentLabel(DdsGain)} · AD {AcquisitionSampleRateHz}Hz · {DescribeOption(RealtimeBlockModeOptions, RealtimeBlockModeCode)} {RealtimeFramesPerBlock}/{RealtimeMinimumAcceptedFrames} · {DescribeOption(RealtimeReconstructionRouteOptions, RealtimeReconstructionRoute)}"
-            : "未选择目标套，步骤二参数暂不归属到设备套。";
+    public string CurrentRunParameterProfileSummary
+    {
+        get
+        {
+            var solver = DescribeOption(RealtimeReconstructionRouteOptions, RealtimeReconstructionRoute);
+            if (Pseudo3dEnabled && SelectedPseudo3dLowerPairing is { } lower)
+                return $"伪三维 · 两层共用下层算法 · {lower.Title} · {Pseudo3dAcquisitionProfile.FrequencyHz} Hz · {solver}";
+            return SelectedBoundPairing is { } pairing
+                ? $"{pairing.Title} 独立参数档 · {DdsFrequencyHz}Hz · {DeviceRunParameterEditor.FormatCurrentLabel(DdsGain)} · AD {AcquisitionSampleRateHz}Hz · {DescribeOption(RealtimeBlockModeOptions, RealtimeBlockModeCode)} {RealtimeFramesPerBlock}/{RealtimeMinimumAcceptedFrames} · {solver}"
+                : "未选择目标套，步骤二参数暂不归属到设备套。";
+        }
+    }
 
     /// <summary>
     /// Resolves a stored option code to the operator-facing label already shown in the matching
@@ -1202,17 +1232,19 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public bool CanEditAcquisitionSettings => !IsSelectedAcquiring;
 
-    public bool CanEditRealtimeRunSettings =>
-        SelectedBoundPairing is not { } pairing
-        || !realtimeSessions.IsSetActive(pairing.Title);
+    public bool CanEditRealtimeRunSettings => !acquisitionController.IsHardwareBusy && (Pseudo3dEnabled
+        ? !realtimeSessions.IsAnyActive
+        : SelectedBoundPairing is not { } pairing || !realtimeSessions.IsSetActive(pairing.Title));
 
-    public bool CanEditRealtimeBackendSettings => !IsRealtimeImagingActive;
+    private bool changingRealtimeBackend;
+
+    public bool CanEditRealtimeBackendSettings => !IsRealtimeImagingActive && !changingRealtimeBackend;
 
     public string RealtimeBackendDistroName => realtimeBackend.Options.DistroName;
 
     public string RealtimeBackendRepositoryPath => realtimeBackend.Options.BackendRepositoryPath;
 
-    public IReadOnlyList<SelectionOption> RealtimeBackendProfileOptions => realtimeBackend.ProfileOptions;
+    public IReadOnlyList<SelectionOption> RealtimeBackendProfileOptions => realtimeBackend.PickerOptions;
 
     public string RealtimeBackendProfile
     {
@@ -1350,9 +1382,9 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public string DemodEffectiveDiscardSummary => runParameters.DemodEffectiveDiscardSummary;
 
-    public double RealtimeMeshSize { get => runParameters.RealtimeMeshSize; set => runParameters.RealtimeMeshSize = value; }
+    public double RealtimeMeshSize { get => SolverParameters.RealtimeMeshSize; set => SolverParameters.RealtimeMeshSize = value; }
 
-    public double RealtimeDifferenceLambda { get => runParameters.RealtimeDifferenceLambda; set => runParameters.RealtimeDifferenceLambda = value; }
+    public double RealtimeDifferenceLambda { get => SolverParameters.RealtimeDifferenceLambda; set => SolverParameters.RealtimeDifferenceLambda = value; }
 
     public bool RealtimeSaveRawAcquisitionHdf5
     {
@@ -1364,7 +1396,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         }
     }
 
-    public bool RealtimeSaveReconstructionResults { get => runParameters.RealtimeSaveReconstructionResults; set => runParameters.RealtimeSaveReconstructionResults = value; }
+    public bool RealtimeSaveReconstructionResults { get => SolverParameters.RealtimeSaveReconstructionResults; set => SolverParameters.RealtimeSaveReconstructionResults = value; }
 
     public bool RealtimePersistImagingFrames
     {
@@ -1382,7 +1414,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         }
     }
 
-    public string RealtimeStorageMode { get => runParameters.RealtimeStorageMode; set => runParameters.RealtimeStorageMode = value; }
+    public string RealtimeStorageMode { get => SolverParameters.RealtimeStorageMode; set => SolverParameters.RealtimeStorageMode = value; }
 
     public string RealtimeStorageModeSummary => RealtimeStorageMode switch
     {
@@ -1394,22 +1426,22 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     public bool CanRetainBackendExchange =>
         RealtimeStorageMode == RealtimeStoragePolicy.FullRecordValue && CanEditRealtimeRunSettings;
 
-    public string RealtimeReferenceScalePolicy { get => runParameters.RealtimeReferenceScalePolicy; set => runParameters.RealtimeReferenceScalePolicy = value; }
+    public string RealtimeReferenceScalePolicy { get => SolverParameters.RealtimeReferenceScalePolicy; set => SolverParameters.RealtimeReferenceScalePolicy = value; }
 
     public string RealtimeReferenceScalePolicyWarning =>
         EcdCwrReferenceScalePolicy.UsesCommonScaleNormalization(RealtimeReferenceScalePolicy)
             ? "警告：公共尺度归一化会移除每个目标相对参考的公共幅值 α；若全局电导变化本身是实验信号，请改用“保留物理尺度”。"
             : "保留物理尺度：不会从目标数据中扣除公共趋势；慢变可作为真实对象变化进入成像与 ROI。";
 
-    public bool RealtimeEnableOutlierDetection { get => runParameters.RealtimeEnableOutlierDetection; set => runParameters.RealtimeEnableOutlierDetection = value; }
+    public bool RealtimeEnableOutlierDetection { get => SolverParameters.RealtimeEnableOutlierDetection; set => SolverParameters.RealtimeEnableOutlierDetection = value; }
 
-    public bool RealtimeEnableOutlierCompensation { get => runParameters.RealtimeEnableOutlierCompensation; set => runParameters.RealtimeEnableOutlierCompensation = value; }
+    public bool RealtimeEnableOutlierCompensation { get => SolverParameters.RealtimeEnableOutlierCompensation; set => SolverParameters.RealtimeEnableOutlierCompensation = value; }
 
-    public bool RealtimeEnableTemporalDespiking { get => runParameters.RealtimeEnableTemporalDespiking; set => runParameters.RealtimeEnableTemporalDespiking = value; }
+    public bool RealtimeEnableTemporalDespiking { get => SolverParameters.RealtimeEnableTemporalDespiking; set => SolverParameters.RealtimeEnableTemporalDespiking = value; }
 
-    public bool RealtimeEnableDynamicKalman { get => runParameters.RealtimeEnableDynamicKalman; set => runParameters.RealtimeEnableDynamicKalman = value; }
+    public bool RealtimeEnableDynamicKalman { get => SolverParameters.RealtimeEnableDynamicKalman; set => SolverParameters.RealtimeEnableDynamicKalman = value; }
 
-    public string RealtimeDynamicKalmanMode { get => runParameters.RealtimeDynamicKalmanMode; set => runParameters.RealtimeDynamicKalmanMode = value; }
+    public string RealtimeDynamicKalmanMode { get => SolverParameters.RealtimeDynamicKalmanMode; set => SolverParameters.RealtimeDynamicKalmanMode = value; }
 
     public string RealtimeConnectionStateText => BoundPairings.Count > 0 ? "已连接" : "断开";
 
@@ -1424,17 +1456,11 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public string RealtimeAcquisitionStateText => acquisitionController.ActiveCount > 0 || IsRealtimeImagingActive ? "RUN" : "空闲";
 
-    public string RealtimeReconstructionRoute
-    {
-        get => runParameters.RealtimeReconstructionRoute;
-        set { if (!string.IsNullOrWhiteSpace(value)) runParameters.RealtimeReconstructionRoute = value; }
-    }
-
-    public bool RealtimeUseCustomLambda { get => runParameters.RealtimeUseCustomLambda; set => runParameters.RealtimeUseCustomLambda = value; }
+    public bool RealtimeUseCustomLambda { get => SolverParameters.RealtimeUseCustomLambda; set => SolverParameters.RealtimeUseCustomLambda = value; }
 
     public bool RealtimeUseFrequencyDivisionLockIn { get => runParameters.RealtimeUseFrequencyDivisionLockIn; set => runParameters.RealtimeUseFrequencyDivisionLockIn = value; }
 
-    public string RealtimeDifferenceOrientation { get => runParameters.RealtimeDifferenceOrientation; set => runParameters.RealtimeDifferenceOrientation = value; }
+    public string RealtimeDifferenceOrientation { get => SolverParameters.RealtimeDifferenceOrientation; set => SolverParameters.RealtimeDifferenceOrientation = value; }
 
     public string RealtimeSignalViewMode
     {
@@ -2021,11 +2047,6 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     public IReadOnlyList<Usb2070TriggerSource> AcquisitionTriggerSources { get; } = Enum.GetValues<Usb2070TriggerSource>();
 
-    public IReadOnlyList<SelectionOption> RealtimeReconstructionRouteOptions =>
-        RealtimeSolverFamily == "neural"
-            ? [new("轻量 WCCN · 快速成像", "neural_wccn"), new("深层残差 U-Net · 质量优先", "neural_resunet")]
-            : [new("NOSER RM", "noser_rm"), new("Laplace RM", "laplace_rm"), new("Curvature RM", "curvature_rm")];
-
     public IReadOnlyList<SelectionOption> RealtimeDynamicKalmanModeOptions { get; } =
     [
         new("自动（安全 NOSER 图像域）", "auto"),
@@ -2434,7 +2455,6 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
         OnPropertyChanged(nameof(RealtimeExcitationSummary));
         OnPropertyChanged(nameof(RealtimeRecordingStateText));
-        OnPropertyChanged(nameof(CurrentRunParameterProfileSummary));
         RaiseRealtimeDashboardStateChanged();
         RaiseDdsCanExecuteChanged();
         RaiseAcquisitionCanExecuteChanged();
@@ -2457,6 +2477,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private void RaiseAcquisitionCanExecuteChanged()
     {
+        ScanUsb2070NumbersCommand.RaiseCanExecuteChanged();
+        GenerateHardwareSmokeReportCommand.RaiseCanExecuteChanged();
         StartAcquisitionCommand.RaiseCanExecuteChanged();
         ReadAcquisitionBlockCommand.RaiseCanExecuteChanged();
         ReadAllActiveAcquisitionBlocksCommand.RaiseCanExecuteChanged();
@@ -2501,6 +2523,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         RealtimeContactSummary = presentation.ContactSummary;
         RealtimeMultiFrequencySummary = presentation.MultiFrequencySummary;
         RealtimeReferenceSummary = presentation.ReferenceSummary;
+        RealtimeSynchronizedReferenceSummary = "多集合同步：至少两个实时集合运行后可准备。";
         RealtimeBaselineIntegritySummary = presentation.BaselineIntegritySummary;
         RealtimeImagingSummary = presentation.ImagingSummary;
     }
@@ -2573,9 +2596,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     {
         await InvokeOnUiAsync(() =>
         {
-            realtimeSessions.MarkLoopStopped(config.SetLabel);
             ddsRuns.MarkStopped(config.SetLabel);
-            FlushRealtimePreviewSnapshots();
+            realtimeSessions.MarkLoopStopped(config.SetLabel);
+            ApplyRealtimePreviewUiUpdate(realtimePreview.CreatePendingUpdate(
+                derivedPersistence.HasPendingLivePresentation, config.ImagingRunId));
             realtimePreview.StopPump();
             AddPanelLog(RealtimeImagingLogs, $"{DateTime.Now:HH:mm:ss} {config.SetLabel} realtime imaging stopped");
             RaiseRunStateChanged();
@@ -2646,6 +2670,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         {
             DdsSerialPortTransport? transport = null;
             var ownershipTransferred = false;
+            var startIssued = false;
             try
             {
                 transport = new DdsSerialPortTransport(config.DdsPortName);
@@ -2660,6 +2685,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                     "设置 PGA",
                     () => ddsClient.SetPgaAsync(config.PgaGain, cancellationToken)).ConfigureAwait(false);
                 await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+                startIssued = true;
                 var startResult = await SendRealtimeDdsCommandAsync(
                     config.SetLabel,
                     "启动激励",
@@ -2675,6 +2701,22 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                     "configured-v2-ack");
                 ownershipTransferred = true;
                 return startupResult;
+            }
+            catch (Exception ex) when (startIssued)
+            {
+                // A missing ACK or a cancellation during settling does not imply that the
+                // controller ignored START. Stop independently of the cancelled run token.
+                var client = new DdsProtocolClient(transport!);
+                try
+                {
+                    await RealtimeDdsCommandChannel.ConfirmStopAsync(config.SetLabel, config.DdsPortName,
+                        () => client.StopExcitationAsync(), AddRealtimeDiagnostic).ConfigureAwait(false);
+                }
+                catch (Exception stopError)
+                {
+                    throw new AggregateException("启动激励和停止确认均失败。", ex, stopError);
+                }
+                throw;
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested && IsRetryableDdsStartupException(ex))
             {
@@ -2715,24 +2757,25 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         {
             using var stopTransport = new DdsSerialPortTransport(portName);
             var stopClient = new DdsProtocolClient(stopTransport);
-            await SendRealtimeDdsCommandAsync(
-                setLabel,
-                "停止旧激励",
-                () => stopClient.StopExcitationAsync(cancellationToken)).ConfigureAwait(false);
+            await RealtimeDdsCommandChannel.ConfirmStopAsync(setLabel, portName,
+                () => SendRealtimeDdsCommandAsync(setLabel, "停止旧激励",
+                    () => stopClient.StopExcitationAsync(cancellationToken)),
+                AddRealtimeDiagnostic, cancellationToken).ConfigureAwait(false);
             await Task.Delay(150, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex) when (!cancellationToken.IsCancellationRequested && IsRetryableDdsStartupException(ex))
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            AddRealtimeDiagnostic($"{setLabel} DDS best-effort stop ignored: {ex}");
+            AddRealtimeDiagnostic($"{setLabel} DDS stop preflight failed: {ex}");
             PostToUi(() => AddPanelLog(
                 RealtimeImagingLogs,
                 $"{DateTime.Now:HH:mm:ss} {setLabel} DDS stop preflight warning {ex.Message}"));
+            throw;
         }
     }
 
     private static bool IsRetryableDdsStartupException(Exception ex)
     {
-        return ex is IOException
+        return ex is IOException and not DdsPortUnavailableException
             or UnauthorizedAccessException
             or InvalidOperationException
             or TimeoutException;
@@ -2758,12 +2801,18 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
         }
 
         var total = switched.Max(candidate => candidate.ActiveReferenceSynchronizedSetCount);
+        if (total < 2)
+        {
+            RealtimeSynchronizedReferenceSummary = "已单独更换参考。如需共同参考，请重新同步准备。";
+            return;
+        }
         RealtimeSynchronizedReferenceSummary =
             $"多集合同步切换 {switched.Length}/{total} · action {actionGroupId[..Math.Min(8, actionGroupId.Length)]}\n" +
             string.Join(
                 "\n",
                 switched.Select(candidate =>
                     $"{candidate.SetLabel}: e{candidate.ReferenceEpoch} · " +
+                    (candidate.RobustReference?.UsesWindowEnd == true ? "末段拟合 · " : "") +
                     $"窗口 skew {candidate.ActiveReferenceWindowSkewMilliseconds.GetValueOrDefault() / 1000.0:+0.000;-0.000;0.000}s · " +
                     $"switch skew {candidate.ActiveReferenceSwitchSkewMilliseconds.GetValueOrDefault() / 1000.0:+0.000;-0.000;0.000}s"));
     }
@@ -2801,8 +2850,11 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
     {
         PostToUi(() =>
         {
-            RealtimeReferenceRelockStateText =
-                $"重锁：已在 block {update.BlockNumber} 原子切换 e{update.OldEpoch} → e{update.NewEpoch}；ROI 已分段。";
+            if (!realtimeSessions.TryGetState(update.SetLabel, out var state) ||
+                state.ReferenceEpoch != update.NewEpoch || state.ActiveReferenceActionGroupId != update.ActionGroupId) return;
+            if (string.Equals(update.SetLabel, SelectedRealtimeDisplayLabel, StringComparison.OrdinalIgnoreCase))
+                RealtimeReferenceRelockStateText =
+                    $"重锁：已在 block {update.BlockNumber} 原子切换 e{update.OldEpoch} → e{update.NewEpoch}；ROI 已分段。";
             UpdateSynchronizedReferenceSwitchSummary(update.ActionGroupId);
             StatusMessage = $"{update.SetLabel} 新参考 e{update.NewEpoch} 已生效；下一有效目标开始成像与 ROI。";
             RaiseRealtimeCanExecuteChanged();
@@ -2870,13 +2922,8 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             return;
         }
 
-        // Keep at most one displayed live frame awaiting its durable receipt.
-        // Pending snapshots remain in the existing latest-only preview store.
-        if (derivedPersistence.HasPendingLivePresentation)
-        {
-            return;
-        }
-
+        // A cached redisplay never commits live evidence. A pending receipt for
+        // the previous device must not leave its image under the new label.
         var update = realtimePreview.CreateDisplayUpdate(setLabel);
         ApplyRealtimePreviewUiUpdate(update);
     }
@@ -2980,19 +3027,18 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             return;
         }
 
-        // Keep at most one displayed live frame awaiting its durable receipt.
-        // Pending snapshots remain in the existing latest-only preview store.
-        if (derivedPersistence.HasPendingLivePresentation)
-        {
-            return;
-        }
-
-        var update = realtimePreview.CreatePendingUpdate();
+        var update = realtimePreview.CreatePendingUpdate(derivedPersistence.HasPendingLivePresentation);
         ApplyRealtimePreviewUiUpdate(update);
     }
 
+    private bool CanSaveSelectedCapture() => !SaveAllCapturedBlocksCommand.IsExecuting && rawPersistence.CanSaveSelected();
+
+    private bool CanSaveCapturedBatch() => !SaveCapturedBlockCommand.IsExecuting && rawPersistence.CanSaveAll();
+
     private void RaiseSaveCanExecuteChanged()
     {
+        OnPropertyChanged(nameof(CaptureRecoveryVisibility));
+        OnPropertyChanged(nameof(AutoSavePausedVisibility));
         SaveCapturedBlockCommand.RaiseCanExecuteChanged();
         SaveAllCapturedBlocksCommand.RaiseCanExecuteChanged();
     }
@@ -3128,13 +3174,22 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private bool CanBrowseRealtimeBackendPath()
     {
-        return !IsRealtimeImagingActive;
+        return CanEditRealtimeBackendSettings;
+    }
+
+    private void SetBackendSelectionBusy(bool busy)
+    {
+        changingRealtimeBackend = busy;
+        OnPropertyChanged(nameof(CanEditRealtimeBackendSettings));
+        BrowseRealtimeBackendPathCommand.RaiseCanExecuteChanged();
+        if (!busy)
+            OnPropertyChanged(nameof(RealtimeBackendProfile));
     }
 
     private async Task SelectRealtimeBackendProfileAsync(string? profileName)
     {
         var normalized = profileName?.Trim();
-        if (string.IsNullOrWhiteSpace(normalized))
+        if (string.IsNullOrWhiteSpace(normalized) || normalized == RealtimeBackendProfile || changingRealtimeBackend)
         {
             return;
         }
@@ -3147,9 +3202,23 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
         try
         {
-            if (await realtimeBackend.SelectProfileAsync(normalized).ConfigureAwait(true) is null)
+            SetBackendSelectionBusy(true);
+            if (realtimeBackend.PortableSelection(normalized) is { } portable)
             {
-                return;
+                var folder = PromptOpenRealtimeBackendDirectory(portable: true);
+                if (folder is null || IsRealtimeImagingActive)
+                    return;
+                StatusMessage = portable == WindowsPyEidors.DockerProfile
+                    ? "正在准备 Docker 镜像并验证 PyEIDORS 1.5，请稍候。"
+                    : "正在验证 PyEIDORS 1.5 Windows CPU 后端。";
+                await realtimeBackend.SelectRepositoryPathAsync(folder, windowsProfile: portable).ConfigureAwait(true);
+            }
+            else
+            {
+                if (realtimeBackend.Options.UsesWindowsRuntime)
+                    StatusMessage = "正在验证 PyEIDORS 后端，首次使用 Docker 时会导入随包镜像。";
+                if (await realtimeBackend.SelectProfileAsync(normalized).ConfigureAwait(true) is null)
+                    return;
             }
 
             StatusMessage = $"PyEIDORS 后端路线已切换为 {RealtimeBackendProfileLabel}。";
@@ -3160,14 +3229,20 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             realtimeBackend.SetStatus($"PyEIDORS 后端路线切换失败：{ex.Message}");
             StatusMessage = RealtimeBackendStatus;
             AddPanelLog(RealtimeImagingLogs, $"{DateTime.Now:HH:mm:ss} PyEIDORS backend profile failed {ex.Message}");
-            OnPropertyChanged(nameof(RealtimeBackendProfile));
+        }
+        finally
+        {
+            SetBackendSelectionBusy(false);
         }
     }
 
     private async Task BrowseRealtimeBackendPathAsync()
     {
+        if (!CanBrowseRealtimeBackendPath())
+            return;
         try
         {
+            SetBackendSelectionBusy(true);
             if (PromptOpenRealtimeBackendDirectory() is not { } selectedPath)
             {
                 return;
@@ -3180,6 +3255,7 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
                 return;
             }
 
+            StatusMessage = "正在验证 PyEIDORS 后端。";
             await realtimeBackend.SelectRepositoryPathAsync(selectedPath).ConfigureAwait(true);
             StatusMessage = "PyEIDORS 后端路径已更新；下一次实时重构会使用新路径。";
             AddPanelLog(RealtimeImagingLogs, $"{DateTime.Now:HH:mm:ss} PyEIDORS backend path set {realtimeBackend.Options.DistroName}:{realtimeBackend.Options.BackendRepositoryPath}");
@@ -3189,6 +3265,10 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             realtimeBackend.SetStatus($"PyEIDORS 后端路径设置失败：{ex.Message}");
             StatusMessage = RealtimeBackendStatus;
             AddPanelLog(RealtimeImagingLogs, $"{DateTime.Now:HH:mm:ss} PyEIDORS backend path failed {ex.Message}");
+        }
+        finally
+        {
+            SetBackendSelectionBusy(false);
         }
     }
 
@@ -3326,19 +3406,41 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
 
     private async Task CompleteShutdownAsync()
     {
+        var catchUpDrain = experimentRunLifecycle.StopForShutdownAsync();
         var persistenceProducers = realtimeSessions.GetTrackedTasks().ToArray();
-        realtimeRunCommands.RequestStop(showIdleMessage: false);
+        realtimeRunCommands.RequestShutdown();
+        var pendingHardware = Task.WhenAll(
+            hardwareRunCommands.CancelPendingStartsAsync(),
+            ReadAcquisitionBlockCommand.ExecutionTask ?? Task.CompletedTask,
+            ReadAllActiveAcquisitionBlocksCommand.ExecutionTask ?? Task.CompletedTask,
+            StopAllDevicesCommand.ExecutionTask ?? Task.CompletedTask,
+            StopExcitationCommand.ExecutionTask ?? Task.CompletedTask,
+            StopAcquisitionCommand.ExecutionTask ?? Task.CompletedTask,
+            BindSelectedDevicesCommand.ExecutionTask ?? Task.CompletedTask);
+        // Finish an in-flight stop before sending another command to the same port.
+        // Include any failure in the drain below without skipping the remaining cleanup.
+        await pendingHardware.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         var stopExcitations = hardwareRunCommands.StopTrackedExcitationsAsync();
-        realtimeSessions.Dispose();
         bufferedAcquisitionPreviewPump.Dispose();
         acquisitionController.Dispose();
         await CompleteRealtimePersistenceAsync(
-            [.. persistenceProducers, acquisitionController.DrainTask, stopExcitations,
+            [.. persistenceProducers, acquisitionController.DrainTask, pendingHardware, stopExcitations, catchUpDrain,
+                SaveCapturedBlockCommand.ExecutionTask ?? Task.CompletedTask,
+                SaveAllCapturedBlocksCommand.ExecutionTask ?? Task.CompletedTask,
+                InspectHdf5Command.ExecutionTask ?? Task.CompletedTask,
+                ArchiveSelectedExperimentCommand.ExecutionTask ?? Task.CompletedTask,
+                DeleteSelectedExperimentCommand.ExecutionTask ?? Task.CompletedTask,
+                ExperimentWorkspace.DeleteOfflineCompleteRevisionCommand.ExecutionTask ?? Task.CompletedTask,
+                ExperimentWorkspace.ArchiveRetentionCandidatesCommand.ExecutionTask ?? Task.CompletedTask,
                 SaveRoiCurveCommand.ExecutionTask ?? Task.CompletedTask,
                 SaveRealtimeContactCalibrationCommand.ExecutionTask ?? Task.CompletedTask,
                 SaveRealtimeDeviceCalibrationCommand.ExecutionTask ?? Task.CompletedTask,
                 DemodulateHdf5Command.ExecutionTask ?? Task.CompletedTask,
                 DemodulateRecentRunsCommand.ExecutionTask ?? Task.CompletedTask,
+                GenerateT25SmokePlanCommand.ExecutionTask ?? Task.CompletedTask,
+                ExportPairingManifestCommand.ExecutionTask ?? Task.CompletedTask,
+                ExportEvidenceIndexCommand.ExecutionTask ?? Task.CompletedTask,
+                ExportFieldSnapshotCommand.ExecutionTask ?? Task.CompletedTask,
                 ExportCsvCommand.ExecutionTask ?? Task.CompletedTask,
                 ExportRecentRawCsvCommand.ExecutionTask ?? Task.CompletedTask]).ConfigureAwait(false);
     }
@@ -3360,23 +3462,35 @@ public partial class ApplicationCoordinatorViewModel : ObservableObject, IDispos
             AddRealtimeDiagnostic($"realtime producer shutdown warning: {ex.Message}");
         }
 
+        void Release(Action close)
+        {
+            try { close(); }
+            catch (Exception ex)
+            {
+                failures.Add(ex);
+                AddRealtimeDiagnostic($"resource shutdown warning: {ex.Message}");
+            }
+        }
+
+        Release(realtimeSessions.Dispose);
+        Release(() => { realtimeRawPersistenceService.Dispose(); });
+        Release(ddsRuns.Dispose);
+        HardwareWorkspace.BoundPairings.CollectionChanged -= OnPseudo3dBoundPairingsChanged;
         try
         {
-            realtimeRawPersistenceService.Dispose();
-            ddsRuns.Dispose();
-            realtimePreviewPump.Dispose();
-            roiInteractions.Dispose();
-            HardwareWorkspace.BoundPairings.CollectionChanged -= OnPseudo3dBoundPairingsChanged;
-            DisposePseudo3dWorkspaces();
-            replayController.Dispose();
-            realtimeBackend.Dispose();
-            NeuralBackend.Dispose();
+            // The final volume can still be publishing to derived persistence.
+            await DisposePseudo3dWorkspacesAsync().ConfigureAwait(false);
         }
         catch (Exception ex)
         {
             failures.Add(ex);
-            AddRealtimeDiagnostic($"resource shutdown warning: {ex.Message}");
+            AddRealtimeDiagnostic($"pseudo3d shutdown warning: {ex.Message}");
         }
+        Release(realtimePreviewPump.Dispose);
+        Release(roiInteractions.Dispose);
+        Release(replayController.Dispose);
+        Release(realtimeBackend.Dispose);
+        Release(NeuralBackend.Dispose);
 
         // No producer can enqueue after this point. Complete both persistence
         // queues before releasing their catalog WAL session, including on failure.

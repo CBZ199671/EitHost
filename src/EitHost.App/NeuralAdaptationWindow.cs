@@ -14,6 +14,9 @@ internal sealed class NeuralAdaptationWindow : Window
     private readonly string identity;
     private readonly Func<bool> isActive;
     private readonly Func<bool> isDeviceActive;
+    private readonly Func<bool>? isCurrentDevice;
+    internal string DeviceIdentity => identity;
+    internal bool IsBusy => job is not null || backend.Calibration.IsCapturing;
     private readonly ComboBox architecture = new();
     private readonly ComboBox geometry = new();
     private readonly ComboBox component = new();
@@ -55,10 +58,11 @@ internal sealed class NeuralAdaptationWindow : Window
     private readonly WindowLanguageController language;
 
     internal NeuralAdaptationWindow(NeuralBackendService backend, string identity, string title,
-        Func<bool> isActive, string selectedArchitecture, Func<bool>? isDeviceActive = null)
+        Func<bool> isActive, string selectedArchitecture, Func<bool>? isDeviceActive = null, Func<bool>? isCurrentDevice = null)
     {
         this.backend = backend; this.identity = identity; this.isActive = isActive;
         this.isDeviceActive = isDeviceActive ?? isActive;
+        this.isCurrentDevice = isCurrentDevice;
         Title = "神经网络与设备适配 · " + title;
         Width = 1040; Height = 860; MinWidth = 900; MinHeight = 700; FontSize = 14;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -276,12 +280,15 @@ internal sealed class NeuralAdaptationWindow : Window
         try
         {
             if (isActive()) throw new InvalidOperationException("请停止采集后再修改模型设置。");
+            EnsureCurrentDevice();
             var profile = ReadProfile();
             if (restorePretrained) profile = profile with { Checkpoint = "" };
             var runtime = new NeuralRuntimeSettings(distro.Text.Trim(), repository.Text.Trim());
             status.Text = "正在加载模型并检查复数推理接口…";
             using var inspector = new NeuralWorkerClient(runtime);
             var result = await inspector.CallAsync(new { action = "inspect", profile }, cancellation.Token);
+            cancellation.Token.ThrowIfCancellationRequested();
+            EnsureCurrentDevice();
             if (isActive()) throw new InvalidOperationException("检查期间已启动采集，设置未应用；请停止采集后重试。");
             backend.SaveProfile(runtime, profile);
             if (restorePretrained)
@@ -290,10 +297,17 @@ internal sealed class NeuralAdaptationWindow : Window
                 status.Text = "已恢复并启用作者预训练权重；已有适配权重和报告保留。\n权重：" + result.GetProperty("checkpoint").GetString();
             }
             else status.Text = $"已保存当前设备设置；{result.GetProperty("parameters").GetInt32():N0} 参数。\n权重：{result.GetProperty("checkpoint").GetString()}";
+            status.Text += $"\nWSL · {runtime.Distro} · {runtime.Repository}";
         }
         catch (OperationCanceledException) { status.Text = "已取消，当前模型设置保持不变。"; }
         catch (Exception ex) { status.Text = ex.Message; }
         finally { job = null; Tick(); }
+    }
+
+    private void EnsureCurrentDevice()
+    {
+        if (isCurrentDevice?.Invoke() == false)
+            throw new InvalidOperationException("设备或成像模式已切换，请重新打开权重设置。");
     }
 
     private async Task AdaptAsync()

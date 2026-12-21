@@ -41,6 +41,22 @@ public sealed class Usb2070Service
         return devices;
     }
 
+    public async Task<Usb2070Session> OpenForAcquisitionAsync(Usb2070Device device, CancellationToken cancellationToken,
+        Action<string>? diagnostic = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try { return Open(device); }
+        catch (Usb2070NativeException error) when (error.Error.Operation == "Link" && !cancellationToken.IsCancellationRequested)
+        {
+            // Link returned no handle. Never retry an acquisition, change the binding,
+            // or scan other active cards to recover a transient open failure.
+            diagnostic?.Invoke($"{error.Message}正在重试同一张采集卡。");
+            await Task.Delay(150, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Open(device);
+        }
+    }
+
     public Usb2070Session Open(Usb2070Device device)
     {
         ArgumentNullException.ThrowIfNull(device);

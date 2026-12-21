@@ -46,6 +46,15 @@ public sealed record Pseudo3dAcquisitionStamp(
     bool Qualified)
 {
     public bool TrustedZeroDifference { get; init; }
+
+    // Older archives retained only the applied zero input, not the reason.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PendingBoundaryChange { get; init; }
+
+    // A real measurement is available even though a significant change
+    // relative to the reference has not been confirmed.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool UnconfirmedMeasuredChange { get; init; }
 }
 
 public sealed record Pseudo3dSlotCapture(

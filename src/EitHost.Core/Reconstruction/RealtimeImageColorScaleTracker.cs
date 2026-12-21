@@ -6,7 +6,8 @@ public sealed record RealtimeImageColorScaleOptions(
     double ContractionRate = 0.02,
     double CenterTrackingRate = 0.02,
     double RelativeRangeFloor = 1.0e-6,
-    double AbsoluteRangeFloor = 1.0e-9);
+    double AbsoluteRangeFloor = 1.0e-9,
+    bool ExpandImmediately = false);
 
 public sealed record RealtimeImageColorScaleSnapshot(
     double Center,
@@ -51,7 +52,7 @@ public sealed class RealtimeImageColorScaleTracker
         {
             center += options.CenterTrackingRate * (candidateCenter - center);
             range = candidateRange > range
-                ? Math.Min(candidateRange, range * options.MaximumExpansionFactor)
+                ? options.ExpandImmediately ? candidateRange : Math.Min(candidateRange, range * options.MaximumExpansionFactor)
                 : range + (options.ContractionRate * (candidateRange - range));
             range = Math.Max(floor, range);
         }

@@ -67,11 +67,13 @@ internal sealed class RealtimeReferenceLifecycleController
 
     internal static double? TryEstimateCommonScale(
         RealtimeRunState state,
-        IReadOnlyList<double> target)
+        IReadOnlyList<double> target,
+        IReadOnlyList<double>? weights = null)
     {
         return state.ReferenceUsesCommonScaleNormalization &&
             state.ReferenceVoltage208 is { Length: RealtimeReconstructionRequest.BoundaryVoltageCount } reference &&
-            EcdCwrCommonScaleNormalizer.TryEstimateRobustPositiveScale(reference, target, out var scale)
+            EcdCwrCommonScaleNormalizer.TryEstimateRobustPositiveScale(reference, target, out var scale,
+                weights, state.BoundaryNoiseModel?.PrecisionWeight208)
                 ? scale
                 : null;
     }
@@ -134,46 +136,22 @@ internal sealed class RealtimeReferenceLifecycleController
         callbacks.NotifyUi(config.SetLabel, RealtimeReferenceUiChange.CalibrationState);
     }
 
-    internal void ResetIncompatibleStartupReference(
+    internal EcdCwrStartupDegradedReference? ResolveStartupReferenceForFrame(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
         ElectrodeContactDiagnosticResult? contactResult)
     {
-        var current = state.StartupDegradedReference;
-        if (current is null || contactResult is null ||
-            state.StartupDegradedReferenceAccumulator.IsCompatible(contactResult))
+        var current = ContactImagingPolicy.StartupForFrame(state.StartupDegradedReference, contactResult);
+        if (current is not null &&
+            !state.StartupDegradedReferenceFaultElectrodes.SequenceEqual(current.FaultElectrodes))
         {
-            return;
+            state.StartupDegradedReferenceFaultElectrodes = current.FaultElectrodes;
+            var message = $"沿用参考 e{state.ReferenceEpoch}，当前屏蔽电极 [{string.Join(',', current.FaultElectrodes)}]，" +
+                $"保留 {current.MeasurementWeight208.Count(w => w > 0)}/208 路测量。";
+            callbacks.PublishReferenceSummary(config.SetLabel, message);
+            callbacks.Diagnostic($"{config.SetLabel} {message}");
         }
-
-        var previousFaults = string.Join(',', current.FaultElectrodes);
-        state.BeginReferenceTransition();
-        state.ReferenceVoltage208 = null;
-        state.ReferenceUsesCommonScaleNormalization = false;
-        state.LatestCommonScaleNormalizationFactor = null;
-        state.ReferenceReal208 = null;
-        state.ReferenceImaginary208 = null;
-        state.ReferenceDemodulation = null;
-        state.BaselineIntegrityNoiseModel = null;
-        state.LastBaselineClassification = null;
-        state.PendingReferenceLockKind = "fault_recovery";
-        state.StartupDegradedReference = null;
-        state.BoundaryNoiseModel = null;
-        state.BoundaryChangeGate = null;
-        state.BoundaryNoChangeActive = false;
-        state.ImageRasterCache.ResetColorScale();
-        state.StartupDegradedReferenceAccumulator.Reset();
-        ResetStartupProgress(state);
-        state.ReferenceBlockNumber = 0;
-        state.ReferenceStartSampleIndex = -1;
-        ResetRealtimeTemporalWindow(state);
-        callbacks.PublishReferenceInvalidated(config.SetLabel, false);
-        callbacks.PublishReferenceSummary(
-            config.SetLabel,
-            $"降级参考已自动作废：故障集合 [{previousFaults}] 已变化，正在按当前健康通道重建。");
-        callbacks.Diagnostic(
-            $"{config.SetLabel} startup degraded reference reset previous-faults={previousFaults} reason=fault-set-changed");
-        callbacks.ClearCachedLowConfidenceImage(config.SetLabel);
+        return current;
     }
 
     internal EcdCwrStartupDegradedReference? TryLockStartupDegradedReference(
@@ -269,7 +247,13 @@ internal sealed class RealtimeReferenceLifecycleController
             config.DifferenceOrientation,
             config.UseFrequencyDivisionLockIn,
             config.InterferenceFrequencyHz).Fingerprint;
-        var blockCapturedAt = DateTimeOffset.Now;
+        // TDM timing comes from capture, not the time the consumer got past
+        // demodulation, storage and UI work. Invert the device's midpoint formula.
+        var blockCapturedAt = block.TimeDivision is { } stamp && block.PeakLocations.Count > 0
+            ? stamp.SampleMidpoint + TimeSpan.FromSeconds(
+                (block.EndSampleIndex - block.StartSampleIndex - block.PeakLocations[0]) /
+                (2.0 * config.AcquisitionSettings.SampleRateHz))
+            : DateTimeOffset.Now;
         var persistedCandidates = new List<ImagingReferenceCandidateRecord>();
         foreach (var frame in block.Frames)
         {
@@ -311,6 +295,7 @@ internal sealed class RealtimeReferenceLifecycleController
             {
                 state.ReferenceCandidateHistory.Add(candidate);
                 state.ReferenceCandidateFrameBySourceId[sourceId] = frame;
+                state.ReferenceCandidateContinuityBreakPending = false;
                 var memoryIds = state.ReferenceCandidateHistory.MemoryCandidates
                     .Select(item => item.SourceId)
                     .ToHashSet(StringComparer.Ordinal);
@@ -342,7 +327,6 @@ internal sealed class RealtimeReferenceLifecycleController
                     candidate.Observation.FullImaginary256));
             }
 
-            state.ReferenceCandidateContinuityBreakPending = false;
         }
 
         if (state.ReferenceCandidateNextSequence == sequenceBefore)
@@ -366,7 +350,8 @@ internal sealed class RealtimeReferenceLifecycleController
         lock (state.ReferenceCandidateGate)
         {
             memoryCount = state.ReferenceCandidateHistory.MemoryCount;
-            continuousCount = state.ReferenceCandidateHistory.LatestContiguousCount;
+            continuousCount = state.ReferenceCandidateContinuityBreakPending
+                ? 0 : state.ReferenceCandidateHistory.LatestContiguousCount;
         }
 
         Volatile.Write(ref state.ReferenceCandidateStrictGreenCount, memoryCount);
@@ -415,7 +400,8 @@ internal sealed class RealtimeReferenceLifecycleController
             PhysicalAdcLsbVolts: Usb2070VoltageScale.GetLsbVolts(
                 config.AcquisitionSettings.Range),
             DetrendNoiseModel: true,
-            UseShortTermNoiseModel: true);
+            UseShortTermNoiseModel: true,
+            TimeDivisionPhysics: config.UsesTimeDivisionPhysics);
     }
 
     internal bool CommitPreparedSwitch(
@@ -432,7 +418,7 @@ internal sealed class RealtimeReferenceLifecycleController
         {
             lock (state.ReplacementReferenceGate)
             {
-                if (!state.ReplacementReferenceCollecting
+                if (state.IsStopRequested || !state.ReplacementReferenceCollecting
                     || Volatile.Read(ref state.ReplacementSwitchRequested) == 0
                     || state.ReplacementPreparedReference is not { } prepared)
                 {
@@ -465,9 +451,7 @@ internal sealed class RealtimeReferenceLifecycleController
                 state.ReferenceResetRequested = false;
                 state.BaselineIntegrityNoiseModel = replacement.NoiseModel;
                 state.BoundaryNoiseModel = replacement.NoiseModel;
-                state.BoundaryChangeGate = replacement.NoiseModel is null
-                    ? null
-                    : new EcdCwrBoundaryChangeGate(replacement.NoiseModel);
+                state.BoundaryChangeGate = replacement.CreateChangeGate();
                 state.BoundaryNoChangeActive = false;
                 state.ReferenceCandidateFrames.Clear();
                 state.ReferenceCandidateFrames.AddRange(replacementFrames);
@@ -514,7 +498,8 @@ internal sealed class RealtimeReferenceLifecycleController
             roiReadiness: $"ROI 就绪：待新 epoch e{state.ReferenceEpoch} 首帧；历史曲线保留且断线分段");
         callbacks.PublishReferenceNeutralImage(config.SetLabel, state);
         callbacks.Diagnostic(
-            $"{config.SetLabel} atomic reference switch oldEpoch={oldEpoch} newEpoch={state.ReferenceEpoch} block={block.BlockNumber} kind={lockKind} frames={replacement.FrameCount}");
+            $"{config.SetLabel} atomic reference switch oldEpoch={oldEpoch} newEpoch={state.ReferenceEpoch} block={block.BlockNumber} kind={lockKind} frames={replacement.FrameCount} " +
+            $"center={(replacement.UsesWindowEnd ? "window-end" : "robust-mean")} effective={replacementWindow?.EffectiveReferenceAt:O} group={state.ActiveReferenceActionGroupId}");
         callbacks.QueueLog(
             $"{DateTime.Now:HH:mm:ss} {config.SetLabel} 参考原子切换 e{oldEpoch}→e{state.ReferenceEpoch} block {block.BlockNumber}; ROI epoch boundary");
         callbacks.ReferenceSwitchCommitted(new RealtimeReferenceSwitchUiUpdate(
@@ -673,7 +658,7 @@ internal sealed class RealtimeReferenceLifecycleController
                         ? "user_selected"
                         : null);
             state.ActiveReferenceWindow = action == EcdCwrReferenceLockAction.LockUserSelected
-                ? state.PendingSelectedReferenceWindow
+                ? state.PendingSelectedReferenceWindow?.WithReferenceTime(robustReference)
                 : null;
             state.PendingSelectedReferenceWindow = null;
             state.PendingSelectedReferenceObservations = null;
@@ -684,9 +669,7 @@ internal sealed class RealtimeReferenceLifecycleController
             state.BoundaryNoiseModel = state.ReferenceIsProvisional
                 ? null
                 : robustReference.NoiseModel;
-            state.BoundaryChangeGate = state.ReferenceIsProvisional || robustReference.NoiseModel is null
-                ? null
-                : new EcdCwrBoundaryChangeGate(robustReference.NoiseModel);
+            state.BoundaryChangeGate = state.ReferenceIsProvisional ? null : robustReference.CreateChangeGate();
             state.BoundaryNoChangeActive = false;
             state.ImageRasterCache.ResetColorScale();
             state.StartupDegradedReferenceAccumulator.Reset();

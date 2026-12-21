@@ -79,7 +79,7 @@ internal static class RealtimeFrameDiagnosticFactory
             CommonScaleNormalizationPolicy: state.ReferenceUsesCommonScaleNormalization
                 ? EcdCwrCommonScaleNormalizer.PolicyVersion
                 : EcdCwrReferenceScalePolicy.PreservePhysicalScale,
-            CommonScaleNormalizationFactor: commonScaleEstimator(persistedMeanAmplitude208),
+            CommonScaleNormalizationFactor: commonScaleEstimator(degradedSelection?.TargetVoltage208 ?? persistedMeanAmplitude208),
             ReferenceEpoch: state.ReferenceEpoch > 0 ? state.ReferenceEpoch : null,
             BaselineCommonScale: baselineIntegrity?.CommonScale,
             BaselineShapeResidualRelative: baselineIntegrity?.ShapeResidualRelative,

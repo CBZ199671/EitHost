@@ -36,9 +36,14 @@ public sealed class NeuralWorkerClient(NeuralRuntimeSettings settings) : IDispos
                         try { await errorDrain.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false); }
                         catch (TimeoutException) { }
                     }
-                    throw new IOException("神经网络后端已退出。" + ReadErrors());
+                    throw new IOException(DescribeExit(settings, ReadErrors()));
                 }
-                if (!line.StartsWith("{\"eithost_neural\":", StringComparison.Ordinal)) continue;
+                if (!line.StartsWith("{\"eithost_neural\":", StringComparison.Ordinal))
+                {
+                    // WSL can write startup failures (including missing distributions) to stdout.
+                    AppendDiagnostic(line);
+                    continue;
+                }
                 using var document = JsonDocument.Parse(line);
                 var result = document.RootElement;
                 if (result.TryGetProperty("progress", out var update))
@@ -69,6 +74,8 @@ public sealed class NeuralWorkerClient(NeuralRuntimeSettings settings) : IDispos
         ObjectDisposedException.ThrowIf(disposed, this);
         if (process is { HasExited: false }) return process;
         StopWorker();
+        if (string.IsNullOrWhiteSpace(settings.Distro))
+            throw new InvalidOperationException("请在后端连接设置中填写已安装的 WSL 发行版。");
         if (string.IsNullOrWhiteSpace(settings.Repository) || !settings.Repository.StartsWith('/'))
             throw new InvalidOperationException("请设置神经网络项目的 WSL 绝对路径。");
         var start = new ProcessStartInfo("wsl.exe")
@@ -78,8 +85,11 @@ public sealed class NeuralWorkerClient(NeuralRuntimeSettings settings) : IDispos
             StandardInputEncoding = new UTF8Encoding(false), StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8
         };
+        start.Environment["WSL_UTF8"] = "1";
         foreach (var argument in new[] { "-d", settings.Distro, "-e", "bash", "-lc",
-            "cd " + ShellQuote(settings.Repository) + " && exec bash ./run.sh python -u -m wccn_eit.eithost_worker" })
+            "cd -- " + ShellQuote(settings.Repository) + " || { echo EITHOST_NEURAL_NO_DIRECTORY >&2; exit 1; }; " +
+            "test -r ./run.sh || { echo EITHOST_NEURAL_NO_LAUNCHER >&2; exit 1; }; " +
+            "exec bash ./run.sh python -u -m wccn_eit.eithost_worker" })
             start.ArgumentList.Add(argument);
         process = Process.Start(start) ?? throw new IOException("无法启动神经网络后端。");
         lock (errors) errors.Clear();
@@ -89,11 +99,7 @@ public sealed class NeuralWorkerClient(NeuralRuntimeSettings settings) : IDispos
             try
             {
                 while (await reader.ReadLineAsync().ConfigureAwait(false) is { } line)
-                    lock (errors)
-                    {
-                        errors.AppendLine(line);
-                        if (errors.Length > 16000) errors.Remove(0, errors.Length - 16000);
-                    }
+                    AppendDiagnostic(line);
             }
             catch (IOException) { }
             catch (ObjectDisposedException) { }
@@ -102,6 +108,34 @@ public sealed class NeuralWorkerClient(NeuralRuntimeSettings settings) : IDispos
     }
 
     private static string ShellQuote(string value) => "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
+    private void AppendDiagnostic(string line)
+    {
+        lock (errors)
+        {
+            errors.AppendLine(line);
+            if (errors.Length > 16000) errors.Remove(0, errors.Length - 16000);
+        }
+    }
+
+    internal static string DescribeExit(NeuralRuntimeSettings settings, string detail)
+    {
+        detail = detail.Replace("\0", "").Trim();
+        var reason = detail switch
+        {
+            _ when detail.Contains("WSL_E_DISTRO_NOT_FOUND", StringComparison.OrdinalIgnoreCase)
+                => "找不到指定的 WSL 发行版，请在后端连接设置中填写本机已安装的发行版。",
+            _ when detail.Contains("EITHOST_NEURAL_NO_DIRECTORY")
+                => "无法进入神经网络项目目录，请检查后端连接设置中的路径。",
+            _ when detail.Contains("EITHOST_NEURAL_NO_LAUNCHER")
+                => "神经网络项目缺少可读的 run.sh，请检查安装目录和文件权限。",
+            _ when detail.Contains("complex64-cuda") || detail.Contains("CUDA")
+                => "神经网络 CUDA 环境不可用，请检查 PyEIDORS 的 complex64-cuda 运行环境和显卡。",
+            _ => "神经网络后端已退出，请检查后端连接设置和运行环境。"
+        };
+        detail = detail.Replace("EITHOST_NEURAL_NO_DIRECTORY", "").Replace("EITHOST_NEURAL_NO_LAUNCHER", "").Trim();
+        return $"{reason}\nWSL · {settings.Distro} · {settings.Repository}\n{detail}".TrimEnd();
+    }
+
     private string ReadErrors() { lock (errors) return errors.ToString(); }
 
     private void StopWorker()

@@ -10,7 +10,7 @@ using EitHost.Core.Storage.Hdf5;
 
 namespace EitHost.App.ViewModels.Workspaces;
 
-public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
+public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable, IAsyncDisposable
 {
     private readonly DataRootLayout layout;
     private readonly ExperimentCatalog catalog;
@@ -44,7 +44,7 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
         this.catalog = catalog;
         this.postToUi = postToUi;
         PlayCommand = new RelayCommand(TogglePlayback, () => FrameCount > 0);
-        ReloadCommand = new RelayCommand(() => PendingLoad = LoadAsync(selectedItem), () => selectedItem?.Run is not null);
+        ReloadCommand = new RelayCommand(() => SelectExperiment(selectedItem), () => selectedItem?.IsCanonicalTerminal == true);
         PreviousCommand = new RelayCommand(() => { Stop(); FrameIndex--; }, () => FrameIndex > 0);
         NextCommand = new RelayCommand(() => { Stop(); FrameIndex++; }, () => FrameIndex < MaxFrameIndex);
         timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(150) };
@@ -88,9 +88,9 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
     public RelayCommand NextCommand { get; }
     public Task PendingLoad { get; private set; } = Task.CompletedTask;
 
-    public void SelectExperiment(ExperimentRunListItem? item) => PendingLoad = LoadAsync(item);
+    public void SelectExperiment(ExperimentRunListItem? item) => PendingLoad = LoadAsync(item, PendingLoad);
 
-    internal async Task LoadAsync(ExperimentRunListItem? item)
+    private async Task LoadAsync(ExperimentRunListItem? item, Task previous)
     {
         selectedItem = item;
         var version = Interlocked.Increment(ref generation);
@@ -99,18 +99,29 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
         worker = null;
         oldWorker?.Cancel();
         source = null;
+        committedIndex = -1;
+        frameIndex = 0;
+        OnPropertyChanged(nameof(FrameIndex));
         IsVisible = item?.IsPseudo3d == true;
-        IsLoading = false;
+        IsLoading = item?.IsCanonicalTerminal == true && IsVisible;
         ClearImages();
+        if (IsVisible && item?.IsCanonicalTerminal != true)
+            Status = "伪三维组尚未结束，请停止两套设备后回放。";
+        else if (IsLoading)
+            Status = "正在加载双设备采集轮次…";
         UpdateCommands();
         if (oldWorker is not null) await oldWorker.DisposeAsync().ConfigureAwait(true);
-        if (version != Volatile.Read(ref generation) || item?.Run is null) return;
+        // A superseded selection may still be draining an old frame or opening the catalog.
+        // Chain the loads so releasing a run waits for that work too.
+        await previous.ConfigureAwait(true);
+        if (version != Volatile.Read(ref generation) || item?.IsCanonicalTerminal != true) return;
         try
         {
             var member = item.Pseudo3dMember ?? await Task.Run(() =>
                 catalog.ListPseudo3dMembers().SingleOrDefault(entry => entry.RunId == item.ExperimentRunId)).ConfigureAwait(true);
             if (version != Volatile.Read(ref generation) || member is null) return;
             IsVisible = true;
+            IsLoading = true;
             Summary = $"伪三维采集组 {member.GroupId:D}";
             Status = "正在加载双设备采集轮次…";
             var loaded = await Task.Run(() => new Pseudo3dExperimentReplaySource(layout, catalog, member.GroupId)).ConfigureAwait(true);
@@ -121,12 +132,13 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
             Summary = $"伪三维采集组 {member.GroupId:D} · 采集轮次 {loaded.Rounds.Count} · 已保存三维 {loaded.ArchivedFrameCount} · " +
                 $"下层 {lower?.SetLabel ?? "缺失"} {loaded.Rounds.Count(round => round.Lower is not null)} 块 / 上层 {upper?.SetLabel ?? "缺失"} {loaded.Rounds.Count(round => round.Upper is not null)} 块";
             worker = new LatestOnlyAsyncWorker<SeekRequest>(RenderAsync);
-            frameIndex = 0;
-            committedIndex = -1;
-            OnPropertyChanged(nameof(FrameIndex));
             UpdateCommands();
             if (FrameCount > 0) QueueFrame();
-            else Status = "该伪三维组尚无可回放采集块。";
+            else
+            {
+                IsLoading = false;
+                Status = "该伪三维组尚无可回放采集块。";
+            }
         }
         catch (Exception ex)
         {
@@ -175,7 +187,9 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
                 ColorScale = frame.Volume is { } savedVolume
                     ? DescribeColorScale(savedVolume.Metadata.ColorScale, savedVolume.Metadata.ScaleStatus)
                     : "本轮无三维色标";
-                Status = $"轮次 {request.Index + 1}/{request.Source.Rounds.Count} · round {frame.Round} · {frame.Status}";
+                var neutral = Pseudo3dVisualizationController.DescribeNeutralInputs(
+                    frame.Volume?.Metadata.Lower.TimeDivision, frame.Volume?.Metadata.Upper.TimeDivision);
+                Status = $"轮次 {request.Index + 1}/{request.Source.Rounds.Count} · round {frame.Round} · {frame.Status}{neutral}";
                 IsLoading = false;
                 committedIndex = request.Index;
                 if (request.Index < request.Source.Rounds.Count - 1)
@@ -195,8 +209,15 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
                 if (!IsCurrent(request)) return;
                 Stop();
                 IsLoading = false;
-                if (committedIndex >= 0) { frameIndex = committedIndex; OnPropertyChanged(nameof(FrameIndex)); }
-                Status = $"读取失败，保留上一完整轮次：{ex.Message}";
+                if (committedIndex >= 0)
+                {
+                    frameIndex = committedIndex;
+                    OnPropertyChanged(nameof(FrameIndex));
+                    UpdateCommands();
+                }
+                Status = committedIndex >= 0
+                    ? $"读取失败，保留上一完整轮次：{ex.Message}"
+                    : $"伪三维回放不可用：{ex.Message}";
             });
         }
         return ValueTask.CompletedTask;
@@ -229,20 +250,32 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
         if (ReadScale(savedLabel) is null) return savedLabel;
         var separator = savedLabel.IndexOf(" · ", StringComparison.Ordinal);
         var numericRange = separator < 0 ? savedLabel : savedLabel[..separator];
-        return $"{numericRange} · {ReconstructionScale.ToDisplayLabel(scaleStatus)} · 会话锁定色标";
+        var mode = savedLabel.EndsWith(Pseudo3dRenderSession.DriftScaleMode, StringComparison.Ordinal)
+            ? Pseudo3dRenderSession.DriftScaleMode
+            : savedLabel.EndsWith(Pseudo3dRenderSession.ScaleMode, StringComparison.Ordinal)
+                ? Pseudo3dRenderSession.ScaleMode : "会话锁定色标";
+        return $"{numericRange} · {ReconstructionScale.ToDisplayLabel(scaleStatus)} · {mode}";
     }
 
     private static Geometry VoltageCurve(double[]? values)
     {
-        if (values is not { Length: > 1 } || values.Any(value => !double.IsFinite(value))) return Geometry.Empty;
-        var low = values.Min();
-        var range = Math.Max(values.Max() - low, 1e-12);
+        if (values is not { Length: > 1 }) return Geometry.Empty;
+        var measured = values.Where(double.IsFinite).ToArray();
+        if (measured.Length < 2) return Geometry.Empty;
+        var low = measured.Min();
+        var range = Math.Max(measured.Max() - low, 1e-12);
         var geometry = new StreamGeometry();
         using (var context = geometry.Open())
         {
             Point At(int i) => new(5 + i * 490.0 / (values.Length - 1), 95 - (values[i] - low) * 90 / range);
-            context.BeginFigure(At(0), false, false);
-            for (var i = 1; i < values.Length; i++) context.LineTo(At(i), true, false);
+            var started = false;
+            for (var i = 0; i < values.Length; i++)
+            {
+                if (!double.IsFinite(values[i])) { started = false; continue; }
+                if (started) context.LineTo(At(i), true, false);
+                else context.BeginFigure(At(i), false, false);
+                started = true;
+            }
         }
         geometry.Freeze();
         return geometry;
@@ -280,16 +313,24 @@ public sealed class Pseudo3dReplayViewModel : ObservableObject, IDisposable
 
     public async Task ReleaseExperimentAsync(Guid runId)
     {
-        if (source?.Members.Any(member => member.RunId == runId) == true || !PendingLoad.IsCompleted)
-            await LoadAsync(null).ConfigureAwait(true);
+        await PendingLoad.ConfigureAwait(true);
+        if (selectedItem?.ExperimentRunId == runId || source?.Members.Any(member => member.RunId == runId) == true)
+        {
+            SelectExperiment(null);
+            await PendingLoad.ConfigureAwait(true);
+        }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = DisposeAsync();
+
+    public async ValueTask DisposeAsync()
     {
         Interlocked.Increment(ref generation);
         Stop();
-        worker?.Cancel();
-        if (worker is { } active) _ = active.DisposeAsync();
+        var active = Interlocked.Exchange(ref worker, null);
+        active?.Cancel();
+        if (active is not null) await active.DisposeAsync().ConfigureAwait(false);
+        await PendingLoad.ConfigureAwait(false);
     }
 
     private sealed record SeekRequest(Pseudo3dExperimentReplaySource Source, int Index, long Generation, long Version);

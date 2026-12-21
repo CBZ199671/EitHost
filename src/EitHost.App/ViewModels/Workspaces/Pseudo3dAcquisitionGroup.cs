@@ -6,6 +6,7 @@ using EitHost.Core.Application.Realtime;
 using EitHost.Core.Demodulation;
 using EitHost.Core.Hardware.Dds;
 using EitHost.Core.Hardware.Usb2070;
+using EitHost.Core.Reconstruction.Neural;
 using EitHost.Core.Storage.Hdf5;
 
 namespace EitHost.App.ViewModels.Workspaces;
@@ -16,12 +17,13 @@ internal sealed class Pseudo3dAcquisitionGroup
 {
     private readonly object gate = new();
     private readonly string[] labels;
-    private readonly Func<RealtimeImagingRunConfig, IUsb2070NativeApi, IPseudo3dTimeDivisionDevice> createDevice;
+    private readonly Func<RealtimeImagingRunConfig, IUsb2070NativeApi, IPseudo3dTimeDivisionDevice>? createDevice;
     private readonly CancellationTokenSource cancellation = new();
     private readonly Dictionary<string, Member> members = new(StringComparer.OrdinalIgnoreCase);
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? run;
     private Exception? processingFailure;
+    private Exception? reportedFailure;
     private int exitedMembers;
 
     internal Pseudo3dAcquisitionGroup(string lower, string upper,
@@ -30,11 +32,13 @@ internal sealed class Pseudo3dAcquisitionGroup
         if (string.IsNullOrWhiteSpace(lower) || string.IsNullOrWhiteSpace(upper) ||
             string.Equals(lower, upper, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("伪三维需要不同的上下层设备。");
         labels = [lower, upper];
-        this.createDevice = createDevice ?? ((config, native) =>
-            new Pseudo3dTimeDivisionDevice(native, config.UsbDevice, config.SetLabel, config.DdsPortName));
+        this.createDevice = createDevice;
     }
 
     internal Guid SessionId { get; } = Guid.NewGuid();
+    internal NeuralPseudo3dPair? NeuralPair { get; init; }
+    internal NeuralDeviceProfile? GetNeuralProfile(string label) => NeuralPair?.ForSlot(GetSlot(label));
+    internal bool HasReported(Exception failure) => ReferenceEquals(Volatile.Read(ref reportedFailure), failure);
     internal int GetSlot(string label) => Array.FindIndex(labels, item => string.Equals(item, label, StringComparison.OrdinalIgnoreCase)) is var slot && slot >= 0
         ? slot : throw new ArgumentException("设备不是当前伪三维组成员。", nameof(label));
     internal bool Contains(string label) => labels.Contains(label, StringComparer.OrdinalIgnoreCase);
@@ -42,6 +46,7 @@ internal sealed class Pseudo3dAcquisitionGroup
     {
         try { cancellation.Cancel(); }
         catch (ObjectDisposedException) { }
+        finally { ready.TrySetCanceled(); }
     }
 
     internal static DeviceRunParameterProfile ApplyProfile(DeviceRunParameterProfile parameters) => parameters with
@@ -73,9 +78,11 @@ internal sealed class Pseudo3dAcquisitionGroup
             {
                 if (!Contains(config.SetLabel) || !members.TryAdd(config.SetLabel, member))
                     throw new InvalidOperationException("分时组成员重复或不匹配。");
-                if (members.Count == 2) ready.TrySetResult();
+                if (members.Count == 2 && !cancellation.IsCancellationRequested) ready.TrySetResult();
             }
-            await ready.Task.WaitAsync(cancellation.Token).ConfigureAwait(false);
+            // Cancellation can unblock an incomplete pair, but once ready both members
+            // must join the same task before either finalizes its files and run status.
+            await ready.Task.ConfigureAwait(false);
             Task shared;
             lock (gate) shared = run ??= Task.Run(() => RunCoreAsync(nativeApi, callbacks));
             await shared.ConfigureAwait(false);
@@ -85,8 +92,12 @@ internal sealed class Pseudo3dAcquisitionGroup
         {
             failure = exception;
             Cancel();
-            callbacks.PublishStatus($"双设备分时组已停止：{exception.Message}");
-            callbacks.Diagnostic($"{config.SetLabel} time-division group failure: {exception}");
+            // Both members await the same task. One group fault should raise one alert.
+            if (!ReferenceEquals(Interlocked.CompareExchange(ref reportedFailure, exception, null), exception))
+            {
+                callbacks.PublishStatus($"双设备分时组已停止，采集失败：{exception.Message}");
+                callbacks.Diagnostic($"time-division group failure session={SessionId:D}: {exception}");
+            }
         }
         finally
         {
@@ -101,7 +112,9 @@ internal sealed class Pseudo3dAcquisitionGroup
                 catch (TimeoutException) { callbacks.Diagnostic($"{config.SetLabel} backend still stopping after hardware shutdown"); }
                 catch (Exception exception) { failure ??= exception; }
             }
-            await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
+            var awaitingGeometry = state.FlushRemainingNeutral is not null;
+            if (!awaitingGeometry)
+                await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
             if (config.PersistRawAcquisitionHdf5)
             {
                 try
@@ -120,6 +133,8 @@ internal sealed class Pseudo3dAcquisitionGroup
                 failure ??= exception;
                 callbacks.Diagnostic($"{config.SetLabel} derived persistence queue failed: {exception}");
             }
+            if (awaitingGeometry)
+                await state.CompleteVisualizationAsync(callbacks.Diagnostic).ConfigureAwait(false);
             try
             {
                 callbacks.CompleteExperimentRun(config, state, failure);
@@ -158,7 +173,14 @@ internal sealed class Pseudo3dAcquisitionGroup
         });
         try
         {
-            foreach (var member in pair) devices.Add(createDevice(member.Config, nativeApi));
+            token.ThrowIfCancellationRequested();
+            foreach (var member in pair)
+            {
+                var config = member.Config;
+                devices.Add(createDevice?.Invoke(config, nativeApi) ?? new Pseudo3dTimeDivisionDevice(
+                    nativeApi, config.UsbDevice, config.SetLabel, config.DdsPortName, diagnostic: callbacks.Diagnostic,
+                    publishStatus: callbacks.PublishStatus));
+            }
             var coordinator = new Pseudo3dTimeDivisionCoordinator(SessionId, devices);
             await coordinator.RunSlotsAsync(capture => captured.EnqueueAsync(capture).AsTask(), token, message =>
             {

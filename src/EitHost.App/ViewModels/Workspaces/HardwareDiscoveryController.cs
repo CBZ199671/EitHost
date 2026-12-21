@@ -26,6 +26,7 @@ internal sealed class HardwareDiscoveryController
     private readonly Func<bool> isCatalogReady;
     private readonly HardwareDiscoveryCallbacks callbacks;
     private readonly ManualPairingSession pairingSession = new();
+    private readonly SemaphoreSlim discoveryGate = new(1, 1);
 
     internal HardwareDiscoveryController(
         HardwareWorkspaceViewModel workspace,
@@ -56,14 +57,15 @@ internal sealed class HardwareDiscoveryController
 
     internal async Task InitializeBaselineAsync()
     {
+        await discoveryGate.WaitAsync().ConfigureAwait(true);
         try
         {
+            var snapshot = await insertionMonitor.InitializeAsync().ConfigureAwait(true);
             workspace.PendingUsb2070Candidates.Clear();
             workspace.PendingDdsCandidates.Clear();
             workspace.SelectedUsb2070Candidate = null;
             workspace.SelectedDdsCandidate = null;
 
-            var snapshot = await insertionMonitor.InitializeAsync().ConfigureAwait(true);
             callbacks.PublishStatus(
                 $"基线已记录：USB2070 {snapshot.Usb2070Devices.Count} 个，串口 {snapshot.SerialDevices.Count} 个。");
         }
@@ -71,10 +73,12 @@ internal sealed class HardwareDiscoveryController
         {
             callbacks.PublishStatus($"记录基线失败：{ex.Message}");
         }
+        finally { discoveryGate.Release(); }
     }
 
     internal async Task DetectNewDevicesAsync()
     {
+        await discoveryGate.WaitAsync().ConfigureAwait(true);
         try
         {
             var change = await insertionMonitor.DetectChangesAsync().ConfigureAwait(true);
@@ -90,6 +94,7 @@ internal sealed class HardwareDiscoveryController
         {
             callbacks.PublishStatus($"扫描新增设备失败：{ex.Message}");
         }
+        finally { discoveryGate.Release(); }
     }
 
     internal async Task ScanUsb2070NumbersAsync()
@@ -132,47 +137,67 @@ internal sealed class HardwareDiscoveryController
         }
     }
 
-    internal async Task BindSelectedDevicesAsync()
+    internal Task BindSelectedDevicesAsync() => BindSelectedDevicesAsync(ReadCapabilitiesAsync);
+
+    private static async Task<DdsFirmwareCapabilities> ReadCapabilitiesAsync(string portName)
     {
-        if (workspace.SelectedUsb2070Candidate is null || workspace.SelectedDdsCandidate is null)
+        using var transport = new DdsSerialPortTransport(portName);
+        var client = new DdsProtocolClient(transport);
+        return await client.GetCapabilitiesAsync().ConfigureAwait(false);
+    }
+
+    internal async Task BindSelectedDevicesAsync(Func<string, Task<DdsFirmwareCapabilities>> readCapabilities)
+    {
+        if (workspace.SelectedUsb2070Candidate is not { } usb || workspace.SelectedDdsCandidate is not { } dds)
         {
             return;
         }
 
+        var label = workspace.PairingLabel;
+        var number = workspace.PairingUsb2070DeviceNumber;
         try
         {
-            var portName = workspace.SelectedDdsCandidate.Candidate.PortName;
+            var portName = dds.Candidate.PortName;
             if (string.IsNullOrWhiteSpace(portName))
             {
                 throw new InvalidOperationException("所选 DDS 设备没有可用串口名。");
             }
 
-            using var transport = new DdsSerialPortTransport(portName);
-            var client = new DdsProtocolClient(transport);
-            var capabilities = await client.GetCapabilitiesAsync().ConfigureAwait(true);
-            var pairing = pairingSession.Bind(
-                workspace.PairingLabel,
-                workspace.PairingUsb2070DeviceNumber,
-                workspace.SelectedUsb2070Candidate.Candidate,
-                workspace.SelectedDdsCandidate.Candidate);
+            if (number is < 0 or > byte.MaxValue)
+                throw new InvalidOperationException("USB2070 设备号应在 0 到 255 之间。");
+            // Reject duplicates before touching the port. A failed probe or catalog write
+            // must leave the operator free to retry with the very same candidates.
+            var pending = new ManualPairingSession();
+            pending.ReplaceAll(pairingSession.Pairings);
+            var pairing = pending.Bind(label, number, usb.Candidate, dds.Candidate);
+            var capabilities = await readCapabilities(portName).ConfigureAwait(true);
+            if (workspace.SelectedUsb2070Candidate != usb || workspace.SelectedDdsCandidate != dds ||
+                workspace.PairingLabel != label || workspace.PairingUsb2070DeviceNumber != number ||
+                !workspace.PendingUsb2070Candidates.Contains(usb) || !workspace.PendingDdsCandidates.Contains(dds) ||
+                !pairingSession.Pairings.SequenceEqual(pending.Pairings.SkipLast(1)))
+            {
+                callbacks.PublishStatus("验证期间设备或绑定设置已变化，请核对后重新绑定。");
+                return;
+            }
 
             if (isCatalogReady())
             {
                 experimentCatalog.UpsertPairing(sessionId, pairing);
             }
 
+            pairingSession.ReplaceAll(pending.Pairings);
             var summaryItem = new PairingSummaryItem(pairing, capabilities);
             workspace.BoundPairings.Add(summaryItem);
             callbacks.InitializeRunProfile(summaryItem);
             workspace.SelectedBoundPairing = summaryItem;
             workspace.SelectedRealtimeDisplayPairing ??= summaryItem;
             callbacks.RaisePairingCommandStates();
-            workspace.PendingUsb2070Candidates.Remove(workspace.SelectedUsb2070Candidate);
-            workspace.PendingDdsCandidates.Remove(workspace.SelectedDdsCandidate);
+            workspace.PendingUsb2070Candidates.Remove(usb);
+            workspace.PendingDdsCandidates.Remove(dds);
             workspace.SelectedUsb2070Candidate = null;
             workspace.SelectedDdsCandidate = null;
             workspace.PairingLabel = pairingSession.SuggestNextLabel();
-            workspace.PairingUsb2070DeviceNumber = workspace.BoundPairings.Count;
+            workspace.PairingUsb2070DeviceNumber = pairingSession.SuggestNextDeviceNumber();
             callbacks.PublishSessionName($"已绑定 {workspace.BoundPairings.Count} 套设备");
             callbacks.RaiseDashboardState();
             callbacks.PublishStatus(
@@ -187,7 +212,7 @@ internal sealed class HardwareDiscoveryController
     internal bool CanBindSelectedDevices()
     {
         return !string.IsNullOrWhiteSpace(workspace.PairingLabel)
-            && workspace.PairingUsb2070DeviceNumber >= 0
+            && workspace.PairingUsb2070DeviceNumber is >= 0 and <= byte.MaxValue
             && workspace.SelectedUsb2070Candidate is not null
             && workspace.SelectedDdsCandidate is not null;
     }
@@ -217,6 +242,10 @@ internal sealed class HardwareDiscoveryController
     {
         foreach (var candidate in candidates)
         {
+            if (string.Equals(workspace.SelectedUsb2070Candidate?.IdentityKey, candidate.IdentityKey, StringComparison.OrdinalIgnoreCase))
+                workspace.SelectedUsb2070Candidate = null;
+            if (string.Equals(workspace.SelectedDdsCandidate?.IdentityKey, candidate.IdentityKey, StringComparison.OrdinalIgnoreCase))
+                workspace.SelectedDdsCandidate = null;
             RemoveCandidate(workspace.PendingUsb2070Candidates, candidate);
             RemoveCandidate(workspace.PendingDdsCandidates, candidate);
         }

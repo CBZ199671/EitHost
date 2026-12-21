@@ -49,7 +49,8 @@ internal partial class BucketPhaseWindow : Window
     }
 
     private BucketBracket? Selected => Cases.SelectedItem as BucketBracket;
-    private PhaseStandard? CurrentStandard => file?.Standards.FirstOrDefault(s => Selected is { } b && s.Settings.Matches(b.Settings));
+    private (PhaseStandard? Standard, bool Ambiguous) CurrentStandard =>
+        file is not null && Selected is { } b ? file.FindStandard(b.Settings) : default;
     private static string Local(string chinese, string english) => UiLanguageContext.Current == UiLanguage.English ? english : chinese;
 
     private void Open_Click(object sender, RoutedEventArgs e)
@@ -151,9 +152,13 @@ internal partial class BucketPhaseWindow : Window
         var b = Selected;
         Save.IsEnabled = b is not null;
         Compare.IsEnabled = b is not null && job is null;
-        var standard = CurrentStandard;
+        var (standard, ambiguous) = CurrentStandard;
         UseStandard.IsEnabled = standard?.Validated == true;
-        if (standard is null && file is not null && b is not null)
+        if (!UseStandard.IsEnabled) UseStandard.IsChecked = false;
+        if (ambiguous)
+            StandardStatus.Text = Local("本组采集设置同时匹配多套标定。请单独载入要使用的标准件。",
+                "Multiple calibrations match this acquisition setup. Load a file containing only the intended standard.");
+        else if (standard is null && file is not null && b is not null)
             StandardStatus.Text = Local("已打开的标准件与本组频率或采集设置不匹配。", "The loaded standard does not match this frequency or acquisition setup.");
         else if (standard is null)
             StandardStatus.Text = Local("可打开与采集设置匹配的纯电阻及 R91 并联电容标定。", "Open matching resistor and R91 capacitor calibration data.");
@@ -196,7 +201,7 @@ internal partial class BucketPhaseWindow : Window
         try
         {
             var (raw, trial) = await vm.SolveBucketAsync(b, BracketReference.IsChecked == true,
-                UseStandard.IsChecked == true ? CurrentStandard : null, degrees, cancellation.Token);
+                UseStandard.IsChecked == true ? CurrentStandard.Standard : null, degrees, cancellation.Token);
             cancellation.Token.ThrowIfCancellationRequested();
             var reRange = SharedRange(raw.Conductivity, trial.Conductivity);
             var imRange = SharedRange(raw.ImaginaryAdmittivity!, trial.ImaginaryAdmittivity!);

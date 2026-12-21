@@ -186,6 +186,43 @@ internal sealed class RealtimeContactDiagnosticController
         return adaptiveResult;
     }
 
+    internal ElectrodeContactDiagnosticResult? ResolveImagingContact(
+        RealtimeImagingRunConfig config, RealtimeRunState state, RealtimeDemodulatedBlock block,
+        ElectrodeContactDiagnosticResult? diagnostic)
+    {
+        if (!config.EnableOutlierCompensation)
+            return diagnostic;
+
+        // Diagnostics may be sampled at 500 ms. Validate every acquired round,
+        // including the ones reusing the last diagnostic, without changing it.
+        var usable = block.IsHighQuality && block.UniformIntegrationStable && block.TimeDivision is not { Qualified: false } &&
+            !state.ReferenceIsProvisional && state.StartupDegradedReference is null &&
+            state.ReferenceVoltage208 is { Length: 208 } &&
+            block.Average.FullRealComponents is not null && block.Average.FullImaginaryComponents is not null;
+        var precision = state.BoundaryNoiseModel?.PrecisionWeight208;
+        var real = usable ? block.MeanFullReal256 : null;
+        var imaginary = usable ? block.MeanFullImaginary256 : null;
+        var imaging = config.UsesTimeDivisionPhysics
+            ? state.ContactContinuity.Resolve(diagnostic, state.ReferenceEpoch, block.TimeDivision,
+                usable && block.RejectedFrameCount == 0 && state.SaturatedDriveMask == 0, real, imaginary, precision)
+            : diagnostic;
+        if (usable && imaging is { SystemLevel: true })
+            imaging = ContactImagingPolicy.Resolve(imaging, true, block.MeanAmplitude208, real, imaginary, precision);
+        var preview = imaging is not null && !ReferenceEquals(imaging, diagnostic);
+        if (preview)
+            callbacks.PublishContactSummary(config.SetLabel, imaging!.Summary);
+        if (preview != state.ContactPreviewActive)
+        {
+            state.ContactPreviewActive = preview;
+            var evidence = diagnostic?.RuntimeEvidence;
+            callbacks.Diagnostic($"{config.SetLabel} contact continuity preview={preview} block={block.BlockNumber} " +
+                $"epoch={state.ReferenceEpoch} contact48_z={evidence?.RawContact48MedianZ:G6} drive_z={evidence?.RawDriveMedianZ:G6}");
+            if (preview)
+                callbacks.QueueLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} {imaging!.Summary}");
+        }
+        return imaging;
+    }
+
     internal ElectrodeContactDiagnosticResult? UpdateDiagnostics(
         RealtimeImagingRunConfig config,
         RealtimeRunState state,
@@ -346,18 +383,14 @@ internal sealed class RealtimeContactDiagnosticController
                     peerFrequencyEvidence.Count));
             if (result.ReferenceInvalidated)
             {
-                state.InvalidateReference("contact_recovery_invalidated_reference");
+                // The monitor's recovery edge is a request to review the reference.
+                // Keep the user's epoch and ROI history until a deliberate switch.
                 state.ExportableContactCalibration = null;
                 state.ExportableSessionCalibration = null;
-                callbacks.PublishReferenceInvalidated(config.SetLabel, true);
-                callbacks.PublishBoundaryFitUnavailable(
-                    config.SetLabel,
-                    "边界电压：参考已失效，已清除旧拟合；等待重锁参考。");
-                var message = $"{config.SetLabel} 参考帧失效：电极状态已从红/深红恢复为绿，请点击“重锁参考”重新采集 v_ref + qc_ref。";
+                var message = $"{config.SetLabel} 接触已恢复，沿用原参考继续成像。请复核基线，必要时重新建立参考。";
                 callbacks.PublishReferenceSummary(config.SetLabel, message);
-                callbacks.PublishReconstructionActivity(config.SetLabel, "重构状态：参考失效 · 已暂停并等待重锁");
-                callbacks.Diagnostic($"{config.SetLabel} reference invalidated by contact recovery");
-                callbacks.QueueLog($"{DateTime.Now:HH:mm:ss} {config.SetLabel} reference invalidated after contact recovery");
+                callbacks.Diagnostic($"{config.SetLabel} contact recovered block={block.BlockNumber} retained epoch={state.ReferenceEpoch}");
+                callbacks.QueueLog($"{DateTime.Now:HH:mm:ss} {message}");
                 callbacks.InvalidateCalibrationState(config.SetLabel);
             }
 

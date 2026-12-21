@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Threading.Channels;
+using EitHost.Core.Storage.Hdf5;
 
 namespace EitHost.Core.Demodulation;
 
@@ -139,9 +140,13 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
 
     public long ProcessedChunkCount => Interlocked.Read(ref processedChunkCount);
 
-    public double TotalProcessingMilliseconds => TimeSpan
-        .FromTicks(Interlocked.Read(ref processingTicks))
-        .TotalMilliseconds;
+    public double TotalProcessingMilliseconds =>
+        Stopwatch.GetElapsedTime(0, Interlocked.Read(ref processingTicks)).TotalMilliseconds;
+
+    public void ThrowIfFaulted()
+    {
+        if (processingTask.IsFaulted) processingTask.GetAwaiter().GetResult();
+    }
 
     public async ValueTask EnqueueAsync(
         ushort[,] rawAdcCounts,
@@ -161,18 +166,19 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
     public bool TryEnqueue(
         ushort[,] rawAdcCounts,
         long startSampleIndex,
-        bool bufferOverflow = false)
+        bool bufferOverflow = false,
+        bool acquisitionRestarted = false)
     {
         ValidateChunk(rawAdcCounts);
         ArgumentOutOfRangeException.ThrowIfNegative(startSampleIndex);
         var rowCount = rawAdcCounts.GetLength(0);
         Interlocked.Exchange(ref nextSubmittedSampleIndex, checked(startSampleIndex + rowCount));
         Interlocked.Add(ref submittedSampleRows, rowCount);
-        var chunk = new RealtimeSampleChunk(rawAdcCounts, startSampleIndex, bufferOverflow);
+        var chunk = new RealtimeSampleChunk(rawAdcCounts, startSampleIndex, bufferOverflow, acquisitionRestarted);
 
         while (!sampleQueue.Writer.TryWrite(chunk))
         {
-            if (!options.DropOldestSamplesWhenFull)
+            if (Volatile.Read(ref completionRequested) != 0 || !options.DropOldestSamplesWhenFull)
             {
                 Interlocked.Add(ref droppedSampleRows, rowCount);
                 return false;
@@ -192,12 +198,6 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
                 }
 
                 continue;
-            }
-
-            if (Volatile.Read(ref completionRequested) != 0)
-            {
-                Interlocked.Add(ref droppedSampleRows, rowCount);
-                return false;
             }
 
             Thread.Yield();
@@ -268,6 +268,8 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
 
     private void ProcessOnDedicatedThread(CancellationToken cancellationToken)
     {
+        Exception? failure = null;
+        var inFlightRows = 0;
         try
         {
             while (sampleQueue.Reader
@@ -280,17 +282,21 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     RecordDequeued(chunk);
+                    inFlightRows = chunk.RowCount;
                     var expectedStart = Interlocked.Read(ref expectedNextSampleIndex);
                     var actualEnd = checked(chunk.StartSampleIndex + chunk.RowCount);
-                    if (chunk.BufferOverflow || chunk.StartSampleIndex != expectedStart)
+                    var discardBoundary = chunk.BufferOverflow || chunk.AcquisitionRestarted;
+                    if (discardBoundary || chunk.StartSampleIndex != expectedStart)
                     {
                         var gapRows = Math.Max(0, chunk.StartSampleIndex - expectedStart);
                         var reason = chunk.BufferOverflow
-                            ? "usb-buffer-overflow"
-                            : chunk.StartSampleIndex > expectedStart
-                                ? "sample-gap"
-                                : "sample-overlap";
-                        demodulator.ResetForDiscontinuity(chunk.BufferOverflow ? actualEnd : chunk.StartSampleIndex);
+                            ? RawAcquisitionDiscontinuityEvent.UsbBufferOverflowReason
+                            : chunk.AcquisitionRestarted
+                                ? RawAcquisitionDiscontinuityEvent.UsbReadRestartReason
+                                : chunk.StartSampleIndex > expectedStart
+                                    ? "sample-gap"
+                                    : "sample-overlap";
+                        demodulator.ResetForDiscontinuity(discardBoundary ? actualEnd : chunk.StartSampleIndex);
                         Interlocked.Increment(ref discontinuityCount);
                         if (chunk.BufferOverflow)
                         {
@@ -305,17 +311,18 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
                                 gapRows,
                                 chunk.BufferOverflow));
                         Interlocked.Exchange(ref expectedNextSampleIndex, actualEnd);
-                        if (chunk.BufferOverflow)
+                        if (discardBoundary)
                         {
+                            inFlightRows = 0;
                             Interlocked.Increment(ref processedChunkCount);
                             continue;
                         }
                     }
 
-                    var stopwatch = Stopwatch.StartNew();
+                    var started = Stopwatch.GetTimestamp();
                     demodulator.AppendSamples(chunk.RawAdcCounts);
                     var newBlocks = demodulator.ProcessAvailableBlocks();
-                    stopwatch.Stop();
+                    var elapsed = Stopwatch.GetTimestamp() - started;
                     Interlocked.Exchange(ref expectedNextSampleIndex, actualEnd);
 
                     if (newBlocks.Count > 0)
@@ -336,14 +343,33 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
                         }
                     }
 
+                    inFlightRows = 0;
                     Interlocked.Increment(ref processedChunkCount);
-                    Interlocked.Add(ref processingTicks, stopwatch.ElapsedTicks);
+                    Interlocked.Add(ref processingTicks, elapsed);
                 }
             }
         }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            failure = ex;
+            Interlocked.Add(ref droppedSampleRows, inFlightRows);
+            throw;
+        }
         finally
         {
-            blockQueue.Writer.TryComplete();
+            // A failed reader can never free another input slot. Release blocked writers,
+            // stop accepting samples and let consumers drain complete blocks before the error.
+            Interlocked.Exchange(ref completionRequested, 1);
+            sampleQueue.Writer.TryComplete(failure);
+            blockQueue.Writer.TryComplete(failure);
+            if (failure is not null)
+            {
+                while (sampleQueue.Reader.TryRead(out var discarded))
+                {
+                    RecordDequeued(discarded);
+                    Interlocked.Add(ref droppedSampleRows, discarded.RowCount);
+                }
+            }
         }
     }
 
@@ -446,7 +472,8 @@ public sealed class RealtimeDemodulationPipeline : IAsyncDisposable
     private sealed record RealtimeSampleChunk(
         ushort[,] RawAdcCounts,
         long StartSampleIndex,
-        bool BufferOverflow)
+        bool BufferOverflow,
+        bool AcquisitionRestarted = false)
     {
         public int RowCount => RawAdcCounts.GetLength(0);
 

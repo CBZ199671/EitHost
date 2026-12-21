@@ -82,7 +82,7 @@ public sealed class WslPyEidorsReconstructionBackend : IOfflineReconstructionSeq
                     File.Delete(outputPath);
                 done = await SendWorkerRequestAsync(
                     requestSession, requestId, "reconstruct",
-                    WslPathMapper.ToWslPath(inputPath), WslPathMapper.ToWslPath(outputPath),
+                    options.WorkerPath(inputPath), options.WorkerPath(outputPath),
                     cancellationToken).ConfigureAwait(false);
             }
             if (!string.Equals(done.Status, "ok", StringComparison.OrdinalIgnoreCase))
@@ -280,7 +280,7 @@ public sealed class WslPyEidorsReconstructionBackend : IOfflineReconstructionSeq
                     File.Delete(outputPath);
                 done = await SendWorkerRequestAsync(
                     requestSession, requestId, "pseudo3d_kriging",
-                    WslPathMapper.ToWslPath(inputPath), WslPathMapper.ToWslPath(outputPath),
+                    options.WorkerPath(inputPath), options.WorkerPath(outputPath),
                     cancellationToken).ConfigureAwait(false);
             }
             if (!string.Equals(done.Status, "ok", StringComparison.OrdinalIgnoreCase))
@@ -409,28 +409,25 @@ public sealed class WslPyEidorsReconstructionBackend : IOfflineReconstructionSeq
                     diagnostics: GetRecentStderrText(terminating));
             }
 
-            var command = BuildWorkerCommand();
-            var startInfo = new ProcessStartInfo
+            var command = options.UsesWindowsRuntime ? $"PyEIDORS Windows {options.BackendProfile}" : BuildWorkerCommand();
+            var startInfo = options.UsesWindowsRuntime
+                ? WindowsPyEidors.StartInfo(options, "serve", offlineBlasThreadLimit)
+                : new ProcessStartInfo
             {
                 FileName = "wsl.exe",
                 UseShellExecute = false,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                CreateNoWindow = true
+                CreateNoWindow = true,
+                ArgumentList = { "-d", options.DistroName, "--", "bash", "-lc", command }
             };
-            startInfo.ArgumentList.Add("-d");
-            startInfo.ArgumentList.Add(options.DistroName);
-            startInfo.ArgumentList.Add("--");
-            startInfo.ArgumentList.Add("bash");
-            startInfo.ArgumentList.Add("-lc");
-            startInfo.ArgumentList.Add(command);
 
             Process started;
             lock (WslWorkerStartGate)
             {
                 started = Hdf5ChildProcess.Start(startInfo)
-                    ?? throw new InvalidOperationException("Failed to start wsl.exe PyEIDORS backend worker.");
+                    ?? throw new InvalidOperationException("Failed to start PyEIDORS backend worker.");
             }
             var session = new WorkerSession(started);
             currentSession = session;
@@ -540,6 +537,18 @@ public sealed class WslPyEidorsReconstructionBackend : IOfflineReconstructionSeq
             var done = await pendingRequest.Task.ConfigureAwait(false);
             stopwatch.Stop();
             return done with { Elapsed = stopwatch.Elapsed };
+        }
+        catch (IOException ex)
+        {
+            // Only the worker pipe is accessed here. Keep exchange-file and HDF5
+            // errors outside this boundary so that they never trigger reconnects.
+            session.Pending.TryRemove(requestId, out _);
+            var failure = session.TerminalFailure as PyEidorsReconstructionException
+                ?? PyEidorsReconstructionException.FromBackend("WorkerTransportError", ex.Message,
+                    diagnostics: ex + Environment.NewLine + GetRecentStderrText(session));
+            StopWorker(session, failure, sendShutdown: false, wait: TimeSpan.FromMilliseconds(250));
+            cancellationToken.ThrowIfCancellationRequested();
+            throw failure;
         }
         catch
         {
@@ -1149,7 +1158,7 @@ public sealed class WslPyEidorsReconstructionBackend : IOfflineReconstructionSeq
             ["backend_profile_requires_canonical_mesh_index"] = options?.BackendRequiresCanonicalMeshIndex == true,
             ["eithost_bound_mesh"] = request.BoundMesh is { } mesh ? new
             {
-                path = WslPathMapper.ToWslPath(mesh.FilePath),
+                path = options?.WorkerPath(mesh.FilePath) ?? WslPathMapper.ToWslPath(mesh.FilePath),
                 logical_mesh_fingerprint = mesh.LogicalFingerprint,
                 ordered_index_fingerprint = mesh.OrderedFingerprint
             } : null,

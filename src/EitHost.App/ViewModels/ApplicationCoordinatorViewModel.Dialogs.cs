@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows;
 using EitHost.App.Localization;
+using EitHost.Core.Reconstruction;
 
 namespace EitHost.App.ViewModels;
 
@@ -19,19 +20,44 @@ public partial class ApplicationCoordinatorViewModel
                    MessageBoxResult.No) == MessageBoxResult.Yes;
     }
 
-    private string? PromptOpenRealtimeBackendDirectory()
+    private string? PromptOpenRealtimeBackendDirectory(bool portable = false)
     {
         var dialog = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = UiLanguageContext.Localize("选择 WSL2 中的 PyEIDORS 安装根目录（推荐 ~/apps/PyEIDORS）")
+            Title = UiLanguageContext.Localize(portable
+                ? "选择可信的 PyEIDORS 1.5 目录（包含 pyeidors.backend.json）"
+                : "选择 PyEIDORS Windows 目录或 WSL2 安装根目录")
         };
-        var initialDirectory = realtimeBackend.InitialDirectory;
+        var initialDirectory = BackendPickerStartDirectory(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            RealtimeBackendRepositoryPath, portable);
+        if (initialDirectory is null)
+            initialDirectory = portable || string.IsNullOrWhiteSpace(RealtimeBackendRepositoryPath)
+                ? Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+                : realtimeBackend.InitialDirectory;
         if (!string.IsNullOrWhiteSpace(initialDirectory))
         {
             dialog.InitialDirectory = initialDirectory;
         }
 
         return dialog.ShowDialog() == true ? dialog.FolderName : null;
+    }
+
+    // Suggest a path only. The user must still confirm it and pass the worker self-test.
+    internal static string? BackendPickerStartDirectory(string localAppData, string? selected, bool portable)
+    {
+        if (!string.IsNullOrWhiteSpace(selected))
+        {
+            if (!portable)
+                return null;
+            if (WindowsPyEidors.HasRuntime(selected))
+                return selected;
+        }
+        if (!Path.IsPathFullyQualified(localAppData))
+            return null;
+        var installed = Path.Combine(localAppData, "Programs", "PyEIDORS-1.5");
+        return WindowsPyEidors.HasRuntime(installed) && File.Exists(Path.Combine(installed, "pyeidors.backend.json"))
+            ? installed : null;
     }
 
     private string? PromptOpenHdf5(string currentPath)
