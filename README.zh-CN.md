@@ -10,7 +10,9 @@ EitHost 是面向电阻抗成像的 Windows 上位机，支持 USB2070 采集卡
 
 1. 从 [EitHost 发布页](https://github.com/CBZ199671/EitHost/releases) 下载 **Windows x64 Setup**，以当前用户安装，从开始菜单启动。也可将完整便携 ZIP 解压到本地可写目录，双击 `EitHost.App.exe`。
 2. 需要物理重构时，另行安装 [PyEIDORS 1.5.0 Windows CPU](https://github.com/CBZ199671/PyEIDORS/releases/tag/v1.5.0)。打开 **帮助 → PyEIDORS 使用指南 → 选择后端目录**，确认 `%LOCALAPPDATA%\Programs\PyEIDORS-1.5` 或选择含 `pyeidors.backend.json` 的可信目录。自检通过后保存选择。
-3. 无硬件时，打开 **PyEIDORS.exe → 开始重构 → 查看结果**。默认第 549 轮示例包含上下两层二维实测输入和五层伪三维参考结果，中间三层来自插值。独立三维 API 示例使用仿真测量。
+3. 无硬件时，打开 **PyEIDORS.exe → 开始重构 → 查看结果**。第 549 轮保留上下两个实测平面，在两者之间计算三个稳定插值层。切换“原始单元”可查看单元值。勾选“复现旧插值”可比对历史五层。独立三维示例使用仿真测量。
+
+二维实时成像与回放使用面积加权的共享节点和单元内连续插值。伪三维使用相同的网格拆分与边界判定。支持的后端会记录插值模式和邻域数，回放按归档中的计算结果显示。
 
 GUI 自带 Windows 10/11 x64 所需的 .NET 运行时。本机 CPU 版无需另装 Python、WSL 或 Docker。可选 `docker-pyeidors-1.5` 需要带镜像的后端包和 Linux 容器模式的 Docker。使用旧 WSL 后端或扩展原生后端时请阅读[兼容性说明](docs/PyEIDORS-Compatibility.zh-CN.md)。神经网络功能另需相应环境和模型。
 

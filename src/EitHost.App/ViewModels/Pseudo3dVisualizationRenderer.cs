@@ -246,7 +246,7 @@ internal static class Pseudo3dVisualizationRenderer
                 var w0 = Edge(p1, p2, point);
                 var w1 = Edge(p2, p0, point);
                 var w2 = Edge(p0, p1, point);
-                if (area > 0 ? w0 >= 0 && w1 >= 0 && w2 >= 0 : w0 <= 0 && w1 <= 0 && w2 <= 0)
+                if (VisualizationRenderer.CoversPixel(area, w0, w1, w2))
                 {
                     var value = (v0 * w0 + v1 * w1 + v2 * w2) / area;
                     pixels[y * edge + x] = VisualizationRenderer.ColorFor(value, scale.Center, scale.Range);

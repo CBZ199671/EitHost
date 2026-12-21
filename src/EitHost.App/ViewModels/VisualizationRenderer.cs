@@ -131,7 +131,7 @@ internal static class VisualizationRenderer
                 var w0 = Edge(p1, p2, point);
                 var w1 = Edge(p2, p0, point);
                 var w2 = Edge(p0, p1, point);
-                if (area > 0 ? w0 >= 0 && w1 >= 0 && w2 >= 0 : w0 <= 0 && w1 <= 0 && w2 <= 0)
+                if (CoversPixel(area, w0, w1, w2))
                 {
                     var pixelIndex = checked(y * width + x);
                     cells[pixelIndex] = cell;
@@ -140,6 +140,17 @@ internal static class VisualizationRenderer
                 }
             }
         }
+    }
+
+    // A shared edge can have tiny negative edge functions on both sides due
+    // to floating point cancellation. Test the same relative tolerance in 2D
+    // and projected layers. Do not dilate by a screen pixel or blur field values.
+    internal static bool CoversPixel(double area, double w0, double w1, double w2)
+    {
+        var tolerance = Math.Abs(area) * 1e-10;
+        return area > 0
+            ? w0 >= -tolerance && w1 >= -tolerance && w2 >= -tolerance
+            : w0 <= tolerance && w1 <= tolerance && w2 <= tolerance;
     }
 
     private static double Edge((double X, double Y) a, (double X, double Y) b, (double X, double Y) c)
@@ -515,6 +526,7 @@ internal static class VisualizationRenderer
         private int[]? node1ByCell;
         private int[]? node2ByCell;
         private double[]? cellAreaWeights;
+        private int[,]? splitQuads;
         private double[]? nodeValueBuffer;
         private double[]? nodeWeightBuffer;
         private int rasterNodeCount;
@@ -796,6 +808,11 @@ internal static class VisualizationRenderer
                 return;
             }
 
+            // Only convert on a mesh change. Each pair of display triangles
+            // shares the original cell parameter; nodal inputs stay untouched.
+            splitQuads = cellConnectivity.GetLength(1) == 4
+                ? LayeredPseudo3dInterpolator.SplitDisplayQuads(cellConnectivity) : null;
+            cellConnectivity = splitQuads ?? cellConnectivity;
             var raster = new int[checked(edge * edge)];
             Array.Fill(raster, -1);
             var barycentricWeight0 = new float[raster.Length];
@@ -900,19 +917,21 @@ internal static class VisualizationRenderer
                 nodeWeightBuffer = new double[rasterNodeCount];
             }
 
-            return ProjectCellValuesToNodes(conductivity, cells, cellAreaWeights, nodeValueBuffer, nodeWeightBuffer!);
+            return ProjectCellValuesToNodes(conductivity, splitQuads ?? cells, cellAreaWeights,
+                nodeValueBuffer, nodeWeightBuffer!, splitQuads is not null);
         }
 
         internal static double[] ProjectCellValuesToNodes(ReadOnlySpan<double> conductivity, int[,] cells,
-            double[] cellAreaWeights, double[] values, double[] weights)
+            double[] cellAreaWeights, double[] values, double[] weights, bool splitQuads = false)
         {
             Array.Clear(values);
             Array.Clear(weights);
 
-            var projectedCellCount = Math.Min(conductivity.Length, cells.GetLength(0));
+            var projectedCellCount = Math.Min(splitQuads ? checked(2 * conductivity.Length) : conductivity.Length,
+                cells.GetLength(0));
             for (var cell = 0; cell < projectedCellCount; cell++)
             {
-                var value = conductivity[cell];
+                var value = conductivity[splitQuads ? cell / 2 : cell];
                 var areaWeight = cellAreaWeights[cell];
                 if (!double.IsFinite(value) || !double.IsFinite(areaWeight) || areaWeight <= 0.0)
                 {

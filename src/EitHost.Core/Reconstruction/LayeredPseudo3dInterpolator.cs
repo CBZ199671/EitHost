@@ -444,26 +444,23 @@ public static class LayeredPseudo3dInterpolator
         }
         if (verticesPerCell == 3)
         {
-            if (!valuesAreNodal && conductivity.Count != cellCount)
-            {
-                throw new InvalidDataException("Pseudo-3D triangular conductivity must be per-node or per-cell.");
-            }
-
             values = conductivity as double[] ?? conductivity.ToArray();
             return cells;
         }
 
-        if (verticesPerCell != 4)
-        {
-            throw new InvalidDataException(
-                $"Pseudo-3D interpolation supports triangular or quadrilateral cells, got {verticesPerCell} vertices.");
-        }
+        var triangles = SplitDisplayQuads(cells);
+        values = valuesAreNodal
+            ? conductivity.ToArray()
+            : conductivity.SelectMany(value => new[] { value, value }).ToArray();
+        return triangles;
+    }
 
-        if (!valuesAreNodal && conductivity.Count != cellCount)
-        {
-            throw new InvalidDataException("Pseudo-3D quadrilateral conductivity must be per-node or per-cell.");
-        }
-
+    /// <summary>Use the same 0–2 diagonal in 2D rasterization and paired-plane requests.</summary>
+    public static int[,] SplitDisplayQuads(int[,] cells)
+    {
+        if (cells.GetLength(1) != 4)
+            throw new InvalidDataException("Expected four ordered vertices per quadrilateral.");
+        var cellCount = cells.GetLength(0);
         var triangles = new int[checked(cellCount * 2), 3];
         for (var cell = 0; cell < cellCount; cell++)
         {
@@ -474,10 +471,6 @@ public static class LayeredPseudo3dInterpolator
             triangles[(cell * 2) + 1, 1] = cells[cell, 2];
             triangles[(cell * 2) + 1, 2] = cells[cell, 3];
         }
-
-        values = valuesAreNodal
-            ? conductivity.ToArray()
-            : conductivity.SelectMany(value => new[] { value, value }).ToArray();
         return triangles;
     }
 

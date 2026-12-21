@@ -10,7 +10,9 @@ EitHost is a Windows desktop application for electrical impedance tomography. It
 
 1. Download the **Windows x64 Setup** from [EitHost Releases](https://github.com/CBZ199671/EitHost/releases). Run it as the current user. The Start menu entry opens the GUI. Alternatively, extract the complete portable ZIP and open `EitHost.App.exe`. Use a writable local folder.
 2. For physical reconstruction, install [PyEIDORS 1.5.0 Windows CPU](https://github.com/CBZ199671/PyEIDORS/releases/tag/v1.5.0) in a separate directory. Open **Help → PyEIDORS guide → Select backend folder**. Confirm `%LOCALAPPDATA%\Programs\PyEIDORS-1.5` or select the trusted folder with `pyeidors.backend.json`. The selection is saved after a successful self-test.
-3. For a quick hardware-free example, start **PyEIDORS.exe → Reconstruct → View result**. Round 549 includes the measurements and reference fields for both 2D planes and the five-layer pseudo-3D display. The three intermediate layers are interpolated. The separate 3D volume demonstration in the API uses simulated data.
+3. For a hardware-free example, open **PyEIDORS.exe → Reconstruct → View result**. Round 549 preserves both measured planes and interpolates three interior planes. Choose **Raw cells** to inspect the numerical field or **Legacy Kriging** to compare the historical five planes. The independent 3D demo uses simulated data.
+
+Live and replay images interpolate area-weighted node values continuously. The 2D and pseudo-3D views share triangulation and edge rules. Where the backend records the interpolation mode and neighborhood size, replay identifies them and preserves the archived field.
 
 The GUI is self-contained for Windows 10/11 x64. Users of the native CPU package need no system Python, WSL or Docker. The optional profile `docker-pyeidors-1.5` uses the image bundle and Docker in Linux containers mode. See the [compatibility table](docs/PyEIDORS-Compatibility.md) before using an older WSL worker or developing another native worker. The optional neural worker uses a separately configured environment and model.
 

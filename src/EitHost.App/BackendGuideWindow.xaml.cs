@@ -40,8 +40,8 @@ public partial class BackendGuideWindow : Window
             "Use Select backend folder below or choose Windows CPU in real-time settings. The Windows selection is saved after self-test. Start Docker for docker-pyeidors-1.5. For an older WSL worker select its Linux installation folder.");
         DemoTitle.Text = T("03   无硬件也能体验成像", "03   Try imaging without hardware");
         DemoText.Text = T(
-            "单独打开 PyEIDORS.exe，保留第 549 轮并开始重构，即可查看上下两层与五层伪三维。开发示例还提供独立三维仿真。更换后端前请先结束采集。",
-            "Open PyEIDORS.exe and reconstruct round 549 for two measured planes and a five-layer display. Developer demos include an independent 3D simulation. Stop acquisition before switching.");
+            "在 PyEIDORS.exe 中重构第 549 轮。默认用稳定三邻域插值，选择“原始单元”可复核数值。仅在比对历史五层时勾选“复现旧插值”。切换后端前请先结束采集。",
+            "Reconstruct round 549 in PyEIDORS.exe. Stable three-site Kriging is the default. Choose Raw cells to inspect values or Legacy Kriging for the historical five layers. Stop acquisition before switching.");
         SelectedTitle.Text = T("当前目录", "Current folder");
         SelectedPath.Text = string.IsNullOrWhiteSpace(root) ? T("尚未选择后端", "No backend selected") : root;
         CloseGuide.Content = T("关闭", "Close");
