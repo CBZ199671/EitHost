@@ -1,7 +1,5 @@
 # EitHost
 
-**[下载 Windows 上位机安装包](https://github.com/CBZ199671/EitHost/releases/download/v2.0.25-pyeidors.1.5.0/EitHost-2.0.25-PyEIDORS-1.5.0-Windows-x64-Setup.exe)** · [配套版全部附件](https://github.com/CBZ199671/EitHost/releases/tag/v2.0.25-pyeidors.1.5.0) · [PyEIDORS CPU 安装包](https://github.com/CBZ199671/PyEIDORS/releases/download/v1.5.0/PyEIDORS-1.5.0-Windows-x64-CPU-Setup.exe)
-
 [English](README.md) · [版本说明](RELEASE.zh-CN.md) · [安装与更新](packaging/public/README.md#简体中文) · [后端兼容性](docs/PyEIDORS-Compatibility.zh-CN.md)
 
 EitHost 是面向电阻抗成像的 Windows 上位机，支持 USB2070 采集卡、DDS 控制器、HDF5 采集记录、SQLite 实验索引、实时成像、归档回放和导出。此次 2.0.25 配套版集成 PyEIDORS 1.5 后端选择功能。可通过 **帮助 → PyEIDORS 使用指南** 确认配套入口。
@@ -50,41 +48,3 @@ $iscc = (Get-Command ISCC.exe).Source
 ## 许可
 
 项目代码见 [LICENSE.txt](LICENSE.txt)。厂商 DLL、内置字体和运行时组件见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。USB2070 驱动需向厂商另行获取。本次程序未签名。
-
-## 实验录像
-
-上位机在双套分时采集期间录制的伪三维电导率成像。三次实验的背景溶液电导率均为
-11.4 µS/cm。
-
-**向水桶中放入亚克力柱与空芯铜圆柱。** 一个是绝缘体、一个是导体，二者相对背景呈相反方向的对比。
-
-https://github.com/user-attachments/assets/0072fac2-f909-4c4d-a9bb-0b766d157e2b
-
-**滴入一滴质量分数 10% 的 KCl 溶液。** 电导率变化从液滴入水点开始扩散。
-
-https://github.com/user-attachments/assets/e7a0cb1d-0687-4dbb-99e2-d1161174b307
-
-**依次滴入质量分数 2%、4%、6%、8%、10% 的 KCl 溶液。** 可比较响应随浓度递增的变化。
-
-https://github.com/user-attachments/assets/3f3ab7dc-5a50-48eb-8475-d1362dc66486
-
-录像同时纳入版本管理，位于 [`media/`](media/)，其中记录了每次实验的配置。伪三维视图由两层实测
-结果经质量感知各向异性泛克里金得到：按各层质量加权，并校验实测平面保持不变，输出在数值之外还带有
-相对方差。它仅使用两个独立二维参数场，不填造跨层电压，不等同于真实三维 CEM 反演，并且保留了分时
-方案的层间时间差。图中电导率为相对各次实验已锁定参考的变化量，不是标定后的绝对值。
-
-第一段录像采用 HEVC（H.265）编码，许多浏览器无法播放；可用桌面播放器打开 `media/` 下的副本。
-另外两段为 H.264。
-
-## 实验室、单位与基金支持
-
-| 项目 | 信息 |
-|---|---|
-| 实验室 | 455 Lab |
-| 地点 | 中国，北京 |
-| 单位 | 中国农业大学信息与电气工程学院 |
-| 实验室负责人 | 黄岚教授、王忠义教授、范利锋副教授 |
-
-455 Lab 聚焦植物电生理表型、作物根系表型与作物水分状态监测。EitHost 和 PyEIDORS 服务于该研究背景下实时、原位、无损的 EIT 实验。
-
-本项目得到国家自然科学基金（项目编号：62271488）支持。

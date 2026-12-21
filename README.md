@@ -1,7 +1,5 @@
 # EitHost
 
-**[Download the Windows GUI installer](https://github.com/CBZ199671/EitHost/releases/download/v2.0.25-pyeidors.1.5.0/EitHost-2.0.25-PyEIDORS-1.5.0-Windows-x64-Setup.exe)** · [All paired downloads](https://github.com/CBZ199671/EitHost/releases/tag/v2.0.25-pyeidors.1.5.0) · [PyEIDORS CPU setup](https://github.com/CBZ199671/PyEIDORS/releases/download/v1.5.0/PyEIDORS-1.5.0-Windows-x64-CPU-Setup.exe)
-
 [简体中文](README.zh-CN.md) · [Release notes](RELEASE.md) · [Install and update](packaging/public/README.md) · [Backend compatibility](docs/PyEIDORS-Compatibility.md)
 
 EitHost is a Windows desktop application for electrical impedance tomography. It connects USB2070 acquisition cards and DDS controllers, stores recordings in HDF5 with an SQLite catalog, and supports real-time imaging, archive replay and export. This 2.0.25 build integrates a selectable PyEIDORS 1.5 backend. Look for **Help → PyEIDORS guide** to identify the paired build.
@@ -50,49 +48,3 @@ Set `$iscc` to the compiler path if it is outside PATH. Setup accepts `/PORTABLE
 ## License
 
 See [LICENSE.txt](LICENSE.txt) for project code and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the vendor DLL, bundled font and runtime components. The USB2070 driver is obtained separately from the vendor. These builds are unsigned.
-
-## Experiment recordings
-
-Pseudo-3D conductivity imaging, recorded from the workstation during paired
-time-division acquisition. All three runs start from a background solution at
-11.4 µS/cm.
-
-**An acrylic rod and a hollow copper cylinder placed into the tank.** An insulator and a
-conductor, so the two contrast against the background in opposite directions.
-
-https://github.com/user-attachments/assets/0072fac2-f909-4c4d-a9bb-0b766d157e2b
-
-**A single droplet of 10 % w/w KCl solution.** The conductivity change spreads from the
-point where the droplet enters.
-
-https://github.com/user-attachments/assets/e7a0cb1d-0687-4dbb-99e2-d1161174b307
-
-**KCl droplets at 2 %, 4 %, 6 %, 8 % and 10 % w/w, added in sequence.** The response can be
-compared across an increasing concentration step.
-
-https://github.com/user-attachments/assets/3f3ab7dc-5a50-48eb-8475-d1362dc66486
-
-The recordings are also versioned under [`media/`](media/), which records the setup for
-each run. The pseudo-3D view is produced by quality-aware anisotropic universal kriging
-across the two measured layers, weighted by each layer's quality and validated to keep
-the measured planes intact, and it reports a relative variance beside the values. It uses
-only the two independent 2D parameter fields: no cross-layer voltage is synthesised, and
-this is not a true 3D CEM inversion. The view also carries the inter-layer time difference
-of the time-division schedule. Conductivity is shown as the change relative to each run's
-locked reference, not as a calibrated absolute reading.
-
-The first recording is encoded with HEVC (H.265), which many browsers do not play; the
-copy under `media/` opens in a desktop player. The other two are H.264.
-
-## Affiliation, Laboratory, and Funding
-
-| Item | Details |
-|---|---|
-| Laboratory | 455 Lab |
-| Location | Beijing, China |
-| Affiliation | College of Information and Electrical Engineering, China Agricultural University |
-| Lab Head | Prof. Lan Huang, Prof. Zhong-Yi Wang, and Assoc. Prof. Lifeng Fan |
-
-455 Lab focuses on plant electrophysiological phenotyping, crop root phenotyping, and crop water-status monitoring. EitHost and PyEIDORS support real-time, in-situ, non-destructive EIT experiments in this research context.
-
-This work was supported by the National Natural Science Foundation of China (Grant No. 62271488).
